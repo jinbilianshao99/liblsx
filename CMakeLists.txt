@@ -17,7 +17,7 @@ cmake_minimum_required(VERSION 3.10)
 #   cmake <repo根> -DCMAKE_TOOLCHAIN_FILE=<repo根>/toolchains/arm64.cmake -DCOMPILER_TARGET=arm64 -DTARGET_TYPE=both
 
 # 项目名称、版本与语言
-if (NOT DEFINED PROJECT_NAME)
+if (NOT DEFINED PROJECT_NAME OR NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(PROJECT_NAME "lsx")
 endif ()
 project(${PROJECT_NAME}
@@ -26,7 +26,8 @@ project(${PROJECT_NAME}
         LANGUAGES C CXX)
 
 # 构建类型默认值
-if (NOT CMAKE_BUILD_TYPE)
+if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND
+    NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Release or Debug)" FORCE)
 endif ()
 
@@ -43,7 +44,7 @@ option(ENABLE_OPENMP "Enable OpenMP parallelism" OFF)
 
 # ===================== 目标平台归档目录 =====================
 # 产出物统一归档到 build/<COMPILER_TARGET>/ 下，多平台构建互不覆盖
-set(PLATFORM_OUTPUT_DIR "${CMAKE_BINARY_DIR}/${COMPILER_TARGET}")
+set(PLATFORM_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/${COMPILER_TARGET}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/static")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/shared")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/bin")
@@ -51,14 +52,13 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/bin")
 # ===================== 源文件与头文件收集 =====================
 # 只收集库自身源码；Include/ 下的 vendored 头（httplib/json/sqlite）是给下游用的，不参与编译
 # v0.5.0 起 src/third_party/ 下的 vendor C 源码（AES/miniz）随库一起编译，自包含无外部 .so
-file(GLOB_RECURSE SRC_FILES "${CMAKE_SOURCE_DIR}/src/*.cpp")
-# vendor 的 AES/miniz 实现含 .c 文件，一并收集（作为 C++ 编译，与库内其它源码一致）
-file(GLOB_RECURSE SRC_C_FILES "${CMAKE_SOURCE_DIR}/src/*.c")
+file(GLOB_RECURSE SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+# vendor 的 AES/miniz 实现含 .c 文件，由 C 编译器编译
+file(GLOB_RECURSE SRC_C_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
 list(APPEND SRC_FILES ${SRC_C_FILES})
 # miniz 3.x 把 ZIP 归档实现单独放在 miniz_zip.c；本库只用 DEFLATE，
 # 排除它以减小体积并避免归档符号进入库（需保留 miniz.c/tdef/tinfl）
 list(FILTER SRC_FILES EXCLUDE REGEX ".*/miniz_zip\.c$")
-add_compile_definitions(MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
 # vendor miniz 在 32 位平台有两处恒假比较（size_t 范围导致），仅对 vendor 文件静音该警告
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(
@@ -67,13 +67,13 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif ()
 list(FILTER SRC_FILES EXCLUDE REGEX ".*/CMakeFiles/.*")
 
-set(INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/Include")
+set(INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/Include")
 # vendor C 头目录（AES/miniz），仅供库内 .cpp 编译使用
 list(APPEND INCLUDE_DIRS
-        "${CMAKE_SOURCE_DIR}/Include/third_party/tiny-AES"
-        "${CMAKE_SOURCE_DIR}/Include/third_party/miniz")
+        "${CMAKE_CURRENT_SOURCE_DIR}/Include/third_party/tiny-AES"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Include/third_party/miniz")
 # 头文件采用跨模块扁平 include（如 #include "ThreadPool.h"），需把各模块目录都加进路径
-file(GLOB_RECURSE LIB_HEADERS "${CMAKE_SOURCE_DIR}/Include/*.h" "${CMAKE_SOURCE_DIR}/Include/*.hpp")
+file(GLOB_RECURSE LIB_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/Include/*.h" "${CMAKE_CURRENT_SOURCE_DIR}/Include/*.hpp")
 foreach (_hdr ${LIB_HEADERS})
     get_filename_component(_dir "${_hdr}" DIRECTORY)
     list(APPEND INCLUDE_DIRS "${_dir}")
@@ -85,7 +85,10 @@ set(LSX_TARGETS "")
 
 function(lsx_setup_target tgt)
     target_include_directories(${tgt} PUBLIC ${INCLUDE_DIRS})
-    target_compile_definitions(${tgt} PRIVATE LSX_LIB_VERSION="${PROJECT_VERSION}")
+    target_compile_features(${tgt} PUBLIC cxx_std_17)
+    target_compile_definitions(${tgt} PRIVATE
+            LSX_LIB_VERSION="${PROJECT_VERSION}"
+            MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
 
     # 统一编译警告（库自身代码的质量基线）
     if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -157,6 +160,17 @@ install(DIRECTORY Include/
 
 # ===================== 测试套件（可选） =====================
 option(ENABLE_TESTS "Build and register the test suite" OFF)
+option(BUILD_EXAMPLES "Build module usage examples" OFF)
+if (ENABLE_TESTS OR BUILD_EXAMPLES)
+    if (TARGET ${PROJECT_NAME}_static)
+        set(LSX_SUPPORT_LIBRARY ${PROJECT_NAME}_static)
+    elseif (TARGET ${PROJECT_NAME}_shared)
+        set(LSX_SUPPORT_LIBRARY ${PROJECT_NAME}_shared)
+    else ()
+        message(FATAL_ERROR "ENABLE_TESTS and BUILD_EXAMPLES require TARGET_TYPE=both, static, or shared")
+    endif ()
+endif ()
+
 if (ENABLE_TESTS)
     enable_testing()
     add_subdirectory(tests)
@@ -164,7 +178,6 @@ endif ()
 
 # ===================== 模块使用示例（可选） =====================
 # 每个模块一个带详细注释的可运行示例，见 examples/README.md
-option(BUILD_EXAMPLES "Build module usage examples" OFF)
 if (BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif ()

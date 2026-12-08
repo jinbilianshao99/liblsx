@@ -4,13 +4,10 @@
 file(GLOB LSX_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
 add_executable(lsx_tests ${LSX_TEST_SOURCES})
-target_include_directories(lsx_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${INCLUDE_DIRS})
-target_compile_options(lsx_tests PRIVATE -Wall -Wextra)
-target_link_libraries(lsx_tests PRIVATE
-        ${PROJECT_NAME}_static
-        Threads::Threads)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(lsx_tests PRIVATE -Wall -Wextra)
+endif ()
+target_link_libraries(lsx_tests PRIVATE ${LSX_SUPPORT_LIBRARY})
 
 add_custom_target(run_tests
         COMMAND $<TARGET_FILE:lsx_tests>

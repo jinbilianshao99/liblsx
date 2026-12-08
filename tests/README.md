@@ -2,7 +2,7 @@
 
 ## 概述
 
-tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **257 个用例**，覆盖全部 17 个功能模块。
+tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **281 个用例**，覆盖全部 18 个功能模块。
 
 | 文件 | 职责 |
 |------|------|
@@ -127,7 +127,7 @@ ENABLE_TESTS 默认为 OFF，开启后才会进入 tests/ 子目录编译测试�
 
 tests/CMakeLists.txt 中 set_tests_properties(lsx_deep_tests PROPERTIES TIMEOUT 120)；用例增多时可上调。
 
-## 测试文件与用例数（v0.7.0）
+## 测试文件与用例数
 
 | 文件 | 用例数 | 主要覆盖 |
 |------|--------|----------|
@@ -151,7 +151,9 @@ tests/CMakeLists.txt 中 set_tests_properties(lsx_deep_tests PROPERTIES TIMEOUT 
 | test_interfaces.cpp | 6 | 头文件自包含/接口回归 |
 | test_gapfill.cpp | 9 | 未覆盖类补盲 |
 | test_statemachine.cpp | 21 | 泛型 FSM/层次/超时/重入 |
-| **合计** | **257** | 17 个模块 |
+| test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
+| test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
+| **合计** | **281** | 18 个模块 |
 
 ## 常见问题
 

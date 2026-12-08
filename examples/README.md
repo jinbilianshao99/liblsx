@@ -1,6 +1,6 @@
 # LIBLSX 模块使用示例集
 
-本目录为库的 **17 个模块** 各提供一个可编译、可运行的示例程序（`example_<模块>.cpp`），
+本目录为库的 **18 个模块** 各提供一个可编译、可运行的示例程序（`example_<模块>.cpp`），
 每个示例都带详细的中文注释，演示该模块最常用的 API 用法、典型场景与注意事项。
 
 ## 示例清单
@@ -24,6 +24,7 @@
 | `example_compress.cpp` | Compress | DEFLATE/zlib/gzip/RLE 压缩解压 |
 | `example_config.cpp` | Config | ConfigStore INI 读写、全局变量绑定、变更回调 |
 | `example_statemachine.cpp` | StateMachine | 泛型 FSM、守卫/动作、层次状态、超时、DOT 导出 |
+| `example_channel.cpp` | Channel | 有界消息队列、超时发送、关闭后排空 |
 
 ## 构建与运行
 
@@ -33,7 +34,7 @@
 cd <库根目录>
 mkdir -p build && cd build
 cmake .. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both -DBUILD_EXAMPLES=ON
-make example_all -j          # 一键构建全部 17 个示例
+make example_all -j          # 一键构建全部示例
 ./x86/bin/example_timer      # 运行单个示例
 ```
 
@@ -45,7 +46,7 @@ cd examples
 ./bin/example_timer
 ```
 
-> 说明：示例默认与静态库 `lsx_static` 链接；Thread 相关示例需要 `-lpthread`。
+> CMake 在 `both` 和 `static` 模式下为示例链接静态库，在 `shared` 模式下链接动态库。线程依赖随库目标传递。
 
 ## 阅读建议
 

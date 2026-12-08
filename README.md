@@ -3,9 +3,9 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![C++17](https://img.shields.io/badge/C++-17-blue.svg)
 
-LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **17 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）。
+LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、x86/arm32/arm64 三平台交叉编译零警告、**257 个深度测试用例**全部通过。当前版本 **v0.7.0**。
+特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **281 个深度测试用例**。当前发布版本 **v0.7.0**。
 
 ## 功能特性
 
@@ -111,6 +111,12 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 - **守卫与动作**：guard/onEntry/onExit/transition action/全局观察钩子；自转换按 UML 触发 exit+entry。
 - **超时转换**：内建 tick() 主循环驱动，或可选 TimerWheel 适配器自动时钟驱动。
 - **可观测**：转换历史环形缓冲、toDot() 导出 Graphviz；重入 dispatch 排队不递归；recursive_mutex 线程安全。
+
+### 18. Channel 模块
+
+- `Channel<T>` 提供有界 FIFO，支持多生产者、多消费者和可移动的独占消息，例如 `std::unique_ptr<T>`。
+- 发送和接收支持阻塞、立即尝试和单调时钟截止时间三种方式。适用于采集与处理线程之间传递数据并限制积压。
+- `close()` 唤醒等待线程，停止接收新消息，并允许消费者读完已有消息。
 
 ## 快速开始
 
@@ -386,6 +392,20 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
     cfg.set("server", "port", 9090);
     cfg.save("/etc/app.ini");
 
+#### Channel
+
+`Channel<T>` 是 header-only 模块，包含 `Channel/lsx_channel.h` 即可使用。
+
+| 调用方式 | 发送 | 接收 | 等待结果 |
+|----------|------|------|----------|
+| 阻塞 | `send(value)` | `receive()` | 等待空位、新消息或关闭 |
+| 立即尝试 | `trySend(value)` | `tryReceive()` | 满或空时返回 `Error::WouldBlock` |
+| 等待到截止时间 | `sendUntil(deadline, value)` | `receiveUntil(deadline)` | 截止时仍无法操作则返回 `Error::Timeout` |
+
+截止时间使用 `Channel<T>::Clock`（`std::chrono::steady_clock`）。发送和接收均返回 `Result`。关闭后发送返回 `Error::Closed`，接收会在通道读空后返回 `Error::Closed`。发送遇到这些返回状态时会保留原对象，调用方可以在超时后重试。
+
+容量必须大于零，消息类型必须具备不抛异常的移动构造函数。销毁通道前先调用 `close()`，并等待所有访问通道的线程退出。完整的生产者和消费者示例见 [example_channel.cpp](examples/example_channel.cpp)。
+
 ## 模块文档
 
 > 每个模块还提供一个**可编译、可运行、带详细注释**的示例程序，见 [examples/](examples/) 目录
@@ -410,12 +430,13 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 | **Compress** | DEFLATE / zlib / gzip / RLE | [Compress 模块文档](example/Compress/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Compress%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **ConfigStore** | 可读写配置 + 全局变量绑定 | [ConfigStore 模块文档](example/Config/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20ConfigStore%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **StateMachine** | 通用可扩展有限状态机 | [StateMachine 模块文档](example/StateMachine/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20StateMachine%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Channel** | 有界线程间消息队列与关闭排空 | [Channel 接口说明](#channel) |
 
 ## 项目状态与贡献
 
 - **当前版本**：v0.7.0
-- **模块数**：17 个自研模块 + Config/INIReader 等既有组件
-- **测试用例**：257 个（三轮稳定全过）
+- **模块数**：18 个自研模块 + Config/INIReader 等既有组件
+- **测试用例**：281 个
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
 
 ## 构建方式（v3.0 构建系统）
@@ -425,7 +446,7 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.1.1（带 SOVERSION 软链）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.7.0（带 SOVERSION 软链）
 ```
 
 ### 交叉编译（x86 / arm32 / arm64）
@@ -443,14 +464,25 @@ arm32 同理，toolchain 前缀可通过 `-DARM32_TOOLCHAIN_PREFIX=...` 覆盖�
 - `static` / `shared`：只构建其一
 - `executable`：把库源码编译为可执行文件（旧行为兼容）
 
+启用 `ENABLE_TESTS` 或 `BUILD_EXAMPLES` 时，`both` 和 `static` 模式链接静态库，`shared` 模式链接动态库。
+
+### 集成到其他 CMake 项目
+
+```cmake
+add_subdirectory(path/to/liblsx)
+target_link_libraries(your_app PRIVATE lsx_static) # shared 模式使用 lsx_shared
+```
+
+库目标会向调用方传递头文件搜索路径、C++17 要求和线程依赖。
+
 ### 安装
 ```bash
 make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <prefix>/lib/
 ```
 
-## 测试（v0.1.2 引入，v0.7.0 扩展至 257 用例）
+## 测试
 
-库根目录 tests/ 内置深度测试套件，覆盖全部 17 个模块。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
+库根目录 tests/ 内置深度测试套件，覆盖全部 18 个模块。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
 
     mkdir -p build && cd build
     cmake .. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both -DENABLE_TESTS=ON
@@ -479,6 +511,8 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 | test_config.cpp / test_configstore.cpp | 24 | INIReader 与 ConfigStore 绑定/回调 |
 | test_statemachine.cpp | 21 | 泛型 FSM/层次/超时/重入/并发 |
 | test_interfaces.cpp / test_gapfill.cpp | 15 | 头文件自包含/接口回归/补盲 |
+| test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
+| test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
 
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
