@@ -2,7 +2,7 @@
 
 ## 概述
 
-tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **281 个用例**，覆盖全部 18 个功能模块。
+tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **284 个用例**，覆盖全部 18 个功能模块。
 
 | 文件 | 职责 |
 |------|------|
@@ -131,7 +131,7 @@ tests/CMakeLists.txt 中 set_tests_properties(lsx_deep_tests PROPERTIES TIMEOUT 
 
 | 文件 | 用例数 | 主要覆盖 |
 |------|--------|----------|
-| test_thread.cpp | 16 | ThreadWrapper/Scheduler/ThreadPool |
+| test_thread.cpp | 19 | ThreadWrapper/Scheduler/ThreadPool 并发关闭 |
 | test_timer.cpp | 18 | TimerWheel/Stopwatch/Deadline |
 | test_datatransfer.cpp | 10 | TCP/UDP/串口/工厂 |
 | test_lock.cpp | 9 | 全锁类型/Condition/MultiLockGuard |
@@ -153,7 +153,7 @@ tests/CMakeLists.txt 中 set_tests_properties(lsx_deep_tests PROPERTIES TIMEOUT 
 | test_statemachine.cpp | 21 | 泛型 FSM/层次/超时/重入 |
 | test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
 | test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
-| **合计** | **281** | 18 个模块 |
+| **合计** | **284** | 18 个模块 |
 
 ## 常见问题
 

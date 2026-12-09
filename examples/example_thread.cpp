@@ -107,13 +107,14 @@ static void demo_thread_pool()
     auto f2 = pool.enqueue([](const std::string& s) { return s.size(); },
                            std::string("hello"));
 
-    // 无返回值任务走重载 enqueue(std::function<void()>)
-    pool.enqueue([]() { std::cout << "  [pool] 一个无返回值的任务\n"; });
+    auto report = pool.enqueue([]() { std::cout << "  [pool] 一个无返回值的任务\n"; });
+    pool.requestStop();                    // 停止接收新任务，已提交任务继续执行
 
+    report.get();
     std::cout << "  [main] 3 + 4 = " << f1.get() << "\n";
     std::cout << "  [main] len(hello) = " << f2.get() << "\n";
 
-    pool.shutdown();                      // 显式关闭（析构也会自动调用）
+    pool.shutdown();                      // 等待所有工作线程退出
 }
 
 int main()

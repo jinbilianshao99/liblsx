@@ -213,3 +213,70 @@ LSX_TEST(ThreadPool, VoidTasksAndExceptions) {
     try { boom.get(); } catch (const std::exception&) { caught = true; }
     LSX_EXPECT_TRUE(caught);  // 异常应通过 future 传播
 }
+
+LSX_TEST(ThreadPool, RequestStopRejectsNewWorkAndDrainsQueue) {
+    Thread::ThreadPool pool(1);
+    std::promise<void> release;
+    auto running = pool.enqueue([gate = release.get_future()]() {
+        return gate.wait_for(3s);
+    });
+    auto queued = pool.enqueue([] { return 42; });
+
+    pool.requestStop();
+    pool.requestStop();
+    auto rejected = pool.enqueue([] { return 0; });
+    const auto queued_state = queued.wait_for(0ms);
+    release.set_value();
+    pool.shutdown();
+
+    LSX_EXPECT_TRUE(!rejected.valid());
+    LSX_EXPECT_EQ(queued_state, std::future_status::timeout);
+    LSX_EXPECT_EQ(running.get(), std::future_status::ready);
+    LSX_EXPECT_EQ(queued.get(), 42);
+}
+
+LSX_TEST(ThreadPool, ConcurrentShutdownWaitsForQueuedWork) {
+    Thread::ThreadPool pool(1);
+    std::promise<void> release;
+    auto running = pool.enqueue([gate = release.get_future()]() {
+        return gate.wait_for(3s);
+    });
+    auto queued = pool.enqueue([] { return 42; }).share();
+
+    auto stop_and_check = [&pool, queued] {
+        pool.shutdown();
+        return queued.wait_for(0ms);
+    };
+    auto first = std::async(std::launch::async, stop_and_check);
+    auto second = std::async(std::launch::async, stop_and_check);
+    const auto first_state = first.wait_for(20ms);
+    const auto second_state = second.wait_for(20ms);
+    release.set_value();
+
+    LSX_EXPECT_EQ(first_state, std::future_status::timeout);
+    LSX_EXPECT_EQ(second_state, std::future_status::timeout);
+    LSX_EXPECT_EQ(first.get(), std::future_status::ready);
+    LSX_EXPECT_EQ(second.get(), std::future_status::ready);
+    LSX_EXPECT_EQ(running.get(), std::future_status::ready);
+    LSX_EXPECT_EQ(queued.get(), 42);
+}
+
+LSX_TEST(ThreadPool, WorkerShutdownCanCoincideWithExternalShutdown) {
+    Thread::ThreadPool pool(1);
+    std::promise<void> release;
+    auto worker = pool.enqueue([&pool, gate = release.get_future()]() {
+        const auto state = gate.wait_for(3s);
+        if (state == std::future_status::ready)
+            pool.shutdown();
+        return state;
+    });
+    auto queued = pool.enqueue([] { return 42; });
+    auto external = std::async(std::launch::async, [&] { pool.shutdown(); });
+    const auto external_state = external.wait_for(20ms);
+    release.set_value();
+
+    external.get();
+    LSX_EXPECT_EQ(worker.get(), std::future_status::ready);
+    LSX_EXPECT_EQ(external_state, std::future_status::timeout);
+    LSX_EXPECT_EQ(queued.get(), 42);
+}

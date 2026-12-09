@@ -5,7 +5,7 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **281 个深度测试用例**。当前发布版本 **v0.7.0**。
+特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **284 个深度测试用例**。当前发布版本 **v0.7.0**。
 
 ## 功能特性
 
@@ -13,7 +13,7 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 - **线程生命周期管理**：通过 `ThreadWrapper` 实现线程的启动、停止、暂停、恢复。
 - **灵活任务绑定**：支持 Lambda、自由函数、成员函数、函数对象等多种任务类型。
 - **任务调度器**：`Scheduler` 支持一次性延迟任务和周期性任务调度。
-- **线程池**：`ThreadPool` 管理多个工作线程并执行任务队列中的任务。
+- **线程池**：`ThreadPool` 支持并发执行任务。用 `requestStop()` 停止接收新任务，已提交的任务继续执行。外部线程调用 `shutdown()` 会等待任务排空，工作线程调用则只发出停止请求。在线程池外销毁对象。
 - **跨平台兼容**：基于 C++11 标准线程库，适配 Windows/Linux/macOS。
 
 ### 2. DataTransfer 模块
@@ -436,7 +436,7 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 
 - **当前版本**：v0.7.0
 - **模块数**：18 个自研模块 + Config/INIReader 等既有组件
-- **测试用例**：281 个
+- **测试用例**：284 个
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
 
 ## 构建方式（v3.0 构建系统）
@@ -493,7 +493,7 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 | 测试文件 | 用例数 | 覆盖模块 |
 |----------|--------|----------|
-| test_thread.cpp | 16 | Thread 生命周期/调度/线程池并发 |
+| test_thread.cpp | 19 | 线程生命周期/调度/线程池并发关闭 |
 | test_timer.cpp | 18 | TimerWheel/Stopwatch/Deadline |
 | test_datatransfer.cpp | 10 | TCP/UDP 回环、广播、多播、串口 |
 | test_lock.cpp | 9 | 全锁类型/Condition/MultiLockGuard |

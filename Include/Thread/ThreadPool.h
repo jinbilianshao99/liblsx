@@ -88,7 +88,6 @@
 #include <condition_variable>
 #include <functional>
 #include <vector>
-#include <atomic>
 #include <future>
 #include <utility> // For std::forward, std::move
 #include <type_traits> // For std::invoke_result_t (C++17)
@@ -122,40 +121,22 @@ namespace LSX_LIB
              *
              * @param numThreads 线程池中工作线程的数量，默认为硬件并发线程数。
              */
-            ThreadPool(size_t numThreads = std::thread::hardware_concurrency()) : stop(false)
+            ThreadPool(size_t numThreads = std::thread::hardware_concurrency())
             {
                 // 确保线程数量至少为 1
                 if (numThreads == 0) numThreads = 1;
 
-                // 创建工作线程
-                for (size_t i = 0; i < numThreads; ++i)
+                workers.reserve(numThreads);
+                try
                 {
-                    workers.emplace_back([this]
-                    {
-                        // 每个工作线程的主循环
-                        while (true)
-                        {
-                            std::function<void()> task;
-                            {
-                                // 锁定任务队列，等待任务或停止信号
-                                std::unique_lock<std::mutex> lock(queue_mutex);
-
-                                // 等待条件：线程池停止或任务队列不为空
-                                condition.wait(lock, [this] { return stop || !tasks.empty(); });
-
-                                // 如果线程池停止且任务队列为空，则线程退出
-                                if (stop && tasks.empty())
-                                    return;
-
-                                // 从任务队列中取出任务
-                                task = std::move(tasks.front());
-                                tasks.pop();
-                            }
-
-                            // 执行任务
-                            task();
-                        }
-                    });
+                    for (size_t i = 0; i < numThreads; ++i)
+                        workers.emplace_back([this] { runWorker(); });
+                }
+                catch (...)
+                {
+                    // 创建中途失败时，先回收已启动的线程再传播异常。
+                    shutdown();
+                    throw;
                 }
             }
 
@@ -237,31 +218,35 @@ namespace LSX_LIB
                 return res;
             }
 
-            /**
-             * @brief 实现 IThreadPool 接口，关闭线程池。
-             *
-             * 启动线程池的关闭过程。设置停止标志，通知所有工作线程退出，并等待它们完成当前任务后安全退出。
-             * 此方法是阻塞的，直到所有工作线程都已退出。
-             */
-            void shutdown() override // 实现 IThreadPool::shutdown
+            /// 停止接受新任务，已提交的任务继续执行。可从任意线程调用，不等待任务完成。
+            void requestStop()
             {
                 {
-                    // 锁定任务队列，设置停止标志
                     std::lock_guard<std::mutex> lock(queue_mutex);
+                    if (stop)
+                        return;
                     stop = true;
                 }
-                // 通知所有等待中的工作线程
                 condition.notify_all();
-                // 等待所有工作线程退出
+            }
+
+            /// 外部调用者等待队列排空和工作线程退出。池内调用只发出停止请求。
+            void shutdown() override
+            {
+                requestStop();
+                if (current_pool == this)
+                    return;
+
+                std::lock_guard<std::mutex> lock(join_mutex);
                 for (std::thread& worker : workers)
-                    if (worker.joinable()) // 检查线程是否可 join
+                    if (worker.joinable())
                         worker.join();
             }
 
             /**
              * @brief 析构函数，关闭线程池。
              *
-             * 在对象销毁时自动调用 shutdown() 方法，确保所有工作线程被停止并 join，释放资源。
+             * 在线程池外销毁对象。析构会等待工作线程退出。
              */
             ~ThreadPool()
             {
@@ -269,11 +254,31 @@ namespace LSX_LIB
             }
 
         private:
+            void runWorker()
+            {
+                current_pool = this;
+                while (true)
+                {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(queue_mutex);
+                        condition.wait(lock, [this] { return stop || !tasks.empty(); });
+                        if (stop && tasks.empty())
+                            return;
+                        task = std::move(tasks.front());
+                        tasks.pop();
+                    }
+                    task();
+                }
+            }
+
+            inline static thread_local const ThreadPool* current_pool = nullptr;
             std::vector<std::thread> workers; /**< 工作线程数组。存储线程池中的工作线程对象。 */
             std::queue<std::function<void()>> tasks; /**< 任务队列。存储待执行的任务，每个任务是一个 `std::function<void()>`。 */
             std::mutex queue_mutex; /**< 互斥锁，保护任务队列的并发访问。 */
+            std::mutex join_mutex; /**< 串行化外部调用者对工作线程的 join。 */
             std::condition_variable condition; /**< 条件变量，用于工作线程在任务队列为空时等待，以及在有新任务或线程池停止时被唤醒。 */
-            std::atomic<bool> stop; /**< 原子布尔标志，指示线程池是否已请求停止。 */
+            bool stop = false; /**< 由 queue_mutex 保护的停止标志。 */
         };
     }
 } // namespace LSX_LIB
