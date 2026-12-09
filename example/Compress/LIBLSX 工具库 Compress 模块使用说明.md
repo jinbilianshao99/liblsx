@@ -1,5 +1,24 @@
 # LIBLSX 工具库 Compress 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_compress lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_compress|verify_example_compress)$')
+```
+
+[可运行源码](../../examples/example_compress.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先确认收发双方约定的格式
+
+裸 DEFLATE 对应 `deflate/inflate`，zlib 封装对应 `zlibCompress/zlibDecompress`，gzip 对应 `gzipCompress/gzipDecompress`。这三个格式需要各自配对。RLE 将连续同值字节压成计数和值，适合长重复段。原始数据重复度低时，压缩结果可能更大。
+
+验证时检查解压后的字节内容。成功得到空内容和失败时都可能返回空向量，业务协议应单独约定空输入。内置解码上限为 64 MiB。 `inflate` 的 `expected_size` 用于给出初始分配大小，输出仍可增长。业务所需的更小消息上限应在读取前校验协议长度，并在解码后检查实际长度。示例验证四种回环、CRC32 和 Adler32 验证向量，以及 gzip 校验失败；专项用例还覆盖 RLE 长段、错误计数和 zlib 损坏数据。
+
+
 ## 模块概述
 
 Compress 提供 DEFLATE 系压缩与轻量 RLE。DEFLATE 基于 vendor 的 **miniz 3.1.2**（MIT），随库一起编译，目标板无需 zlib 动态库；RLE 为库内自实现，适合 MCU 上重复度高的传感器数据。命名空间：LSX_LIB::Compress。

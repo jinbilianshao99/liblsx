@@ -4,7 +4,11 @@
  */
 #include "test_framework.h"
 
-int main() {
+int main(int argc, char* argv[]) {
+    std::vector<std::string> sources;
+    for (int i = 1; i < argc; ++i) {
+        sources.emplace_back(argv[i]);
+    }
     std::printf("\n========= LIBLSX 深度测试套件 =========\n");
-    return lsx_test::run_all();
+    return lsx_test::run_all(sources);
 }

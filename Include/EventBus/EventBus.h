@@ -5,9 +5,7 @@
  *  - EventBus：按事件类型（任意可拷贝类型，通常为 struct）分发事件；
  *  - Subscription：订阅句柄（RAII + 手动 unsubscribe 均可），析构自动退订。
  *
- * 分发语义：publish 时在**调用者线程**同步分发（默认），或经 dispatcher 在
- * 指定执行上下文异步分发。同步模式下回调直接串行执行，适合与 ThreadPool/
- * TimerWheel 组合使用（publish 回调里调用 timers.schedule 等）。
+ * publish 在调用者线程同步分发。需要异步处理时可在回调中投递到 ThreadPool。
  *
  * @author 连思鑫（jinbilianshao）
  * @date 2026-11-10
@@ -50,8 +48,7 @@ class EventBus;
 /**
  * @class Subscription
  * @brief 订阅句柄：RAII 语义 + 手动退订 + 有效性检查
- * @details 拷贝出的句柄共享同一份订阅状态（最后一份负责退订效果一致）；
- * 原始 subscribe 返回的句柄析构即退订，与手动 unsubscribe 等效。
+ * @details 拷贝出的句柄共享订阅状态。任何一个副本析构或手动退订都会解除订阅。
  */
 class Subscription
 {
@@ -65,10 +62,22 @@ public:
     }
 
     Subscription(const Subscription& other) = default;
-    Subscription& operator=(const Subscription& other) = default;
+    Subscription& operator=(const Subscription& other) noexcept
+    {
+        if (this != &other)
+        {
+            if (state_ != other.state_)
+                unsubscribe();
+            bus_ = other.bus_;
+            type_ = other.type_;
+            id_ = other.id_;
+            state_ = other.state_;
+        }
+        return *this;
+    }
 
     Subscription(Subscription&& other) noexcept
-        : bus_(other.bus_), id_(other.id_), state_(std::move(other.state_))
+        : bus_(other.bus_), type_(other.type_), id_(other.id_), state_(std::move(other.state_))
     {
         other.bus_ = nullptr;
         other.id_ = 0;
@@ -78,8 +87,10 @@ public:
     {
         if (this != &other)
         {
-            unsubscribe();
+            if (state_ != other.state_)
+                unsubscribe();
             bus_ = other.bus_;
+            type_ = other.type_;
             id_ = other.id_;
             state_ = std::move(other.state_);
             other.bus_ = nullptr;

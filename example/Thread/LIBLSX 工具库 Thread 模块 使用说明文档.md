@@ -1,5 +1,30 @@
 # LIBLSX 工具库 Thread 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_thread lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_thread|verify_example_thread)$')
+```
+
+[可运行源码](../../examples/example_thread.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先选要用的类
+
+| 需求 | 入口 | 结束方式 |
+|---|---|---|
+| 启动一个带状态的后台任务 | `Thread/ThreadWrapper.h` 中的 `setTask()`、`start()` | 任务循环检查 `isStopRequested()`，外部调用 `stop()` |
+| 延迟执行或按周期调度 | `Thread/Scheduler.h` 中的 `scheduleOnce()`、`schedulePeriodic()` | 外部调用 `shutdown()` |
+| 用固定数量的工作线程执行一批任务 | `Thread/ThreadPool.h` 中的 `enqueue()` | `requestStop()` 停止接收，`shutdown()` 等待排空 |
+
+`ThreadWrapper` 每次启动调用任务一次。已经进入任务函数的代码会继续运行。需要可暂停的循环时，让任务在合适的检查点读取状态，需要按周期执行时用 `Scheduler`。使用默认的可 join 模式，确保被引用的数据活到 `stop()` 返回。
+
+`ThreadPool` 的模板 `enqueue()` 返回 `std::future`。调用 `get()` 可取结果，任务抛出的异常也由 `get()` 传递。停止后再提交会得到无效的 future，可先检查 `valid()`。工作线程发出的 `shutdown()` 请求只启动关闭，池对象由外部线程销毁。示例验证线程状态、两种调度、任务返回值及停止后拒绝提交。专项用例另验证重启、任务异常和并发关闭。
+
+
 ## 模块概述
 
 LIBLSX 工具库的 Thread 模块旨在简化 C++ 多线程编程的复杂性，提供一套易于使用的线程管理工具。该模块包括以下几个核心组件：
@@ -30,7 +55,7 @@ ThreadWrapper 支持以下四种任务绑定方式：
 #### 1. Lambda 表达式
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadWrapper.h"
+#include "Thread/ThreadWrapper.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -61,7 +86,7 @@ int main() {
 #### 2. 自由函数
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadWrapper.h"
+#include "Thread/ThreadWrapper.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -98,7 +123,7 @@ int main() {
 #### 3. 类的成员函数
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadWrapper.h"
+#include "Thread/ThreadWrapper.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -131,7 +156,7 @@ int main() {
 #### 4. 函数对象
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadWrapper.h"
+#include "Thread/ThreadWrapper.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -178,7 +203,7 @@ ThreadWrapper 本身不直接支持返回值任务，但可以通过以下方式
 #### 使用 std::future 和 std::promise 示例
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadWrapper.h"
+#include "Thread/ThreadWrapper.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -234,7 +259,7 @@ Scheduler 支持以下任务提交方式：
 #### 一次性延迟任务
 
 ```cpp
-#include "LSX_LIB/Thread/Scheduler.h"
+#include "Thread/Scheduler.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -250,10 +275,10 @@ int main() {
     std::cout << "调度一个一次性任务，延迟 2 秒执行..." << std::endl;
     scheduler.scheduleOnce(2000, once_task); // 提交自由函数
 
-    // 提交带参 lambda
-    scheduler.scheduleOnce(2000, [](int x, std::string msg) {
+    // Scheduler 接收 void()。用 lambda 捕获把参数保存在任务里。
+    scheduler.scheduleOnce(2000, [x = 42, msg = std::string("Hello Once")] {
         std::cout << "带参 lambda 任务执行，x=" << x << ", msg=" << msg << std::endl;
-    }, 42, "Hello Once");
+    });
 
     std::this_thread::sleep_for(std::chrono::seconds(3));
     scheduler.shutdown();
@@ -265,7 +290,7 @@ int main() {
 #### 周期性任务
 
 ```cpp
-#include "LSX_LIB/Thread/Scheduler.h"
+#include "Thread/Scheduler.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -317,7 +342,7 @@ ThreadPool 支持以下任务提交方式：
 #### 提交无返回值任务
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadPool.h"
+#include "Thread/ThreadPool.h"
 #include <iostream>
 #include <unistd.h>
 
@@ -341,7 +366,7 @@ int main() {
 #### 提交带返回值任务
 
 ```cpp
-#include "LSX_LIB/Thread/ThreadPool.h"
+#include "Thread/ThreadPool.h"
 #include <iostream>
 #include <future>
 #include <string>

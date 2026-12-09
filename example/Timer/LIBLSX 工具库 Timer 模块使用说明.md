@@ -1,5 +1,24 @@
 # LIBLSX 工具库 Timer 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_timer lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_timer|verify_example_timer)$')
+```
+
+[可运行源码](../../examples/example_timer.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 调度和计时使用不同对象
+
+`TimerWheel` 执行一次性与周期回调。记录 `scheduleOnce/schedulePeriodic` 返回的 `TimerId` 并检查 `isValid()`。只有手上有句柄才能精确取消某个任务。回调在同一个定时器工作线程串行运行，回调只做短工作或把耗时任务交给线程池。外部线程调用 `shutdown()` 后，该实例停止接受新任务。
+
+`Stopwatch` 适合测耗时，可用毫秒、微秒或浮点秒读取并用 `restart()` 重置。 `Deadline` 适合决定还能等待多久，剩余时间单位是毫秒，非正的初始期限表示永不超时，`remainingMs()` 返回 `-1`。示例用 future 等待两类回调，验证取消、关闭、计时重启和期限。专项用例验证回调内新增和取消定时器。
+
+
 ---
 
 ## 目录

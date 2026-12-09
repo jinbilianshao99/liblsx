@@ -1,177 +1,96 @@
-/**
- * @file example_memory.cpp
- * @brief LIBLSX Memory 模块使用示例
- *
- * 演示内容：
- *   1. Buffer          —— 动态字节缓冲区（偏移读写、填充、尺寸管理）
- *   2. Pipe            —— 字节流管道（阻塞/非阻塞读写）
- *   3. CircularQueue   —— 固定容量循环队列（模板，非阻塞）
- *   4. FIFO            —— 无界先进先出队列（模板）
- *   5. SharedMemory    —— 进程间共享内存（POSIX）
- *
- * 关键点：
- *   - 所有容器内部自带互斥锁，多线程可安全共享；拷贝构造被禁用（含锁状态）。
- *   - CircularQueue 容量为「可用元素数」，满时 Enqueue 返回 false，空时 Dequeue 返回 nullopt。
- *   - SharedMemory 的 Create 是「独占创建」（已存在则失败），Open 是「附加已存在」。
- */
+// 按数据模型选择容器。字节流用 Pipe，固定长度记录用块队列。
+#include "example_temp_file.h"
+#include "MemoryManagement/lsx_memory.h"
 
-#include "MemoryManagement/Buffer.h"
-#include "MemoryManagement/Pipe.h"
-#include "MemoryManagement/CircularQueue.h"
-#include "MemoryManagement/FIFO.h"
-#include "MemoryManagement/SharedMemory.h"
-
-#include <cstring>
-#include <iostream>
-#include <optional>
-#include <string>
-#include <thread>
+#include <cstdint>
 #include <vector>
 
 namespace mem = LSX_LIB::Memory;
+using Bytes = std::vector<std::uint8_t>;
 
-// ---------------------------------------------------------------------------
-// 演示 1：Buffer 动态字节缓冲区
-// ---------------------------------------------------------------------------
-static void demo_buffer()
+static void demo_stream()
 {
-    std::cout << "\n===== 演示 1：Buffer 字节缓冲区 =====\n";
-
-    mem::Buffer buf(16);                  // 初始 16 字节
-    buf.Fill(0xAA);                       // 全部填 0xAA
-    auto first = buf.ReadAt(0, 1);        // 读偏移 0 的 1 字节
-    std::cout << "  初始大小 " << buf.GetSize() << "，首字节 0x"
-              << std::hex << static_cast<int>(first.empty() ? 0 : first[0])
-              << std::dec << "\n";
-
-    // 在偏移 4 处写入 3 字节
-    std::vector<std::uint8_t> payload{0x01, 0x02, 0x03};
-    buf.WriteAt(4, payload);
-
-    // 读回偏移 4 的 3 字节
-    auto got = buf.ReadAt(4, 3);
-    std::cout << "  偏移 4 读出 " << got.size() << " 字节: 0x";
-    for (auto b : got) std::cout << std::hex << static_cast<int>(b) << " ";
-    std::cout << std::dec << "\n";
-
-    buf.Resize(8);                        // 缩到 8 字节（尾部截断）
-    buf.Clear();                          // 清空（大小归 0）
-    std::cout << "  清空后大小 " << buf.GetSize() << "\n";
-}
-
-// ---------------------------------------------------------------------------
-// 演示 2：Pipe 字节流管道
-// ---------------------------------------------------------------------------
-static void demo_pipe()
-{
-    std::cout << "\n===== 演示 2：Pipe 字节流管道 =====\n";
+    mem::Buffer buffer(8);
+    buffer.Fill(0xAA);
+    example::check(buffer.ReadAt(0, 2) == Bytes{0xAA, 0xAA}, "填充缓冲区");
+    const Bytes packet{1, 2, 3};
+    example::check(buffer.WriteAt(2, packet) == packet.size() && buffer.ReadAt(2, 3) == packet,
+                   "按偏移存取字节");
+    example::check(buffer.Resize(4) && buffer.GetSize() == 4, "缩小缓冲区");
+    buffer.Clear();
+    example::check(buffer.GetSize() == 0, "清空缓冲区");
 
     mem::Pipe pipe;
-
-    // 非阻塞写：无界管道总是全部写入
-    std::vector<std::uint8_t> data{
-        static_cast<std::uint8_t>('H'), static_cast<std::uint8_t>('e'),
-        static_cast<std::uint8_t>('l'), static_cast<std::uint8_t>('l'),
-        static_cast<std::uint8_t>('o')};
-    pipe.Write(data);
-    std::cout << "  写入 " << data.size() << " 字节，管道当前 " << pipe.Size() << " 字节\n";
-
-    // 非阻塞读：读走 3 字节，剩 2 字节
-    auto part = pipe.Read(3);
-    std::cout << "  读走 " << part.size() << " 字节，剩余 " << pipe.Size() << " 字节\n";
-
-    // 阻塞读（带 200ms 超时）：管道还有数据，立即返回
-    auto rest = pipe.ReadBlocking(64, 200);
-    std::cout << "  阻塞读得 " << rest.size() << " 字节\n";
-
-    // 再阻塞读：管道已空，200ms 后超时返回空
-    auto empty = pipe.ReadBlocking(64, 200);
-    std::cout << "  空管道阻塞读：超时返回 " << empty.size() << " 字节\n";
+    example::check(pipe.Write(packet) == packet.size() && pipe.Read(2) == Bytes{1, 2},
+                   "字节流可以分段读取");
+    example::check(pipe.ReadBlocking(5, 30) == Bytes{3} && pipe.ReadBlocking(5, 30).empty(),
+                   "读取剩余字节和空管道超时");
 }
 
-// ---------------------------------------------------------------------------
-// 演示 3：CircularQueue 固定容量循环队列
-// ---------------------------------------------------------------------------
-static void demo_circular_queue()
+static void demo_queues()
 {
-    std::cout << "\n===== 演示 3：CircularQueue 循环队列 =====\n";
-
-    mem::CircularQueue<std::string> q(3);  // 可用容量 3
-
-    q.Enqueue(std::string("alpha"));
-    q.Enqueue(std::string("beta"));
-    q.Enqueue(std::string("gamma"));
-    bool full_rejected = !q.Enqueue(std::string("delta"));  // 满则失败
-    std::cout << "  第 4 个入队被拒：" << (full_rejected ? "是" : "否") << "\n";
-
-    // Peek 查看队首但不移除（返回 optional<T>，不破坏元素）
-    if (auto front = q.Peek()) {
-        std::cout << "  队首（Peek）: " << *front << "\n";
-    }
-
-    // Dequeue 逐个取出（空则 nullopt）
-    while (auto v = q.Dequeue()) {
-        std::cout << "  取出: " << *v << "\n";
-    }
-    std::cout << "  队列已空，Dequeue 返回 "
-              << (q.Dequeue().has_value() ? "有值" : "nullopt") << "\n";
-}
-
-// ---------------------------------------------------------------------------
-// 演示 4：FIFO 无界先进先出队列
-// ---------------------------------------------------------------------------
-static void demo_fifo()
-{
-    std::cout << "\n===== 演示 4：FIFO 无界队列 =====\n";
-
     mem::FIFO<int> fifo;
-    fifo.Put(1);
-    fifo.Put(2);
-    fifo.Put(3);
+    fifo.Put(7);
+    fifo.Put(8);
+    example::check(fifo.Get() == 7 && fifo.Get() == 8 && !fifo.Get(), "FIFO 顺序和队空");
 
-    // Get 空时返回 nullopt
-    while (auto v = fifo.Get()) {
-        std::cout << "  取出: " << *v << "\n";
-    }
+    mem::Queue<int> queue;
+    queue.Push(9);
+    example::check(queue.Peek() == 9 && queue.Pop() == 9 && !queue.Pop(),
+                   "Queue 查看队首后仍可取出");
+
+    mem::CircularQueue<int> ring(2);
+    example::check(ring.Enqueue(10) && ring.Enqueue(11) && !ring.Enqueue(12) &&
+                   ring.Peek() == 10 && ring.Dequeue() == 10 && ring.Enqueue(12) &&
+                   ring.Dequeue() == 11 && ring.Dequeue() == 12,
+                   "循环队列容量、查看、回绕及顺序");
 }
 
-// ---------------------------------------------------------------------------
-// 演示 5：SharedMemory 进程间共享内存（POSIX）
-// ---------------------------------------------------------------------------
+static void demo_blocks()
+{
+    const Bytes first{1, 2};
+    const Bytes second{3, 4};
+    mem::FixedSizeQueue queue(2, 1);
+    example::check(queue.Put(first) && !queue.Put(second) && queue.Peek() == first &&
+                   queue.Get() == first && !queue.GetBlocking(20), "固定队列满、窥视及超时");
+
+    mem::CircularFixedSizeQueue ring(2, 2);
+    example::check(ring.Put(first) && ring.Put(second) && !ring.Put(first) &&
+                   ring.Get() == first && ring.PutBlocking(first, 30) &&
+                   ring.Get() == second && ring.Get() == first, "固定块循环队列回绕");
+
+    mem::FixedSizePipe pipe(2, 1);
+    example::check(!pipe.Write(Bytes{1}) && pipe.WriteBlocking(first, 30) &&
+                   pipe.Peek() == first && pipe.ReadBlocking(30) == first &&
+                   !pipe.ReadBlocking(20), "固定块管道校验长度、读取及超时");
+}
+
 static void demo_shared_memory()
 {
-    std::cout << "\n===== 演示 5：SharedMemory 共享内存 =====\n";
-
-    mem::SharedMemory shm;
-
-    // Create：独占创建（若已存在则失败）。key 需指向一个存在的文件路径，
-    // 库内部用 ftok(path, 'R') 生成 System V key。
-    const std::string path = "/tmp/lsx_shm_example";
-    if (shm.Create(path, 256)) {
-        std::cout << "  创建共享内存段成功，大小 " << shm.GetSize() << " 字节\n";
-
-        // 写入数据
-        std::vector<std::uint8_t> msg{static_cast<std::uint8_t>('H'), static_cast<std::uint8_t>('i')};
-        shm.Write(0, msg);
-
-        // 读回
-        auto back = shm.Read(0, 2);
-        std::cout << "  读回 " << back.size() << " 字节\n";
-
-        // 创建者负责销毁（析构也会 Detach）
-        shm.Destroy();
-        std::cout << "  已销毁共享内存段\n";
-    } else {
-        std::cout << "  创建失败（可能已存在或权限不足）\n";
-    }
+    // Linux 的 ftok 需要一个存在的路径。让独立的对象附加同一共享段。
+    example::TemporaryFile key;
+    mem::SharedMemory owner;
+    mem::SharedMemory reader;
+    constexpr std::size_t capacity = 256;
+    example::check(owner.Create(key.path, capacity) && reader.Open(key.path, capacity),
+                   "创建并附加共享内存段");
+    const Bytes message{'H', 'i'};
+    example::check(owner.Write(4, message) == message.size() && reader.Read(4, message.size()) == message,
+                   "跨对象读取共享数据");
+    reader.Detach();
+    example::check(owner.Destroy(), "创建者销毁共享段");
 }
 
-int main()
+int main() try
 {
-    demo_buffer();
-    demo_pipe();
-    demo_circular_queue();
-    demo_fifo();
+    demo_stream();
+    demo_queues();
+    demo_blocks();
     demo_shared_memory();
+    std::cout << "缓冲区、字节流、消息队列、固定块和共享内存验证通过\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

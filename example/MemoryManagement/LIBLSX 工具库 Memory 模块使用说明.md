@@ -1,14 +1,41 @@
 # LIBLSX 工具库 Memory 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_memory lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_memory|verify_example_memory)$')
+```
+
+[可运行源码](../../examples/example_memory.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 按数据形状选择组件
+
+| 数据和场景 | 组件 | 第一个练习 |
+|---|---|---|
+| 在已知偏移读取或更新几字节 | `Buffer` | `Fill → WriteAt → ReadAt → Resize`，检查实际读写长度 |
+| 分批传输不等长字节流 | `Pipe` | 先写三个字节，再分两次读出，确认读取会消耗数据 |
+| 保存 C++ 元素，按队首顺序取出 | `FIFO<T>`、`Queue<T>`、`CircularQueue<T>` | 先读空队列，再测试 FIFO、队满和循环回绕 |
+| 每条记录恰好占固定字节数 | `FixedSizeQueue`、`CircularFixedSizeQueue`、`FixedSizePipe` | 验证错长度、满、窥视、阻塞超时；两类固定队列均拒绝满队列写入 |
+| 将一段字节共享给其他进程 | `SharedMemory` | 创建者 `Create`，使用者 `Open`，读写偏移一致，最后 `Detach/Destroy` |
+
+入口是 `MemoryManagement/lsx_memory.h`，也可以单独包含组件头。Linux `SharedMemory` 使用 System V 共享内存，作为键的路径必须先存在。对象锁只协调同一对象内部访问，跨对象或跨进程的数据协议需要额外同步。要在线程间传递带所有权的对象，并在关闭时排空队列，使用 [Channel](../Channel/README.md)。
+
+`BRAMMapper` 通过 `/dev/mem` 访问板卡映射区，`RegisterAccess` 调用平台的 `devmem`。它们需要设备权限和厂商给出的地址范围。普通示例只验证软件容器与共享内存。真机验证请使用板卡资料明确标注为可读写的测试寄存器，根据寄存器宽度在授权测试台记录写入与读回结果。
+
+
 ## 概述
 
-`LIB_LSX::Memory` 是一个 C++ 工具库，提供了一系列用于内存管理和数据结构实现的模块。这些模块包括先进先出 (FIFO) 队列、管道 (Pipe)、循环队列 (CircularQueue)、通用队列 (Queue)、共享内存 (SharedMemory) 以及内存缓冲区 (Buffer)。为了满足现代多线程应用程序的需求，所有模块都设计为线程安全的，并提供了一致的接口和管理功能。
+`LSX_LIB::Memory` 是一个 C++ 工具库，提供了一系列用于内存管理和数据结构实现的模块。这些模块包括先进先出 (FIFO) 队列、管道 (Pipe)、循环队列 (CircularQueue)、通用队列 (Queue)、共享内存 (SharedMemory) 以及内存缓冲区 (Buffer)。为了满足现代多线程应用程序的需求，所有模块都设计为线程安全的，并提供了一致的接口和管理功能。
 
 库的主要特点：
 
 * **模块化设计:** 每个功能都由一个独立的类实现。
 * **面向对象:** 封装了数据和操作。
-* **命名空间:** 所有组件都位于 `LIB_LSX::Memory` 命名空间下。
+* **命名空间:** 所有组件都位于 `LSX_LIB::Memory` 命名空间下。
 * **线程安全:** 通过内部使用 `std::mutex` 和 `std::condition_variable` 保证在多线程环境下的安全访问。
 * **灵活的队列/管道:** 提供处理任意数据类型 (`template<T>`) 的队列和处理字节流的管道。
 * **固定大小块管理:** 提供专门用于高效管理固定大小内存块的队列和管道模块。
@@ -17,16 +44,16 @@
 
 ## 命名空间
 
-库中的所有类和函数都位于 `LIB_LSX::Memory` 命名空间下。在使用时，您可以通过以下方式引用：
+库中的所有类和函数都位于 `LSX_LIB::Memory` 命名空间下。在使用时，您可以通过以下方式引用：
 
 ```cpp
-LIB_LSX::Memory::Buffer myBuffer;
+LSX_LIB::Memory::Buffer myBuffer;
 ```
 
 或者，在函数或源文件顶部使用 `using namespace` 简化：
 
 ```cpp
-using namespace LIB_LSX::Memory;
+using namespace LSX_LIB::Memory;
 Buffer myBuffer;
 ```
 
@@ -462,10 +489,10 @@ reader.join();
 
 ### 8. CircularFixedSizeQueue 模块 (`CircularFixedSizeQueue`)
 
-实现一个存储固定大小内存块的有界循环队列。行为与 `FixedSizeQueue` 类似，但 Put 操作在队列满时会覆盖最旧的块。
+实现一个存储固定大小内存块的有界循环队列。行为与 `FixedSizeQueue` 类似，底层使用环形索引，满时 `Put()` 返回 `false`。
 
-* **用途:** 需要固定内存占用、固定大小块、且新数据可以覆盖旧数据的缓冲场景（如日志缓冲、音频/视频帧缓冲）。
-* **特点:** 有界，固定容量，线程安全，支持阻塞和非阻塞存取，满时覆盖。
+* **用途:** 需要固定内存占用和等长块的缓冲场景。
+* **特点:** 有界，固定容量，线程安全，支持阻塞和非阻塞存取，满时拒绝非阻塞写入。
 
 **类定义:**
 
@@ -485,18 +512,18 @@ CircularFixedSizeQueue(size_t block_size, size_t block_count); // 创建指定�
 
 **数据存取函数 (非阻塞):**
 
-* `bool Put(const uint8_t* data, size_t data_size);` : 将一个数据块放入队列尾部。`data_size` 必须等于 `BlockSize()`。如果队列满，会覆盖最旧的块，返回 `true`。大小不匹配返回 `false`。
+* `bool Put(const uint8_t* data, size_t data_size);` : 将一个数据块放入队列尾部。`data_size` 必须等于 `BlockSize()`。如果队列满或大小不匹配，返回 `false`。
 * `bool Put(const std::vector<uint8_t>& data);` : 放入 `std::vector<uint8_t>` 块。
 * `bool Get(uint8_t* buffer, size_t buffer_size);` : 从队列头部获取一个数据块。`buffer_size` 必须至少等于 `BlockSize()`。如果队列空或缓冲区太小，返回 `false`。
 * `std::optional<std::vector<uint8_t>> Get();` : 获取一个数据块，返回 `std::vector<uint8_t>`。
 * `bool Peek(uint8_t* buffer, size_t buffer_size) const;` : 查看队列头部的块（不移除）。行为类似非阻塞 Get。
-* `std::optional<std::vector<uint8_8t>> Peek() const;` : 查看队列头部的块，返回 `std::vector<uint8_t>`。
+* `std::optional<std::vector<uint8_t>> Peek() const;` : 查看队列头部的块，返回 `std::vector<uint8_t>`。
 
 **数据存取函数 (阻塞):**
 
-* `bool GetBlocking(uint8_t* buffer, size_t buffer_size, long timeout_ms = -1);` : 阻塞获取块，等待直到队列非空。超时机制同 `Pipe::ReadBlocking`。成功返回 `true`，超时返回 `false`。
+* `bool GetBlocking(uint8_t* buffer, size_t buffer_size, long timeout_ms = -1);` : 阻塞获取块，等待直到队列非空。正数毫秒等待，非正值立即检查。成功返回 `true`，超时返回 `false`。
 * `std::optional<std::vector<uint8_t>> GetBlocking(long timeout_ms = -1);` : 阻塞获取块，返回 `std::optional<std::vector<uint8_t>>`。
-* `bool PutBlocking(const uint8_t* data, size_t data_size, long timeout_ms = -1);` : 阻塞放入块，等待直到队列非满。由于循环队列满时会覆盖，此方法通常只在 `timeout_ms > 0` 且队列暂时满时等待，无限等待 (`-1`) 或非阻塞 (`0`) 行为通常是立即覆盖或失败（如果大小不匹配）。此处实现为等待直到有空间 *或者* 队列已满并等待超时后进行覆盖。成功返回 `true`，超时返回 `false`。
+* `bool PutBlocking(const uint8_t* data, size_t data_size, long timeout_ms = -1);` : 等待空位。正数毫秒等待，非正值立即检查。成功返回 `true`，超时或长度不符返回 `false`。
 * `bool PutBlocking(const std::vector<uint8_t>& data, long timeout_ms = -1);` : 阻塞放入块，接收 `std::vector<uint8_t>`。
 
 **状态函数:**
@@ -515,8 +542,8 @@ CircularFixedSizeQueue cfsq(8, 5); // 8 bytes per block, 5 blocks capacity
 std::vector<uint8_t> block_a(8, 0xA);
 std::vector<uint8_t> block_b(8, 0xB);
 for(int i=0; i<5; ++i) cfsq.Put(block_a); // Fill queue
-cfsq.Put(block_b); // Overwrites the first block_a
-if(auto b = cfsq.Get()) { // Should get a block_a (the second one put)
+bool added = cfsq.Put(block_b); // false：队列满，已有数据保留
+if (auto b = cfsq.Get()) { // 读到原队首 block_a
     // ... check content ...
 }
 if(auto b = cfsq.Get()) { // Should get block_b
@@ -559,9 +586,9 @@ FixedSizePipe(size_t block_size, size_t block_count); // 创建指定块大小�
 **数据存取函数 (阻塞):**
 
 * `bool ReadBlocking(uint8_t* buffer, size_t buffer_size, long timeout_ms = -1);` : 阻塞读取块，等待直到管道非空。超时机制同 `Pipe::ReadBlocking`。成功返回 `true`，超时返回 `false`。
-* `std::optional<std::vector<uint8_8t>> ReadBlocking(long timeout_ms = -1);` : 阻塞读取块，返回 `std::optional<std::vector<uint8_t>>`。
+* `std::optional<std::vector<uint8_t>> ReadBlocking(long timeout_ms = -1);` : 阻塞读取块，返回 `std::optional<std::vector<uint8_t>>`。
 * `bool WriteBlocking(const uint8_t* data, size_t data_size, long timeout_ms = -1);` : 阻塞写入块，等待直到管道非满。超时机制同 `Pipe::WriteBlocking`。成功返回 `true`，超时返回 `false`。
-* `bool WriteBlocking(const std::vector<uint8_8t>& data, long timeout_ms = -1);` : 阻塞写入块，接收 `std::vector<uint8_t>`。
+* `bool WriteBlocking(const std::vector<uint8_t>& data, long timeout_ms = -1);` : 阻塞写入块，接收 `std::vector<uint8_t>`。
 
 **状态函数:**
 

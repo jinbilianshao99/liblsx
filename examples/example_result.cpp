@@ -13,6 +13,8 @@
  *     不想 assert 就用 valueOr / isOk 分支。
  */
 
+#include "example_check.h"
+
 #include "Result/Result.h"
 
 #include <iostream>
@@ -27,7 +29,7 @@ static rs::Result<int, std::string> parse_port(const std::string& s)
     return rs::Err(std::string("无法解析: ") + s);
 }
 
-int main()
+int main() try
 {
     std::cout << "===== Result 统一错误处理示例 =====\n";
 
@@ -58,5 +60,15 @@ int main()
         std::cout << "  保存失败: " << save_result.error() << "\n";
     }
 
+    example::check(ok.isOk() && ok.value() == 8080, "成功分支携带端口");
+    example::check(bad.isErr() && !bad.error().empty() && port == 8080, "失败分支及默认值");
+    example::check(doubled.isOk() && doubled.value() == 16160, "map 映射成功值");
+    const auto mapped_error = bad.map([](int v) { return v * 2; });
+    example::check(mapped_error.isErr() && mapped_error.error() == bad.error(), "map 保留原始错误");
+    example::check(rs::OkVoid().isOk() && save_result.isErr(), "void 成功与错误");
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

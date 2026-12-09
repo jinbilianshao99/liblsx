@@ -1,5 +1,24 @@
 # LIBLSX 工具库 Bus 模块使用说明（嵌入式 Linux）
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_bus lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_bus|verify_example_bus)$')
+```
+
+[可运行源码](../../examples/example_bus.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先用模拟设备，再接板卡
+
+`I2cBus` 的从机地址是 7 位地址。用 `writeRegister8/readRegister8` 访问 8 位寄存器地址，用 `writeRegister16/readRegister16` 访问 16 位地址，用 `readBlock/writeBlock` 传递连续字节。 `SpiBus` 用 `setMode()/setBitsPerWord()/setSpeedHz()/setLsbFirst()` 配置模式、位宽、速率和位序，再用 `transfer()` 收发同长度数据。每次先检查 `isOk()`，失败读取 `error()`。
+
+示例通过 socketpair 注入 fd，模拟端预先准备响应，并逐字节核对库发出的地址和数据。自动验证覆盖寄存器、块、探测及 SPI 传输，也检查错误参数和关闭行为。真实设备 ioctl、I²C 硬件探测、SPI 时钟和连线需在目标板确认。用设备数据手册给出的安全测试寄存器及 SPI 回环夹具进行读写验证。
+
+
 ## 模块概述
 
 Bus 模块封装 Linux 用户态最常用的两种板级总线：**I2C**（/dev/i2c-N）与 **SPI**（/dev/spidevX.Y）。面向嵌入式 Linux，通过标准 ioctl 与字符设备交互，无需内核模块或额外库。

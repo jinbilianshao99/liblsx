@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -18,6 +19,7 @@ namespace lsx_test {
 struct TestCase {
     std::string suite;
     std::string name;
+    std::string source;
     std::function<void()> fn;
 };
 
@@ -32,14 +34,26 @@ inline int& failure_count() {
 }
 
 struct Registrar {
-    Registrar(const std::string& suite, const std::string& name, std::function<void()> fn) {
-        registry().push_back({suite, name, std::move(fn)});
+    Registrar(const char* suite, const char* name, const char* path, std::function<void()> fn) {
+        const std::string source(path);
+        registry().push_back({suite, name, source.substr(source.find_last_of("/\\") + 1),
+                              std::move(fn)});
     }
 };
 
-inline int run_all() {
+inline int run_all(const std::vector<std::string>& sources = {}) {
+    for (const auto& source : sources) {
+        const auto& cases = registry();
+        if (std::none_of(cases.begin(), cases.end(), [&](const TestCase& test) { return test.source == source; })) {
+            std::fprintf(stderr, "没有为 %s 注册测试用例\n", source.c_str());
+            return 2;
+        }
+    }
     int passed = 0, failed = 0;
     for (const auto& tc : registry()) {
+        if (!sources.empty() && std::find(sources.begin(), sources.end(), tc.source) == sources.end()) {
+            continue;
+        }
         std::printf("[ RUN  ] %s.%s\n", tc.suite.c_str(), tc.name.c_str());
         std::fflush(stdout);
         try {
@@ -63,7 +77,7 @@ inline int run_all() {
 
 #define LSX_TEST(suite, name) \
     static void lsx_test_##suite##_##name(); \
-    static lsx_test::Registrar lsx_reg_##suite##_##name(#suite, #name, lsx_test_##suite##_##name); \
+    static lsx_test::Registrar lsx_reg_##suite##_##name(#suite, #name, __FILE__, lsx_test_##suite##_##name); \
     static void lsx_test_##suite##_##name()
 
 #define LSX_EXPECT_TRUE(cond) \

@@ -14,6 +14,8 @@
  *   - Condition 的 wait 带谓词，返回前自动重新检查条件，天然免疫虚假唤醒。
  */
 
+#include "example_check.h"
+
 #include "LockManager/LockGuard.h"
 #include "LockManager/SharedLockGuard.h"
 #include "LockManager/MultiLockGuard.h"
@@ -50,6 +52,7 @@ static void demo_lock_guard()
     std::thread t1(worker), t2(worker);
     t1.join();
     t2.join();
+    example::check(counter == 2000, "独占锁保护计数");
     std::cout << "  两个线程各加 1000 次，结果 " << counter << "（应为 2000）\n";
 }
 
@@ -79,6 +82,7 @@ static void demo_shared_lock()
     w.join();
     r1.join();
     r2.join();
+    example::check(data == 100, "共享锁与独占写锁");
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +108,7 @@ static void demo_multi_lock()
     t1.join();
     t2.join();
 
-    // 净额不变（+30-30-50+50），且没有死锁
+    example::check(balance_a == 20 && balance_b == 180, "反序加锁的转账结果");
     std::cout << "  转账后 a=" << balance_a << ", b=" << balance_b
               << "（总和应仍为 200）\n";
 }
@@ -120,13 +124,15 @@ static void demo_condition()
     lm::Condition cv;
     bool ready = false;
     int value = 0;
+    int received = 0;
 
     // 消费者：等待 ready 为真
     std::thread consumer([&]() {
         std::unique_lock<std::mutex> lock(m);
         // 带谓词的 wait：内部循环检查 pred，免疫虚假唤醒
         cv.wait(lock, [&] { return ready; });
-        std::cout << "  [consumer] 收到 value = " << value << "\n";
+        received = value;
+        std::cout << "  [consumer] 收到 value = " << received << "\n";
     });
 
     // 生产者：写入数据后置 ready 并通知
@@ -142,13 +148,18 @@ static void demo_condition()
 
     producer.join();
     consumer.join();
+    example::check(received == 99, "条件变量传递已就绪的数据");
 }
 
-int main()
+int main() try
 {
     demo_lock_guard();
     demo_shared_lock();
     demo_multi_lock();
     demo_condition();
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

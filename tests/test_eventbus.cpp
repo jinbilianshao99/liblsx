@@ -121,10 +121,17 @@ LSX_TEST(EventBus, CopiedSubscriptionSingleUnsubscribe) {
     std::atomic<int> n{0};
     auto sub = bus.subscribe<EvData>([&](const EvData&) { ++n; });
     EventBus::Subscription copy = sub;  // 句柄拷贝共享状态
+    auto reassigned = bus.subscribe<EvClick>([](const EvClick&) {});
+    reassigned = copy; // 替换已有订阅时，先移除旧类型中的回调。
+    LSX_EXPECT_EQ(bus.subscriberCount<EvClick>(), std::size_t(0));
+    copy = sub; // 指向同一订阅的赋值不应解除它。
+    copy = std::move(reassigned);
+    LSX_EXPECT_TRUE(copy.isValid() && !reassigned.isValid());
     copy.unsubscribe();
     sub.unsubscribe();  // 幂等：第二份退订不应出错
     bus.publish(EvData{"x"});
     LSX_EXPECT_EQ(n.load(), 0);
+    LSX_EXPECT_EQ(bus.subscriberCount<EvData>(), std::size_t(0));
 }
 
 LSX_TEST(EventBus, MovedSubscriptionStillWorks) {
@@ -138,6 +145,10 @@ LSX_TEST(EventBus, MovedSubscriptionStillWorks) {
     bus.publish(EvData{"m"});
     LSX_EXPECT_EQ(n.load(), 1);
     LSX_EXPECT_TRUE(sub.isValid());
+    EventBus::Subscription moved(std::move(sub));
+    LSX_EXPECT_TRUE(!sub.isValid() && moved.isValid());
+    moved.unsubscribe();
+    LSX_EXPECT_EQ(bus.subscriberCount<EvData>(), std::size_t(0));
 }
 
 LSX_TEST(EventBus, ConcurrentPublishSerialize) {

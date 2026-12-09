@@ -1,130 +1,108 @@
-/**
- * @file example_datatransfer.cpp
- * @brief LIBLSX DataTransfer 模块使用示例
- *
- * 演示内容：
- *   1. UDP 客户端 -> UDP 服务器 回环（同机收发一条消息）
- *   2. TCP 客户端 -> TCP 服务器 回环（面向连接，单客户端模型）
- *   3. CommunicationFactory 工厂按枚举创建通信对象
- *
- * 关键点：
- *   - 所有通信类都实现 ICommunication 接口：create()/send()/receive()/close()，
- *     且 receive() 返回值约定一致：>0 字节数，0 超时/无数据（或 TCP 对端关闭），<0 错误。
- *   - TcpServer 是"单客户端"模型：acceptConnection() 阻塞等一个客户端；
- *     本示例用"服务器先收、客户端后发"的顺序避免 accept 阻塞。
- *   - 示例只用回环地址 127.0.0.1，无需真实网络。
- */
-
+// 只和本机通信。UDP 每次接收一份数据报，TCP 按应用约定循环读满消息。
+#include "example_check.h"
 #include "DataTransfer/CommunicationFactory.h"
+#include "DataTransfer/SerialPort.h"
 #include "DataTransfer/TcpClient.h"
 #include "DataTransfer/TcpServer.h"
 #include "DataTransfer/UdpClient.h"
 #include "DataTransfer/UdpServer.h"
 
-#include <cstring>
-#include <iostream>
-#include <thread>
-#include <vector>
+#include <array>
+#include <cstdlib>
+#include <fcntl.h>
+#include <memory>
+#include <poll.h>
+#include <string>
+#include <unistd.h>
 
 namespace dt = LSX_LIB::DataTransfer;
 
-// ---------------------------------------------------------------------------
-// 演示 1：UDP 客户端/服务器回环
-// ---------------------------------------------------------------------------
-static void demo_udp_loopback()
+static void demo_udp()
 {
-    std::cout << "\n===== 演示 1：UDP 回环 =====\n";
+    constexpr int port = 9001;
+    dt::UdpServer server(port);
+    dt::UdpClient client("127.0.0.1", port);
+    example::check(server.create() && client.create(), "初始化 UDP");
+    example::check(server.setReceiveTimeout(1000) && client.setReceiveTimeout(1000), "配置 UDP 接收超时");
 
-    dt::UdpServer server(9001);          // 服务器绑 9001 端口
-    dt::UdpClient client("127.0.0.1", 9001);  // 客户端目标是本机 9001
+    const std::array<std::uint8_t, 3> payload{'u', 'd', 'p'};
+    example::check(client.send(payload.data(), payload.size()), "发送 UDP 数据报");
+    std::array<std::uint8_t, 64> buffer{};
+    int received = server.receive(buffer.data(), buffer.size());
+    example::check(received == 3 && std::string(buffer.begin(), buffer.begin() + received) == "udp",
+                   "服务端收到完整 UDP 数据报");
 
-    if (!server.create() || !client.create()) {
-        std::cerr << "  UDP 创建失败\n";
-        return;
+    // 当前 UdpServer 接口没有目标地址参数，send 返回 false。
+    example::check(!server.send(payload.data(), payload.size()), "UDP 服务端拒绝无目标地址的发送");
+}
+
+static void demo_tcp()
+{
+    constexpr int port = 9002;
+    dt::TcpServer server(port);
+    dt::TcpClient client("127.0.0.1", port);
+    example::check(server.create(), "TCP 服务端监听");
+    example::check(client.create() && server.acceptConnection(), "连接并接受 TCP 客户端");
+    example::check(server.setReceiveTimeout(1000), "设置 TCP 接收超时");
+
+    const std::array<std::uint8_t, 3> payload{'t', 'c', 'p'};
+    example::check(client.send(payload.data(), payload.size()), "TCP 客户端发送");
+    std::array<std::uint8_t, 3> received{};
+    std::size_t offset = 0;
+    while (offset < received.size()) {
+        const int n = server.receive(received.data() + offset, received.size() - offset);
+        example::check(n > 0, "TCP 服务端读完消息");
+        offset += static_cast<std::size_t>(n);
     }
-
-    // 客户端发送一条数据报
-    const char* msg = "hello udp";
-    client.send(reinterpret_cast<const std::uint8_t*>(msg), std::strlen(msg));
-
-    // 服务器接收（阻塞；数据报未到时 recvfrom 会一直等）
-    std::vector<std::uint8_t> buf(256);
-    int n = server.receive(buf.data(), buf.size());
-    if (n > 0) {
-        std::cout << "  [server] 收到 " << n << " 字节: "
-                  << std::string(buf.begin(), buf.begin() + n) << "\n";
-    }
-
+    example::check(received == payload, "TCP 数据内容一致");
+    example::check(client.setReceiveTimeout(1000), "设置 TCP 客户端接收超时");
+    std::uint8_t ack = 0x06;
+    example::check(server.send(&ack, 1), "TCP 服务端回应");
+    ack = 0;
+    example::check(client.receive(&ack, 1) == 1 && ack == 0x06, "TCP 客户端收到回应");
     client.close();
-    server.close();
+    server.closeClientConnection();
 }
 
-// ---------------------------------------------------------------------------
-// 演示 2：TCP 客户端/服务器回环（单客户端模型）
-// ---------------------------------------------------------------------------
-static void demo_tcp_loopback()
+static void demo_serial()
 {
-    std::cout << "\n===== 演示 2：TCP 回环 =====\n";
+    // Linux 伪终端的主端模拟设备，从端交给 SerialPort。
+    struct Terminal {
+        int fd = ::posix_openpt(O_RDWR | O_NOCTTY);
+        ~Terminal() { if (fd >= 0) ::close(fd); }
+    } device;
+    example::check(device.fd >= 0 && ::grantpt(device.fd) == 0 && ::unlockpt(device.fd) == 0,
+                   "创建 Linux 伪终端");
+    const char* path = ::ptsname(device.fd);
+    example::check(path != nullptr, "取得串口设备路径");
+    dt::SerialPort serial(path, 115200);
+    example::check(serial.create(), "配置并打开串口");
 
-    dt::TcpServer server(9002);
-    dt::TcpClient client("127.0.0.1", 9002);
-
-    if (!server.create() || !client.create()) {
-        std::cerr << "  TCP 创建失败\n";
-        return;
-    }
-
-    // TcpServer::acceptConnection() 会阻塞到有客户端连入。
-    // 所以把它放到子线程里跑，主线程随后让客户端发数据。
-    std::thread acceptor([&server]() {
-        server.acceptConnection();        // 阻塞等待客户端
-        std::cout << "  [server] 已接受客户端连接\n";
-    });
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    // 客户端发送（connect 已在 create 里完成）
-    const char* msg = "hello tcp";
-    client.send(reinterpret_cast<const std::uint8_t*>(msg), std::strlen(msg));
-
-    // 服务器接收
-    std::vector<std::uint8_t> buf(256);
-    int n = server.receive(buf.data(), buf.size());
-    if (n > 0) {
-        std::cout << "  [server] 收到 " << n << " 字节: "
-                  << std::string(buf.begin(), buf.begin() + n) << "\n";
-    }
-
-    acceptor.join();
-    client.close();
-    server.close();
+    std::uint8_t byte = 0xA5;
+    example::check(::write(device.fd, &byte, 1) == 1, "模拟设备发送");
+    byte = 0;
+    example::check(serial.receive(&byte, 1) == 1 && byte == 0xA5, "串口收到设备字节");
+    example::check(serial.send(&byte, 1), "串口发送");
+    pollfd ready{device.fd, POLLIN, 0};
+    byte = 0;
+    example::check(::poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN) &&
+                   ::read(device.fd, &byte, 1) == 1 && byte == 0xA5, "模拟设备收到回应");
+    serial.close();
 }
 
-// ---------------------------------------------------------------------------
-// 演示 3：工厂模式创建通信对象
-// ---------------------------------------------------------------------------
-static void demo_factory()
+int main() try
 {
-    std::cout << "\n===== 演示 3：CommunicationFactory 工厂 =====\n";
+    demo_udp();
+    demo_tcp();
+    demo_serial();
 
-    // 按枚举创建：TCP_CLIENT 目标 127.0.0.1:9003
-    auto comm = dt::CommunicationFactory::create(
-        dt::CommType::TCP_CLIENT, "127.0.0.1", 9003);
-
-    if (comm) {
-        std::cout << "  [factory] 成功创建 TCP_CLIENT 对象\n";
-        // 通过 ICommunication 接口统一操作（无需知道具体类型）
-        // comm->create(); comm->send(...); comm->receive(...); comm->close();
-    } else {
-        std::cout << "  [factory] 创建失败\n";
-    }
-    // unique_ptr 离开作用域自动释放
-}
-
-int main()
-{
-    demo_udp_loopback();
-    demo_tcp_loopback();
-    demo_factory();
+    std::unique_ptr<dt::ICommunication> transport =
+        dt::CommunicationFactory::create(dt::CommType::TCP_CLIENT, "127.0.0.1", 9002);
+    example::check(dynamic_cast<dt::TcpClient*>(transport.get()) != nullptr, "工厂创建对应的 TCP 客户端");
+    std::cout << "TCP/UDP、本地伪终端串口与通信工厂验证通过\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

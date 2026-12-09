@@ -1,5 +1,27 @@
 # LIBLSX 工具库 EventBus 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_eventbus lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_eventbus|verify_example_eventbus)$')
+```
+
+[可运行源码](../../examples/example_eventbus.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 订阅句柄决定回调的生命周期
+
+1. 为需要区分的事件定义结构体，例如 `struct SensorData { int value; };`。
+2. 用 `auto subscription = bus.subscribe<SensorData>(handler);` 保存句柄。
+3. 调用 `bus.publish(SensorData{42})`。本次发布在当前线程完成回调。
+4. 用 `subscription.unsubscribe()` 立即退订，或在句柄作用域结束时自动退订。
+
+复制句柄会共享同一次订阅，任一副本析构也会让其余副本失效。移动句柄会转移订阅。多个线程发布时，同一回调可能并发执行，捕获的共享数据应使用互斥锁或原子变量。发布使用订阅快照，回调中可以再次发布或退订。示例验证嵌套转发、自退订、作用域退订和订阅计数。
+
+
 ---
 
 ## 目录
@@ -138,8 +160,7 @@ unsubscribe/isValid 均安全（不会回访已销毁的总线）——这是测
 publish 在**调用者线程**同步分发给全部订阅者——回调与 publish 调用方
 在同一线程执行。这带来两个推论：
 
-* 订阅回调本身**不需要**是线程安全的，只要同一订阅者的回调不会从多个
-  线程并发触发（同步分发天然满足）
+* 只在同一个线程发布时，同一回调不会被多个发布线程同时调用。多个发布线程需要同步回调访问的共享数据。
 * publish 的耗时 = 全部订阅回调耗时之和，重回调会拖慢发布方
 
 ### 多线程并发发布

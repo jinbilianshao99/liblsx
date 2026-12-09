@@ -1,5 +1,24 @@
 # LIBLSX 工具库 IPC 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_ipc lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_ipc|verify_example_ipc)$')
+```
+
+[可运行源码](../../examples/example_ipc.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 从同机双向握手开始
+
+服务端先在独立路径调用 `IpcServer::create()`，监听就绪后客户端 `IpcClient::create()` 连接，再由服务端调用 `acceptClient()`。同一服务端对象只有一个活动客户端。 `closeClient()` 仅断开当前连接，`close()` 同时停止监听并清理路径。
+
+流式套接字的 `send()` 负责发送给定字节数，`receive()` 可能只读到其中一部分。示例约定发送三字节，再用一字节应答确认。 `receive()` 返回正数表示实际字节数，返回 0 可能是超时或对端关闭，返回负数表示错误。选择应用专用路径，避免覆盖其他进程的 socket 文件。专项用例覆盖超时、旧路径、连接切换、断线和大数据收发。
+
+
 ---
 
 ## 目录
@@ -80,7 +99,7 @@ client.close();
 | `bool create()` | 创建监听 socket 并绑定；自动清理残留旧 socket 文件 |
 | `bool acceptClient()` | 阻塞接受一个客户端（可超时） |
 | `bool send(const uint8_t*, size_t)` | 向当前客户端全量发送 |
-| `int receive(uint8_t*, size_t)` | 接收：>0 字节数，0=超时，-1=错误 |
+| `int receive(uint8_t*, size_t)` | 接收：>0 字节数，0=超时或对端关闭，-1=错误 |
 | `void closeClient()` | 断开当前客户端（可继续 accept 下一个） |
 | `void close()` | 关闭监听并删除 socket 文件 |
 | `bool setReceiveTimeout(int ms)` | 设置超时（<=0 永久阻塞） |

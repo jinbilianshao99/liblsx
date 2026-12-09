@@ -1,5 +1,24 @@
 # LIBLSX 工具库 StateMachine 模块使用说明（通用可扩展状态机）
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_statemachine lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_statemachine|verify_example_statemachine)$')
+```
+
+[可运行源码](../../examples/example_statemachine.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先写一张转换表
+
+以 `当前状态 → 事件 → 下一状态` 为基本单元。给需要判定条件的转换加 guard，需要更新上下文的转换加 action。以 `currentState()` 查看当前状态，`isIn()` 判断当前状态是否属于父层次。子状态没有精确规则时会查找父层次，`addAnyTransition()` 可补充通配规则。
+
+主循环调用 `tick(ms)` 推进相对时间，参数是毫秒增量。使用 `TimerDriven` 时由 `TimerWheel` 驱动。 `onTransition()` 和 `history()` 适合诊断，`toDot()` 可检查注册的边。Context 由调用方持有，应至少与状态机同寿命。示例验证 guard 成功与拒绝、父层次、通配、到期和历史导出；专项用例覆盖重入、并发及计时器适配。
+
+
 ## 模块概述
 
 StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖** 的通用有限状态机，面向嵌入式 Linux 的设备控制、协议会话、流程编排。命名空间：LSX_LIB::StateMachine。
@@ -11,7 +30,7 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
 | 层次状态 | 子状态未定义转换时回退到父状态（父子继承 + 子覆盖） |
 | 可观测 | 转换历史、全局观察钩子、Graphviz DOT 导出 |
 | 可组合 | 可选 TimerWheel 适配器实现真实时钟驱动超时 |
-| 嵌入式友好 | 无内部线程、tick() 由主循环驱动，确定性、无动态分配热路径 |
+| 嵌入式友好 | 无内部线程、tick() 由主循环驱动，适合由应用控制转换时机 |
 | 重入安全 | 动作内再次 dispatch 排队而非递归；recursive_mutex 保护 |
 
 ## 快速上手

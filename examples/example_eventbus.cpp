@@ -1,79 +1,52 @@
-/**
- * @file example_eventbus.cpp
- * @brief LIBLSX EventBus 模块使用示例
- *
- * 演示内容：
- *   1. 类型安全发布-订阅（事件类型即路由键）
- *   2. RAII 订阅句柄（析构自动退订）
- *   3. 回调内嵌套发布 / 退订自己
- *
- * 关键点：
- *   - publish 在调用者线程同步分发，回调串行执行。
- *   - 回调内再 publish/subscribe/unsubscribe 都安全（回调在锁外执行）。
- */
+// 保存订阅句柄，回调才会在后续 publish 中运行。
+#include "example_check.h"
+#include "EventBus/lsx_eventbus.h"
 
-#include "EventBus/EventBus.h"
-
-#include <iostream>
-#include <string>
+#include <vector>
 
 namespace eb = LSX_LIB::EventBus;
 
-// 事件类型：用自定义 struct 而不是裸类型，类型安全 + 可读
-struct SensorData {
-    int id;
-    double value;
-};
+struct SensorData { int value; };
+struct ReadingRequested {};
 
-struct LogEvent {
-    std::string message;
-};
-
-int main()
+int main() try
 {
-    std::cout << "===== EventBus 事件总线示例 =====\n";
-
     eb::EventBus bus;
-
-    // ---- 1) 订阅：handler 在 publish 调用者线程执行 ----
-    auto sub1 = bus.subscribe<SensorData>([](const SensorData& e) {
-        std::cout << "  [sub1] 收到传感器 " << e.id << " = " << e.value << "\n";
+    std::vector<int> readings;
+    auto sensor = bus.subscribe<SensorData>([&](const SensorData& event) {
+        readings.push_back(event.value);
     });
 
-    // 订阅计数查询
-    std::cout << "  SensorData 订阅者数: " << bus.subscriberCount<SensorData>() << "\n";
-
-    // ---- 2) 发布 ----
-    bus.publish(SensorData{1, 3.14});
-    bus.publish(SensorData{2, 2.71});
-
-    // ---- 3) 回调内嵌套发布 + 退订自己 ----
-    auto sub2 = bus.subscribe<SensorData>([](const SensorData& e) {
-        std::cout << "  [sub2] 收到 id=" << e.id << "，只处理这一次\n";
-        // 退订自己：句柄已被 lambda 捕获（需先声明后赋值）
+    // 发布 ReadingRequested 后，回调同步转发 SensorData。
+    auto bridge = bus.subscribe<ReadingRequested>([&](const ReadingRequested&) {
+        bus.publish(SensorData{42});
     });
-    (void)sub2;   // 本示例只演示"订阅即返回句柄"，嵌套退订见下方 sub3
+    example::check(sensor.isValid() && bridge.isValid(), "订阅句柄有效");
 
-    // 嵌套发布演示：收到 LogEvent 时再发一条 SensorData
-    bus.subscribe<LogEvent>([&bus](const LogEvent& e) {
-        std::cout << "  [log] " << e.message << "，顺带转发成 SensorData\n";
-        bus.publish(SensorData{9, 9.9});   // 回调内再 publish：安全
+    int once_count = 0;
+    eb::Subscription once;
+    once = bus.subscribe<SensorData>([&](const SensorData&) {
+        ++once_count;
+        once.unsubscribe(); // 调用发生在回调快照的分发过程中。
     });
 
-    bus.publish(LogEvent{"一条日志事件"});
-
-    // ---- 4) RAII：句柄析构自动退订 ----
+    int scoped_count = 0;
     {
-        auto scoped = bus.subscribe<SensorData>([](const SensorData&) {
-            std::cout << "  [scoped] 只在作用域内有效\n";
-        });
-        bus.publish(SensorData{3, 1.0});   // scoped 会收到
-    }  // scoped 析构 -> 自动退订
+        auto scoped = bus.subscribe<SensorData>([&](const SensorData&) { ++scoped_count; });
+        example::check(bus.subscriberCount<SensorData>() == 3, "三个传感器订阅");
+        bus.publish(ReadingRequested{});
+    } // scoped 析构自动退订。
+    bus.publish(SensorData{43});
 
-    bus.publish(SensorData{4, 2.0});   // scoped 已退订，不再收到
-    std::cout << "  SensorData 订阅者数（scoped 退出后）: "
-              << bus.subscriberCount<SensorData>() << "\n";
-
-    sub1.unsubscribe();               // 手动退订（幂等）
+    example::check(readings == std::vector<int>{42, 43}, "同步发布及嵌套转发");
+    example::check(once_count == 1 && !once.isValid() && scoped_count == 1, "自退订和 RAII 退订");
+    sensor.unsubscribe();
+    bridge.unsubscribe();
+    example::check(bus.subscriberCount<SensorData>() == 0, "所有传感器形式的订阅均已解除");
+    std::cout << "EventBus 发布、转发、计数与退订验证通过\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

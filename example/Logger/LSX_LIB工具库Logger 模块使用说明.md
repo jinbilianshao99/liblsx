@@ -1,5 +1,24 @@
 # LSX_LIB::Logger 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_logger lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_logger|verify_example_logger)$')
+```
+
+[可运行源码](../../examples/example_logger.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 从第一条日志开始
+
+包含 `Logger/Logger.h`，用 `LoggerConfig` 指定 `level`、`mode`，创建 `Logger` 后调用 `LSX_LOG_INFO(logger, "启动")`。宏自动传入文件名、行号和函数名。运行时可用 `SetLogLevel()` 调节过滤级别，用 `SetOutputMode()` 切换到初始化时已配置的文件路径。
+
+选 `OutputMode::File` 时先准备可写目录。正数 `maxLines` 限制文件保留的行数。示例把文件上限设为三行并写入五条消息，调用 `Flush()` 后重新读取文件，确认首行是第 3 条、末行是第 5 条，同时确认低级别日志被过滤。专项用例覆盖并发写入、格式元数据和轮转。
+
+
 ## 1. 简介
 
 `LSX_LIB::Logger` 是一个为 C++ 应用程序设计的轻量级、多功能日志模块。它旨在提供一种简单易用且功能丰富的日志记录方案，主要特性包括：
@@ -39,7 +58,7 @@ LSX_LIB/Logger
     在您的 C++源文件中，主要包含 `Logger.h` 即可，它会间接包含其他必要的模块内头文件。
 
     ```cpp
-    #include "LSX_LIB/Logger/Logger.h" // 假设 LSX_LIB 目录在您的包含路径中，或者使用相对路径
+    #include "Logger/Logger.h" // 假设 LSX_LIB 目录在您的包含路径中，或者使用相对路径
     ```
 
 2.  **命名空间**：
@@ -52,22 +71,9 @@ LSX_LIB/Logger
     // LSX_LIB::Logger::LoggerConfig config;
     ```
 
-### 2.3 编译
+### 2.3 编译与链接
 
-编译时请确保链接所有相关的 `.cpp` 文件，并启用 C++17 (或至少 C++11，但 C++17 用于 `std::filesystem` 等特性会更好，尽管此模块已做兼容处理) 和多线程支持。
-
-**Linux (g++) 示例：**
-
-```bash
-g++ -std=c++17 -pthread \
-    YourApp.cpp \
-    LSX_LIB/Logger/LogFormatter.cpp \
-    LSX_LIB/Logger/LogWriter.cpp \
-    LSX_LIB/Logger/Logger.cpp \
-    -o YourAppExecutable
-```
-
-(您可能需要根据项目结构调整路径和编译命令。)
+在应用的 CMake 项目中调用 `add_subdirectory(path/to/liblsx liblsx)`，然后链接 `lsx_static`。若构建配置选择 `TARGET_TYPE=shared`，链接 `lsx_shared`。库目标会传递头文件路径、C++17 和线程依赖。完整写法见 [CMake 集成](../../README.md#集成到其他-cmake-项目)。
 
 ## 3. 核心概念
 
@@ -118,7 +124,7 @@ struct LoggerConfig {
 首先，配置 `LoggerConfig` 对象，然后用它来创建 `Logger` 实例。
 
 ```cpp
-#include "LSX_LIB/Logger/Logger.h"
+#include "Logger/Logger.h"
 
 int main() {
     LSX_LIB::Logger::LoggerConfig config;
@@ -232,7 +238,7 @@ LSX_LIB::Logger::OutputMode currentMode = logger.GetOutputMode();
 ## 6. 完整示例参考
 
 ```c++
-#include "Logger.h" // 会包含 LogCommon.h 等
+#include "Logger/Logger.h"
 #include <iostream>
 #include <vector>
 #include <thread>
@@ -393,6 +399,6 @@ int main() {
 * **性能考虑**：日志记录，特别是文件I/O和复杂的格式化，本身具有一定的性能开销。虽然此模块已考虑线程安全，但在极高并发和性能敏感的场景下，可以考虑更高级的异步日志方案（本模块未直接提供）。
 * **文件路径与权限**：当使用文件输出时，请确保指定的 `filepath` 对于应用程序是可写的。如果路径无效或权限不足，`FileWriter` 会尝试向 `std::cerr` 输出错误信息。
 * **错误处理**：模块内部的关键错误（如无法打开日志文件）会尝试输出到 `std::cerr`。
-* **头文件包含**：通常情况下，您只需要 `#include "LSX_LIB/Logger/Logger.h"`。
+* **头文件包含**：通常情况下，您只需要 `#include "Logger/Logger.h"`。
 
 ---

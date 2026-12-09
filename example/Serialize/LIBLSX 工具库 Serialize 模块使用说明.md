@@ -1,5 +1,24 @@
 # LIBLSX 工具库 Serialize 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_serialize lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_serialize|verify_example_serialize)$')
+```
+
+[可运行源码](../../examples/example_serialize.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先约定字段和读取顺序
+
+`BinaryWriter` 将数值和字符串写入字节向量。固定布局需让读者按同样的顺序调用对应的 `read*`。定宽多字节值使用小端。小整数用 `writeVarint()`，有符号且绝对值较小的整数用 `writeVarintZZ()`。文本和二进制使用长度前缀，二进制可以包含零字节。
+
+`BinaryReader` 借用输入内存。读完前保持原字节向量存活，避免会导致重分配的修改。把 `fail()/error()` 与读到的数值一起判断，零值可能是合法字段。可扩展协议用稳定的字段编号和 `WireType`，新版本接收端按 tag 取值并允许跳过未知 tag。示例覆盖全部定宽类型、浮点、布尔、varint、字节串、TLV 及截断输入。
+
+
 ---
 
 ## 目录

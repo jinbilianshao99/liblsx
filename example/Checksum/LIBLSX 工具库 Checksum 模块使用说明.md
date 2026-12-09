@@ -1,5 +1,24 @@
 # LIBLSX 工具库 Checksum 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_checksum lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_checksum|verify_example_checksum)$')
+```
+
+[可运行源码](../../examples/example_checksum.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先核对协议给出的多项式和线上字节序
+
+把同一向量同时跑过库和设备手册的期望值。示例用 ASCII 字符串 `123456789`，CRC8 应得 `0xF4`，CRC16 Modbus 应得 `0x4B37`，CRC16 CCITT-FALSE 应得 `0x29B1`，CRC32 应得 `0xCBF43926`。可用 `calc()` 一次处理，也可在多次 `update()` 后读 `value()`，处理下一帧前先 `reset()`。
+
+Modbus 将校验值的低字节首先放上总线。对 `0x4B37` 应发送 `37 4B`，可显式用掩码及移位拆字节。 `littleEndian()` 返回交换高低字节后的整数值，适合按高字节、低字节顺序拆分。示例同时验证累加和、补码、异或与 Fletcher16。
+
+
 ## 模块概述
 
 Checksum 提供嵌入式通信最常用的校验算法，纯头文件、零依赖、表驱动（constexpr 生成，无全局初始化、无动态分配）。全部为**增量式接口**，适合流式帧校验。命名空间：LSX_LIB::Checksum。

@@ -13,6 +13,8 @@
  *   - 计算表为 constexpr 生成，无运行时初始化开销、无动态分配。
  */
 
+#include "example_check.h"
+
 #include "Checksum/Checksum.h"
 
 #include <cstdint>
@@ -20,12 +22,12 @@
 
 namespace ck = LSX_LIB::Checksum;
 
-int main()
+int main() try
 {
     std::cout << "===== Checksum 校验算法示例 =====\n";
 
     // 待校验数据
-    const std::uint8_t data[] = {0x31, 0x32, 0x33, 0x34};   // "1234"
+    const std::uint8_t data[] = {0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39}; // "123456789"
     const std::size_t len = sizeof(data);
 
     // ---- 1) 一次性计算（静态 calc）----
@@ -47,7 +49,7 @@ int main()
     // ---- 2) 增量式：分段喂数据，结果与一次性一致 ----
     ck::Crc32 crc;
     crc.update(data, 2);          // 先喂前 2 字节
-    crc.update(data + 2, 2);      // 再喂后 2 字节
+    crc.update(data + 2, len - 2); // 再喂剩余字节
     std::cout << "  CRC32 分段喂入 = 0x" << std::hex << crc.value() << std::dec;
     std::cout << "（应与上面一次性结果一致）\n";
 
@@ -57,5 +59,20 @@ int main()
     std::cout << "  Modbus 线上低字节在前 = 0x" << std::hex << mb.littleEndian();
     std::cout << std::dec << "\n";
 
+    example::check(ck::Crc8::calc(data, len) == 0xF4, "CRC8 标准向量");
+    example::check(ck::Crc16Modbus::calc(data, len) == 0x4B37 && mb.littleEndian() == 0x374B,
+                   "Modbus CRC 与字节交换");
+    example::check(ck::Crc16CcittFalse::calc(data, len) == 0x29B1, "CCITT-FALSE 标准向量");
+    example::check(crc.value() == 0xCBF43926 && crc.value() == ck::Crc32::calc(data, len),
+                   "CRC32 分段结果");
+    crc.reset();
+    example::check(crc.value() == 0, "CRC32 重置");
+    example::check(ck::sum8(data, len) == 0xDD && ck::sum8Complement(data, len) == 0x23 &&
+                   ck::xor8(data, len) == 0x31 && ck::fletcher16(data, len) == 0x1EDE,
+                   "累加、补码、异或及 Fletcher16 标准向量");
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

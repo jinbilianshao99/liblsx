@@ -11,6 +11,8 @@
  *   - RLE 适合重复度高的数据（如 ADC 采样），对不重复数据会膨胀，选型注意。
  */
 
+#include "example_check.h"
+
 #include "Compress/Compress.h"
 
 #include <cstdint>
@@ -20,7 +22,7 @@
 
 namespace cp = LSX_LIB::Compress;
 
-int main()
+int main() try
 {
     std::cout << "===== Compress 压缩模块示例 =====\n";
 
@@ -61,5 +63,17 @@ int main()
               << cp::crc32(reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size())
               << std::dec << "\n";
 
+    const std::vector<std::uint8_t> expected(raw.begin(), raw.end());
+    example::check(d_back == expected && z_back == expected && g_back == expected && r_back == runs,
+                   "四种压缩格式均能还原原始数据");
+    const std::uint8_t abc[] = {'a', 'b', 'c'};
+    example::check(cp::crc32(abc, sizeof(abc)) == 0x352441C2 &&
+                   cp::adler32(abc, sizeof(abc)) == 0x024D0127, "完整性校验标准向量");
+    g[g.size() - 8] ^= 1; // gzip 尾部前四字节存放 CRC32。
+    example::check(cp::gzipDecompress(g).empty(), "拒绝 CRC32 损坏的 gzip 数据");
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

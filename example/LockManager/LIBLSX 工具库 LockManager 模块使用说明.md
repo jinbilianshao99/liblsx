@@ -1,10 +1,34 @@
-## LIBLSX 工具库 LockManager 模块使用说明
+# LIBLSX 工具库 LockManager 模块使用说明
+
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_lock lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_lock|verify_example_lock)$')
+```
+
+[可运行源码](../../examples/example_lock.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 用哪种锁
+
+| 场景 | 写法 | 退出条件 |
+|---|---|---|
+| 同时只能有一个线程进入 | `LockGuard<std::mutex>` | 离开作用域自动解锁 |
+| 多个读者共享，写者独占 | `SharedLockGuard<std::shared_mutex>` 读，`LockGuard<std::shared_mutex>` 写 | 所有访问使用同一把锁 |
+| 一个操作要维护多份状态 | `MultiLockGuard<std::mutex, std::mutex>` | 把不同的锁一次交给守卫 |
+| 等待数据就绪 | `Condition::wait(unique_lock, predicate)` | 生产者修改谓词后通知 |
+
+条件变量的通知只负责唤醒。用同一把互斥锁保护布尔条件和数据，等待时由 `std::unique_lock` 释放并重新获取锁。示例用计数、共享读写、反序锁定和传递数据验证四类组件。专项用例覆盖递归锁、定时锁、三把锁、谓词和 `notify_all()`。
+
 
 ### 1. 模块简介
 
 在现代 C++ 多线程编程中，对共享资源的并发访问是导致数据竞争和程序不稳定的主要原因。手动管理互斥量（mutex）的加锁和解锁操作繁琐且极易出错，尤其是在面对异常、多个互斥量嵌套获取或复杂逻辑流程时。
 
-本 C++ 锁管理模块（`LIBLSX::LockManager`）旨在彻底解决这些痛点。它提供了一套基于 RAII（Resource Acquisition Is Initialization）原则的、高度抽象的锁管理工具集。通过将锁的生命周期与 C++ 对象的生命周期绑定，本模块确保了资源的自动管理，从而极大地提升了并发代码的**安全性、可读性、健壮性和可维护性**。它利用 C++17 的最新标准特性，为独占锁、共享锁、多锁原子获取以及条件变量等并发原语提供了统一且异常安全的接口。
+本 C++ 锁管理模块（`LSX_LIB::LockManager`）旨在彻底解决这些痛点。它提供了一套基于 RAII（Resource Acquisition Is Initialization）原则的、高度抽象的锁管理工具集。通过将锁的生命周期与 C++ 对象的生命周期绑定，本模块确保了资源的自动管理，从而极大地提升了并发代码的**安全性、可读性、健壮性和可维护性**。它利用 C++17 的最新标准特性，为独占锁、共享锁、多锁原子获取以及条件变量等并发原语提供了统一且异常安全的接口。
 
 ### 2. 核心特性深入解析
 
@@ -32,7 +56,7 @@ RAII 是 C++ 中一种强大的资源管理范式。其核心思想是：将资�
 
 死锁是并发编程中最棘手的问题之一。它发生在两个或多个线程无限期地等待彼此释放资源时。最常见的死锁场景是“循环等待”：线程 A 持有资源 X 并等待资源 Y，同时线程 B 持有资源 Y 并等待资源 X。
 
-本模块的 `LIBLSX::LockManager::MultiLockGuard` 类通过以下机制从根本上解决多锁场景的死锁问题：
+本模块的 `LSX_LIB::LockManager::MultiLockGuard` 类通过以下机制从根本上解决多锁场景的死锁问题：
 
 * **原子性获取**: `MultiLockGuard` 的构造函数会原子性地获取所有传入的互斥量。这意味着要么所有锁都成功获取，要么一个也获取不到（并抛出异常或阻塞）。
 * **底层 `std::scoped_lock`**: 它内部使用了 C++17 引入的 `std::scoped_lock`。`std::scoped_lock` 在底层采用了一种死锁避免算法（类似于 `std::lock`）。该算法会尝试获取所有互斥量，如果未能成功获取所有互斥量（即发生竞争），它会释放所有已获取的互斥量，然后休眠一小段时间，并再次尝试，直到所有互斥量都被成功获取。这有效地打破了循环等待的条件。
@@ -43,7 +67,7 @@ RAII 是 C++ 中一种强大的资源管理范式。其核心思想是：将资�
 
 条件变量是实现线程间协作和同步的强大工具。它允许线程在某个条件不满足时挂起等待，并在条件满足时被其他线程通知而恢复执行。
 
-本模块的 `LIBLSX::LockManager::Condition` 类封装了 `std::condition_variable_any`，使其能够与任何满足 `BasicLockable` 要求的锁类型（包括 `std::unique_lock<std::mutex>` 和 `std::shared_lock<std::shared_mutex>`）配合使用。
+本模块的 `LSX_LIB::LockManager::Condition` 类封装了 `std::condition_variable_any`，使其能够与任何满足 `BasicLockable` 要求的锁类型（包括 `std::unique_lock<std::mutex>` 和 `std::shared_lock<std::shared_mutex>`）配合使用。
 
 * **工作原理**:
     1.  **等待 (Wait)**: 当一个线程调用 `wait()` 时，它会原子性地执行以下操作：
@@ -56,7 +80,7 @@ RAII 是 C++ 中一种强大的资源管理范式。其核心思想是：将资�
 
 #### 2.5 统一命名空间与 C++17 兼容性
 
-所有模块的类都封装在 `LIBLSX::LockManager` 命名空间下，避免命名冲突并提供清晰的组织结构。
+所有模块的类都封装在 `LSX_LIB::LockManager` 命名空间下，避免命名冲突并提供清晰的组织结构。
 
 模块完全遵循 C++17 标准，并利用了以下关键特性：
 
@@ -93,42 +117,13 @@ LIBLSX/
 
 ### 5. 集成到您的项目
 
-将本模块集成到您的构建系统是直接且简单的过程：
-
-1.  **复制模块文件**:
-    将 `LockManager` 目录（包括其 `include` 和 `src` 子目录）复制到您的项目根目录或您集中管理第三方库的文件夹中。
-
-2.  **配置编译器包含路径**:
-    您的构建系统需要知道在哪里找到模块的头文件。在 GCC 或 Clang 命令行中，使用 `-I` 选项：
-    ```bash
-    g++ -I/path/to/your/project/LockManager/include ...
-    ```
-    在 **CMake** 中，可以在 `CMakeLists.txt` 中添加：
-    ```cmake
-    target_include_directories(your_target PUBLIC
-        /path/to/your/project/LockManager/include
-    )
-    ```
-    在 **Visual Studio** 项目属性中，导航到 `C/C++` -> `常规` -> `附加包含目录`，添加相应的路径。
-
-3.  **添加源文件到编译列表**:
-    `Condition.cpp` 需要被编译并链接到您的最终可执行文件。
-    在 GCC 或 Clang 命令行中，直接将其添加到源文件列表中：
-    ```bash
-    g++ ... /path/to/your/project/LockManager/src/LIBLSX/LockManager/Condition.cpp ...
-    ```
-    在 **CMake** 中，确保 `add_library` 或 `add_executable` 命令包含了 `Condition.cpp`：
-    ```cmake
-    add_library(liblsx_lockmanager STATIC LockManager/src/LIBLSX/LockManager/Condition.cpp)
-    target_link_libraries(your_executable liblsx_lockmanager)
-    ```
-    在 **Visual Studio** 中，将 `Condition.cpp` 文件添加到您的项目源文件列表。
+在上层 CMake 项目用 `add_subdirectory(path/to/liblsx liblsx)` 接入库，再用 `target_link_libraries(your_target PRIVATE lsx_static)` 链接。若配置只构建动态库，把目标改为 `lsx_shared`。在代码里按需包含 `LockManager/LockGuard.h`、`LockManager/SharedLockGuard.h`、`LockManager/MultiLockGuard.h` 或 `LockManager/Condition.h`。
 
 ### 6. 核心组件使用指南
 
 以下是每个核心组件的详细用法、示例、用例和注意事项。
 
-#### 6.1 `LIBLSX::LockManager::LockGuard<MutexType>` (独占锁)
+#### 6.1 `LSX_LIB::LockManager::LockGuard<MutexType>` (独占锁)
 
 * **用途**: 对共享数据提供最基本的独占访问控制。
 * **模板参数**: `MutexType` 可以是 `std::mutex`, `std::recursive_mutex`, `std::timed_mutex` 等。
@@ -142,7 +137,7 @@ LIBLSX/
 * **示例**:
 
     ```cpp
-    #include "LIBLSX/LockManager/LockGuard.h"
+    #include "LockManager/LockGuard.h"
     #include <iostream>
     #include <thread>
     #include <vector>
@@ -154,7 +149,7 @@ LIBLSX/
 
     void worker_function() {
         // LockGuard 构造时锁定 g_common_mutex
-        LIBLSX::LockManager::LockGuard<std::mutex> lock(g_common_mutex);
+        LSX_LIB::LockManager::LockGuard<std::mutex> lock(g_common_mutex);
         
         // 临界区代码：只有当前线程能访问 g_shared_counter
         g_shared_counter++;
@@ -168,7 +163,7 @@ LIBLSX/
     void timed_lock_worker() {
         std::cout << "Thread " << std::this_thread::get_id() << " attempting timed lock..." << std::endl;
         // 使用 std::defer_lock 延迟加锁
-        LIBLSX::LockManager::LockGuard<std::timed_mutex> lock(g_timed_m, std::defer_lock); 
+        LSX_LIB::LockManager::LockGuard<std::timed_mutex> lock(g_timed_m, std::defer_lock);
 
         if (lock.try_lock_for(std::chrono::milliseconds(100))) {
             // 成功在100ms内获取锁
@@ -201,7 +196,7 @@ LIBLSX/
     * **递归锁**: 如果一个函数可能递归调用自身，且在每次调用中都需要获取同一个互斥量，可以使用 `std::recursive_mutex`。但通常情况下，递归锁应避免，因为它可能掩盖不当的设计模式，并引入不必要的复杂性。
     * **条件变量配合**: `Condition` 的 `wait()` 要求传入对象满足 BasicLockable（需提供 lock()/unlock()）。请直接使用 `std::unique_lock<std::mutex>` 配合（见 2.4 节）；`LockGuard` 本身不暴露 lock()/unlock()，不能直接传给 Condition::wait。
 
-#### 6.2 `LIBLSX::LockManager::SharedLockGuard<SharedMutexType>` (共享锁)
+#### 6.2 `LSX_LIB::LockManager::SharedLockGuard<SharedMutexType>` (共享锁)
 
 * **用途**: 实现读写锁模式，允许多个线程同时以共享模式（读锁）访问资源，而写入者需要独占访问。
 * **模板参数**: `SharedMutexType` 可以是 `std::shared_mutex` 或 `std::shared_timed_mutex`。
@@ -215,8 +210,8 @@ LIBLSX/
 * **示例**:
 
     ```cpp
-    #include "LIBLSX/LockManager/SharedLockGuard.h"
-    #include "LIBLSX/LockManager/LockGuard.h" // 用于写锁
+    #include "LockManager/SharedLockGuard.h"
+    #include "LockManager/LockGuard.h" // 用于写锁
     #include <iostream>
     #include <thread>
     #include <shared_mutex>
@@ -228,14 +223,14 @@ LIBLSX/
 
     void reader_task(int id) {
         // 获取共享（读）锁
-        LIBLSX::LockManager::SharedLockGuard<std::shared_mutex> reader_lock(g_shared_data_mutex);
+        LSX_LIB::LockManager::SharedLockGuard<std::shared_mutex> reader_lock(g_shared_data_mutex);
         std::cout << "Reader " << id << " is reading: " << g_data << std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(50)); // 模拟读取时间
     } // 读锁自动释放
 
     void writer_task(int id, const std::string& new_data) {
         // 获取独占（写）锁 (注意：这里需要 LockGuard，因为它使用 std::shared_mutex 的独占模式)
-        LIBLSX::LockManager::LockGuard<std::shared_mutex> writer_lock(g_shared_data_mutex);
+        LSX_LIB::LockManager::LockGuard<std::shared_mutex> writer_lock(g_shared_data_mutex);
         std::cout << "Writer " << id << " is writing new data..." << std::endl;
         g_data = new_data;
         std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 模拟写入时间
@@ -265,7 +260,7 @@ LIBLSX/
     ```
 * **用例**: 数据库连接池、缓存系统、配置读取等场景，其中读取操作远多于写入操作。
 
-#### 6.3 `LIBLSX::LockManager::MultiLockGuard<Mutexes...>` (多锁)
+#### 6.3 `LSX_LIB::LockManager::MultiLockGuard<Mutexes...>` (多锁)
 
 * **用途**: 在单个原子操作中同时获取多个互斥量，从根本上消除由不一致的锁获取顺序导致的死锁。
 * **模板参数**: `Mutexes...` 是一个可变参数模板，可以接受任意数量和类型的互斥量（如 `std::mutex`, `std::shared_mutex`, `std::recursive_mutex` 等）的引用。
@@ -274,7 +269,7 @@ LIBLSX/
 * **示例**:
 
     ```cpp
-    #include "LIBLSX/LockManager/MultiLockGuard.h"
+    #include "LockManager/MultiLockGuard.h"
     #include <iostream>
     #include <thread>
     #include <mutex>
@@ -287,7 +282,7 @@ LIBLSX/
         std::cout << "Thread " << id << " attempting transfer..." << std::endl;
         // 使用 MultiLockGuard 原子性地获取两个互斥量
         // std::scoped_lock (MultiLockGuard 内部) 会处理死锁避免
-        LIBLSX::LockManager::MultiLockGuard<std::mutex, std::mutex> lock_pair(m_from, m_to);
+        LSX_LIB::LockManager::MultiLockGuard<std::mutex, std::mutex> lock_pair(m_from, m_to);
 
         if (from_balance >= amount) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10)); // 模拟处理时间
@@ -315,7 +310,7 @@ LIBLSX/
     ```
 * **用例**: 银行转账、数据库事务等需要同时修改多个共享资源且保证原子性的场景。
 
-#### 6.4 `LIBLSX::LockManager::Condition` (条件变量)
+#### 6.4 `LSX_LIB::LockManager::Condition` (条件变量)
 
 * **用途**: 线程间协作，实现等待-通知机制。一个或多个线程可以等待某个条件变为真，而另一个线程在条件满足时通知等待的线程。
 * **依赖**: 必须与 RAII 锁（通常是 `std::unique_lock<std::mutex>` 或 `std::shared_lock<std::shared_mutex>`）配合使用。
@@ -327,7 +322,7 @@ LIBLSX/
 * **示例**: 生产者-消费者模型
 
     ```cpp
-    #include "LIBLSX/LockManager/Condition.h"
+    #include "LockManager/Condition.h"
     #include <iostream>
     #include <thread>
     #include <vector>
@@ -337,7 +332,7 @@ LIBLSX/
 
     std::deque<int> g_messages; // 共享队列
     std::mutex g_queue_mutex;   // 保护队列的互斥量
-    LIBLSX::LockManager::Condition g_producer_condition; // 生产者通知消费者
+    LSX_LIB::LockManager::Condition g_producer_condition; // 生产者通知消费者
     bool g_stop_producing = false;
 
     void producer_thread() {
@@ -400,109 +395,7 @@ LIBLSX/
 
 ### 7. 编译项目
 
-编译您的项目时，需要确保以下几点：
-
-* **C++17 标准**: 必须指定 C++17 语言标准，因为模块使用了 C++17 特性。
-* **多线程库**: 需要链接到您的系统对应的多线程库（通常在 Linux/macOS 上是 `pthread`）。
-* **包含路径**: 编译器需要知道在哪里找到模块的头文件。
-* **源文件**: `Condition.cpp` 必须被编译并链接。
-
-**使用 GCC/Clang 编译 (命令行示例):**
-
-假设您的项目目录结构如下：
-```
-your_project/
-├── main.cpp
-├── LockManager/
-│   ├── include/LIBLSX/LockManager/
-│   │   ├── LockGuard.h
-│   │   ├── SharedLockGuard.h
-│   │   ├── MultiLockGuard.h
-│   │   └── Condition.h
-│   └── src/LIBLSX/LockManager/
-│       └── Condition.cpp
-└── CMakeLists.txt (如果你使用 CMake)
-```
-
-**一步编译和链接:**
-
-```bash
-g++ -std=c++17 -Wall -Wextra -pthread \
-    -I./LockManager/include \
-    ./LockManager/src/LIBLSX/LockManager/Condition.cpp \
-    main.cpp \
-    -o my_concurrent_app
-```
-
-* `-std=c++17`: 指定编译语言标准为 C++17。
-* `-Wall -Wextra`: 开启更多警告，有助于发现潜在问题。
-* `-pthread`: 链接 POSIX 线程库。在 Windows 上使用 MinGW/MSYS2 时也可能需要此选项。在 MSVC 上，线程支持通常是默认的，无需额外链接器标志。
-* `-I./LockManager/include`: 告诉编译器在 `LockManager/include` 目录中查找头文件。请根据您实际的项目布局调整路径。
-* `./LockManager/src/LIBLSX/LockManager/Condition.cpp`: 编译 `Condition.cpp`。
-* `main.cpp`: 编译您的主应用程序源文件。
-* `-o my_concurrent_app`: 指定输出的可执行文件名为 `my_concurrent_app`。
-
-**分步编译和链接:**
-
-如果您有多个源文件或使用 Makefile，可以分步编译：
-
-```bash
-# 1. 编译 Condition.cpp 为目标文件
-g++ -c -std=c++17 -Wall -Wextra -pthread -I./LockManager/include \
-    ./LockManager/src/LIBLSX/LockManager/Condition.cpp -o Condition.o
-
-# 2. 编译 main.cpp 为目标文件
-g++ -c -std=c++17 -Wall -Wextra -I./LockManager/include main.cpp -o main.o
-
-# 3. 链接所有目标文件生成可执行程序
-g++ -pthread main.o Condition.o -o my_concurrent_app
-```
-
-**使用 CMake (推荐复杂项目):**
-
-在 `your_project/CMakeLists.txt` 中：
-
-```cmake
-cmake_minimum_required(VERSION 3.10) # 确保 CMake 版本支持 C++17 相关功能
-project(MyConcurrentApp CXX)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON) # 强制使用 C++17
-set(CMAKE_CXX_EXTENSIONS OFF)       # 关闭 GNU 扩展，确保标准兼容性
-
-# 添加 LockManager 库
-add_library(LIBLSX_LockManager STATIC
-    LockManager/src/LIBLSX/LockManager/Condition.cpp
-)
-
-# 设置 LockManager 的公共头文件路径
-target_include_directories(LIBLSX_LockManager PUBLIC
-    LockManager/include
-)
-
-# 添加主应用程序
-add_executable(my_concurrent_app main.cpp)
-
-# 链接 LockManager 库到主应用程序
-target_link_libraries(my_concurrent_app LIBLSX_LockManager)
-
-# 确保主应用程序也能找到 LockManager 的头文件
-target_include_directories(my_concurrent_app PRIVATE
-    LockManager/include
-)
-
-# 如果系统需要，显式链接线程库 (通常 CMake 会自动处理)
-find_package(Threads REQUIRED)
-target_link_libraries(my_concurrent_app Threads::Threads)
-```
-
-然后，在项目根目录执行：
-```bash
-mkdir build
-cd build
-cmake ..
-make
-```
+运行本页开头的 CMake 命令可编译和验证四种锁示例。集成自己的应用时沿用第 5 节的库目标，`Condition` 链接所需的实现会由 liblsx 提供。
 
 ### 8. 并发编程最佳实践与考量
 
@@ -535,15 +428,15 @@ make
 ### 9. 常见问题与故障排除
 
 * **编译错误 `undefined reference to ...`**:
-    * **问题**: 在链接阶段，编译器报告找不到 `LIBLSX::LockManager::Condition::notify_one()` 或 `LIBLSX::LockManager::Condition::notify_all()` 的定义。
-    * **原因**: 这几乎总是因为您没有将 `LockManager/src/LIBLSX/LockManager/Condition.cpp` 文件正确地编译并链接到您的程序中。
+    * **问题**: 在链接阶段，编译器报告找不到 `LSX_LIB::LockManager::Condition::notify_one()` 或 `LSX_LIB::LockManager::Condition::notify_all()` 的定义。
+    * **原因**: 这几乎总是因为您没有将 `src/LockManager/Condition.cpp` 文件正确地编译并链接到您的程序中。
     * **解决方案**: 确保您的构建系统（Makefile, CMake, IDE 项目设置）包含 `Condition.cpp` 作为源文件。参考第 7 节的编译命令。
 * **程序运行时卡死 (死锁)**:
     * **问题**: 程序在多线程执行过程中停止响应，没有崩溃，但也没有继续执行。
     * **原因**: 最常见的原因是死锁。线程 A 持有锁 X 等待锁 Y，同时线程 B 持有锁 Y 等待锁 X。
     * **解决方案**:
         1.  **审查锁获取顺序**: 仔细检查所有涉及多个互斥量的代码路径，确保所有线程都遵循一致的锁获取顺序。这是最重要的死锁预防策略。
-        2.  **利用 `MultiLockGuard`**: 对于同时需要获取多个锁的场景，优先使用 `LIBLSX::LockManager::MultiLockGuard`。它内置了死锁避免算法。
+        2.  **利用 `MultiLockGuard`**: 对于同时需要获取多个锁的场景，优先使用 `LSX_LIB::LockManager::MultiLockGuard`。它内置了死锁避免算法。
         3.  **调试器**: 使用调试器（如 GDB, Visual Studio Debugger）暂停程序，检查各个线程的调用堆栈和它们当前正在等待哪个互斥量。这通常能快速定位死锁源。
         4.  **专门工具**: 使用 Valgrind (Helgrind) 或 Google ThreadSanitizer (TSan) 等工具，它们可以在运行时自动检测数据竞争和死锁。
 * **条件变量行为异常 (虚假唤醒)**:

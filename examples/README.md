@@ -1,63 +1,69 @@
-# LIBLSX 模块使用示例集
+# LIBLSX 模块示例与验证
 
-本目录为库的 **18 个模块** 各提供一个可编译、可运行的示例程序（`example_<模块>.cpp`），
-每个示例都带详细的中文注释，演示该模块最常用的 API 用法、典型场景与注意事项。
+每个模块都有一个可独立运行的 C++17 示例。示例按使用顺序展示 API，并检查实际结果。验证失败会打印步骤和原因，并返回非零值，Release 构建也会执行这些检查。
 
-## 示例清单
+## 从零开始
 
-| 示例文件 | 模块 | 演示内容 |
-|----------|------|----------|
-| `example_thread.cpp` | Thread | ThreadWrapper 线程生命周期、Scheduler 一次性/周期任务、ThreadPool 并发任务 |
-| `example_datatransfer.cpp` | DataTransfer | TCP/UDP 客户端服务器回环、工厂模式 |
-| `example_memory.cpp` | Memory | Buffer/Pipe/FIFO/CircularQueue/SharedMemory |
-| `example_lock.cpp` | LockManager | LockGuard/SharedLockGuard/MultiLockGuard/Condition |
-| `example_logger.cpp` | Logger | 级别过滤、控制台/文件输出、日志轮转 |
-| `example_timer.cpp` | Timer | TimerWheel 一次性/周期定时器、Stopwatch、Deadline |
-| `example_eventbus.cpp` | EventBus | 类型安全发布-订阅、RAII 句柄、嵌套分发 |
-| `example_serialize.cpp` | Serialize | 定长整数/varint/TLV 编解码、失败不抛异常 |
-| `example_ipc.cpp` | IPC | Unix domain socket 服务端/客户端回环 |
-| `example_result.cpp` | Result | 值/错误二者取一、valueOr、map、void 特化 |
-| `example_bus.cpp` | Bus | I2C/SPI 总线（注入 fd 免硬件演示） |
-| `example_protocol.cpp` | Protocol | 帧头帧尾/长度字段流式帧解析 |
-| `example_checksum.cpp` | Checksum | CRC8/16/32、sum/xor/Fletcher 增量校验 |
-| `example_crypto.cpp` | Crypto | AES/SHA-256/HMAC/Base64/Hex |
-| `example_compress.cpp` | Compress | DEFLATE/zlib/gzip/RLE 压缩解压 |
-| `example_config.cpp` | Config | ConfigStore INI 读写、全局变量绑定、变更回调 |
-| `example_statemachine.cpp` | StateMachine | 泛型 FSM、守卫/动作、层次状态、超时、DOT 导出 |
-| `example_channel.cpp` | Channel | 有界消息队列、超时发送、关闭后排空 |
-
-## 构建与运行
-
-### 方式一：挂进顶层 CMake（推荐）
+在 liblsx 仓库根目录运行以下命令。需要 Linux、C++17 编译器、CMake 和一个构建工具（如 Make 或 Ninja）。这里的 `cmake -S … -B …` 写法需要 CMake 3.13 或更新版本。使用 CMake 3.10 时，可以先进入构建目录再运行 `cmake ../.. -DBUILD_EXAMPLES=ON`。
 
 ```bash
-cd <库根目录>
-mkdir -p build && cd build
-cmake .. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both -DBUILD_EXAMPLES=ON
-make example_all -j          # 一键构建全部示例
-./x86/bin/example_timer      # 运行单个示例
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_check -j 4
 ```
 
-### 方式二：独立脚本（不依赖顶层 CMake）
+`example_check` 会构建并运行 18 个入门示例、18 组模块专项用例，以及一组接口和回归用例。默认构建静态库和动态库，示例链接静态库。只想构建某一种库时，可在配置命令里加上 `-DTARGET_TYPE=static` 或 `-DTARGET_TYPE=shared`。
+
+## 只学习一个模块
+
+以定时器为例，先运行示例观察调度、取消和期限判断，再运行专项用例检查边界。
+
+```bash
+cmake --build build/examples --target example_timer lsx_tests
+./build/examples/x86/bin/example_timer
+(cd build/examples && ctest --output-on-failure -R '^(example_timer|verify_example_timer)$')
+```
+
+也可以直接运行指定源文件的用例，例如 `./build/examples/x86/bin/lsx_tests test_timer.cpp`。不提供文件名时会运行完整套件。 `BUILD_EXAMPLES=ON` 会构建专项验证依赖的测试程序，另加 `ENABLE_TESTS=ON` 可以把整套测试以 `lsx_deep_tests` 名称注册到 CTest。
+
+## 功能验证清单
+
+表中的功能由对应示例和模块专项用例共同验证。含跨模块组合的接口与历史回归由 `verify_examples_regressions` 执行。
+
+| 模块 | 可运行示例 | 验证场景 |
+|---|---|---|
+| Thread | [example_thread.cpp](example_thread.cpp) | 任务绑定、启动、停止、暂停、恢复、重启、停止请求、一次与周期调度、future 返回值和异常、并发关闭 |
+| DataTransfer | [example_datatransfer.cpp](example_datatransfer.cpp) | TCP 双向收发和大数据流、UDP 数据报、超时和错误、广播、多播、伪终端串口双向收发、工厂 |
+| Memory | [example_memory.cpp](example_memory.cpp) | Buffer、Pipe、FIFO、Queue、CircularQueue、两种固定块队列、固定块管道、共享内存及它们的容量、顺序和超时 |
+| LockManager | [example_lock.cpp](example_lock.cpp) | 独占、递归、定时及共享锁，多锁反序，条件谓词和单个或全体唤醒 |
+| Logger | [example_logger.cpp](example_logger.cpp) | 日志宏、过滤、控制台和文件、动态切换、刷新、元数据、按行轮转、并发写入 |
+| Timer | [example_timer.cpp](example_timer.cpp) | 一次和周期定时器、查询、取消、回调内调度、关闭，Stopwatch 三种时间单位与 Deadline |
+| EventBus | [example_eventbus.cpp](example_eventbus.cpp) | 按类型分发、多个订阅者、计数、嵌套发布、回调退订、复制和移动句柄、总线销毁 |
+| Serialize | [example_serialize.cpp](example_serialize.cpp) | 定宽整数、浮点、布尔、两种 varint、字符串、字节数组、TLV、跳过未知字段及损坏输入 |
+| IPC | [example_ipc.cpp](example_ipc.cpp) | 本机监听、连接、接受、双向收发、超时、路径清理、接受后续客户端及关闭 |
+| Result | [example_result.cpp](example_result.cpp) | 成功值、错误类型、默认值、成功映射与失败传播、void 特化、复制和移动 |
+| Bus | [example_bus.cpp](example_bus.cpp) | I²C 开关与探测、8/16 位地址、块和裸数据，SPI 模式/位宽/频率/位序和半双工、全双工 |
+| Protocol | [example_protocol.cpp](example_protocol.cpp) | 帧头帧尾、长度字段、转义、噪声、粘包半包、校验回调、大小限制、重置和批量提取 |
+| Checksum | [example_checksum.cpp](example_checksum.cpp) | 4 种 CRC、分段和重置、Modbus 字节序、累加和及其补码、异或、Fletcher16 |
+| Crypto | [example_crypto.cpp](example_crypto.cpp) | AES-128/192/256、ECB/CBC/CTR、PKCS#7、SHA-256、HMAC、Base64/Hex、常量时间比较 |
+| Compress | [example_compress.cpp](example_compress.cpp) | DEFLATE/zlib/gzip/RLE、级别、校验和、长游程、损坏输入和解压边界 |
+| ConfigStore | [example_config.cpp](example_config.cpp) | INI 文件和字符串、类型与默认值、查询、绑定、回调、删除、清空、并发读写、INIReader 兼容 |
+| StateMachine | [example_statemachine.cpp](example_statemachine.cpp) | 状态表、动作、守卫、层次、通配、超时、观察、历史、DOT、重入与 TimerWheel 适配 |
+| Channel | [example_channel.cpp](example_channel.cpp) | 有界 FIFO、立即尝试、截止时间、关闭唤醒与排空、多生产者和消费者、独占消息和构造异常 |
+
+更多模块用法和接口说明见 [模块文档索引](../README.md#模块文档)。
+
+## 运行环境和硬件验证
+
+套接字示例和验证项需要本机回环网络或 Unix 域套接字权限。测试使用固定端口时由 CTest 串行执行，日志、配置、共享内存键和 IPC 示例使用各次运行独占的临时路径。串口示例需要可用的 Linux `/dev/ptmx`，但不需要外接设备。
+
+Linux I²C/SPI 示例通过注入 fd 验证字节与配置语义。真实总线时序、实体串口、GPIO 以及 `/dev/mem` 或 `devmem` 寄存器访问需要目标板与设备权限，见 [Bus 板卡说明](../README.md#模块文档) 和内存、配置模块指南。外部设备测试应按设备数据手册核对设备路径、引脚和可读写地址。
+
+## 独立构建入门示例
 
 ```bash
 cd examples
-./build_all.sh                # 先编库，再逐个编示例到 ./bin/
+./build_all.sh
 ./bin/example_timer
 ```
 
-> CMake 在 `both` 和 `static` 模式下为示例链接静态库，在 `shared` 模式下链接动态库。线程依赖随库目标传递。
-
-## 阅读建议
-
-- 每个示例都是**自包含**的：`main()` 只演示一个模块，注释直接写在代码行间。
-- 注释分三层：文件头说明模块定位 → 每个演示段落前的"场景说明" → 关键语句的行内解释。
-- 涉及硬件/网络的示例（Bus、DataTransfer、IPC）都采用**可注入 fd / 回环地址**，
-  无需真实设备或外网即可运行，便于 CI 与离线验证。
-
-## 与 example/ 文档目录的关系
-
-- `examples/`（本目录）：**可运行的代码示例**，带行内注释。
-- `example/`（库根目录）：每个模块的 **Markdown 使用说明文档**。
-
-两者互补：先读 Markdown 了解概念与接口全貌，再跑本目录的示例看真实调用。
+独立脚本生成示例程序。运行模块专项用例和跨模块回归使用上面的 CMake 验证入口。

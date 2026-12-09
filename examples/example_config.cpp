@@ -14,6 +14,8 @@
  *   - 绑定变量的生命周期必须长于 ConfigStore。
  */
 
+#include "example_temp_file.h"
+
 #include "Config/ConfigStore.h"
 
 #include <iostream>
@@ -21,10 +23,11 @@
 
 namespace cf = LSX_LIB::Config;
 
-int main()
+int main() try
 {
     std::cout << "===== ConfigStore 配置模块示例 =====\n";
 
+    int g_port = 0; // 绑定对象的生命周期覆盖 cfg。
     cf::ConfigStore cfg;
 
     // ---- 1) 从 INI 字符串加载 ----
@@ -48,7 +51,6 @@ int main()
     std::cout << "  threshold = " << cfg.getDouble("sensor", "threshold") << "\n";
 
     // ---- 3) 全局变量绑定 ----
-    int g_port = 0;
     cfg.bind("server", "port", &g_port);   // 绑定：立即同步当前值 8080
     std::cout << "  绑定后 g_port = " << g_port << "\n";
 
@@ -56,7 +58,9 @@ int main()
     std::cout << "  set(9090) 后 g_port = " << g_port << "\n";
 
     // ---- 4) 变更回调 ----
-    auto id = cfg.onChange([](const cf::ChangeEvent& e) {
+    int notifications = 0;
+    auto id = cfg.onChange([&](const cf::ChangeEvent& e) {
+        ++notifications;
         std::cout << "  [onChange] " << e.section << "." << e.key
                   << ": " << e.old_value << " -> " << e.new_value << "\n";
     });
@@ -67,9 +71,25 @@ int main()
     std::cout << "  ---- toString() ----\n" << cfg.toString();
 
     // ---- 6) 文件读写 ----
-    if (auto r = cfg.save("/tmp/lsx_config_example.ini"); r.isOk()) {
-        std::cout << "  已保存到 /tmp/lsx_config_example.ini\n";
-    }
+    example::TemporaryFile file;
+    example::check(cfg.save(file.path).isOk(), "保存 INI 文件");
+    cf::ConfigStore loaded;
+    example::check(loaded.load(file.path).isOk(), "读取保存后的文件");
+    example::check(loaded.getInt("SERVER", "PORT") == 9090 && loaded.getBool("server", "debug") &&
+                   loaded.getDouble("sensor", "threshold") == 3.75, "类型化读取及大小写无关的查询");
+    example::check(loaded.getString("server", "host") == "10.0.0.1" && g_port == 9090 &&
+                   notifications == 1, "变更回调及变量绑定");
+    cfg.unbind("server", "port");
+    cfg.set("server", "port", 7070);
+    example::check(g_port == 9090 && notifications == 1, "解绑及移除回调");
+    example::check(loaded.remove("server", "port") && !loaded.has("server", "port") &&
+                   loaded.getInt("server", "port", 8000) == 8000, "删除与缺省值");
+    loaded.clear();
+    example::check(loaded.size() == 0, "清空配置");
 
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

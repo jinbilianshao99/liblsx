@@ -14,6 +14,8 @@
  *     定时器数量多时用 Timer 模块的 TimerWheel（一个线程驱动所有定时器）。
  */
 
+#include "example_check.h"
+
 #include "Thread/ThreadWrapper.h"   // 单线程封装
 #include "Thread/Scheduler.h"       // 任务调度器
 #include "Thread/ThreadPool.h"      // 线程池
@@ -56,14 +58,19 @@ static void demo_thread_wrapper()
     // pause/resume：ThreadWrapper 会在 threadFunc 的任务循环前后检查暂停标志，
     // 但任务自身若在 sleep 中，要等 sleep 结束才真正挂起——协作式语义。
     worker.pause();
+    const auto paused = worker.getState();
     std::cout << "  [main] 已请求暂停\n";
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     worker.resume();
+    const auto resumed = worker.getState();
     std::cout << "  [main] 已恢复\n";
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
     stop.store(true);                     // 先让任务循环退出
-    worker.stop();                        // 再停止并 join，等线程真正结束
+    worker.stop();
+    example::check(paused == th::ThreadState::PAUSED && resumed == th::ThreadState::RUNNING &&
+                   worker.getState() == th::ThreadState::STOPPED && counter.load() > 0,
+                   "线程启动、暂停、恢复和停止");                        // 再停止并 join，等线程真正结束
     std::cout << "  [main] 线程已停止，最终计数 " << counter.load() << "\n";
 }
 
@@ -77,19 +84,21 @@ static void demo_scheduler()
     th::Scheduler sched;
 
     // 一次性任务：延迟 200ms 执行一次，内部起一个独立线程。
-    sched.scheduleOnce(200, []() {
+    std::atomic<int> once{0}, periodic{0};
+    sched.scheduleOnce(200, [&] {
+        ++once;
         std::cout << "  [once] 200ms 后执行了一次\n";
     });
 
     // 周期任务：每 300ms 执行一次。任务函数无需自己写循环，
     // Scheduler 会反复调用，直到 shutdown()。
-    sched.schedulePeriodic(300, []() {
-        static int n = 0;
-        std::cout << "  [periodic] 第 " << ++n << " 次触发\n";
+    sched.schedulePeriodic(300, [&] {
+        std::cout << "  [periodic] 第 " << ++periodic << " 次触发\n";
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    sched.shutdown();                     // 停止所有任务并等待线程退出
+    sched.shutdown();
+    example::check(once == 1 && periodic >= 2, "一次性与周期调度");                     // 停止所有任务并等待线程退出
     std::cout << "  [main] 调度器已关闭\n";
 }
 
@@ -111,16 +120,20 @@ static void demo_thread_pool()
     pool.requestStop();                    // 停止接收新任务，已提交任务继续执行
 
     report.get();
-    std::cout << "  [main] 3 + 4 = " << f1.get() << "\n";
-    std::cout << "  [main] len(hello) = " << f2.get() << "\n";
+    example::check(f1.get() == 7 && f2.get() == 5, "线程池任务返回值");
+    example::check(!pool.enqueue([] { return 0; }).valid(), "停止请求后拒绝新任务");
 
     pool.shutdown();                      // 等待所有工作线程退出
 }
 
-int main()
+int main() try
 {
     demo_thread_wrapper();
     demo_scheduler();
     demo_thread_pool();
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

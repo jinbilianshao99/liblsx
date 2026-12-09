@@ -1,5 +1,27 @@
 # LIBLSX 工具库 ConfigStore 模块使用说明（通用读写配置）
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_config lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_config|verify_example_config)$')
+```
+
+[可运行源码](../../examples/example_config.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先使用默认值，再绑定运行时变量
+
+1. 用 `load(path)` 加载文件，或者用 `loadFromString(text)` 验证一段 INI。先检查返回的 `Result`。
+2. 按字段类型调用 `getInt/getDouble/getBool/getString` 并为可选项提供默认值。
+3. 用 `set()` 修改内存配置，调用 `save()` 写入文件。`has()/hasSection()/keys()/sections()` 可用于检查配置结构。
+4. 需要在值变化时更新外部状态，可选择 `bind()` 或 `onChange()`。外部变量应保持有效，并对并发读写加锁。回调捕获的对象销毁前解除注册。
+
+示例验证字符串与文件往返、类型获取、绑定/解绑、注册/移除回调、删除和清空。专项用例另覆盖旧版只读 `INIReader`、回退值、保存格式和并发读写。旧版 `ConfigServer`、`GPIOReader` 使用各自的头文件与平台依赖，`ConfigStore` 示例运行时无需 HTTP 服务或 GPIO。
+
+
 ## 模块概述
 
 ConfigStore 提供**可读写的通用配置管理**，专为「程序里有一堆全局变量要用配置文件配」的场景设计。命名空间：LSX_LIB::Config。

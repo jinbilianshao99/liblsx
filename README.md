@@ -5,7 +5,7 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **284 个深度测试用例**。当前发布版本 **v0.7.0**。
+特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **284 个深度测试用例**。当前版本 **v0.8.0**。
 
 ## 功能特性
 
@@ -409,32 +409,32 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 ## 模块文档
 
 > 每个模块还提供一个**可编译、可运行、带详细注释**的示例程序，见 [examples/](examples/) 目录
-> （一键构建：`cd examples && ./build_all.sh`，或顶层 `cmake -DBUILD_EXAMPLES=ON`）。
+> （配置 `BUILD_EXAMPLES=ON` 后用 CMake 的 `example_check` 目标构建并运行）。
 
 | 模块          | 功能说明                              | 详细文档链接                                                                       |
 |---------------|---------------------------------------|------------------------------------------------------------------------------|
-| **Thread** | 线程管理与任务调度                    | [Thread 模块文档](https://github.com/jinbilianshao99/liblsx/blob/master/example%2FThread%2FLIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Thread%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
-| **DataTransfer** | 网络与串口通信                      | [DataTransfer 模块文档](https://github.com/jinbilianshao99/liblsx/blob/master/example%2FDataTransfer%2FLIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
-| **Memory** | 内存管理与数据结构                    | [Memory 模块文档](https://github.com/jinbilianshao99/liblsx/blob/master/example%2FMemoryManagement%2FLIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Memory%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **LockManager**| RAII 锁管理与并发原语               | [LockManager 模块文档](https://github.com/jinbilianshao99/liblsx/blob/master/example/LockManager/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20LockManager%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Logger** | 轻量级多功能日志系统                  | [Logger 模块文档](https://github.com/jinbilianshao99/liblsx/blob/master/example/Logger/LSX_LIB%E5%B7%A5%E5%85%B7%E5%BA%93Logger%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Timer** | 单线程多定时器与计时工具             | [Timer 模块文档](example/Timer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Timer%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **EventBus** | 类型安全发布-订阅事件总线            | [EventBus 模块文档](example/EventBus/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20EventBus%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Serialize** | 二进制序列化（varint/TLV）           | [Serialize 模块文档](example/Serialize/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Serialize%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **IPC** | 本机进程间通信（Unix domain socket） | [IPC 模块文档](example/IPC/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20IPC%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Result** | 统一错误处理类型                     | [Result 模块文档](example/Result/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Result%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Bus** | I2C / SPI 板级总线（Linux） | [Bus 模块文档](example/Bus/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Bus%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Protocol** | 通用协议帧解析（找帧头帧尾） | [Protocol 模块文档](example/Protocol/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Protocol%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Checksum** | CRC / 和校验 / 异或校验 | [Checksum 模块文档](example/Checksum/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Checksum%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Crypto** | AES / SHA-256 / HMAC / 编码 | [Crypto 模块文档](example/Crypto/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Crypto%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Compress** | DEFLATE / zlib / gzip / RLE | [Compress 模块文档](example/Compress/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Compress%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **ConfigStore** | 可读写配置 + 全局变量绑定 | [ConfigStore 模块文档](example/Config/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20ConfigStore%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **StateMachine** | 通用可扩展有限状态机 | [StateMachine 模块文档](example/StateMachine/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20StateMachine%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
-| **Channel** | 有界线程间消息队列与关闭排空 | [Channel 接口说明](#channel) |
+| **Thread** | 线程管理与任务调度 | [Thread 模块使用指南](example/Thread/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Thread%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
+| **DataTransfer** | 网络与串口通信 | [DataTransfer 模块使用指南](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
+| **Memory** | 内存管理与数据结构 | [Memory 模块使用指南](example/MemoryManagement/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Memory%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **LockManager** | RAII 锁管理与并发原语 | [LockManager 模块使用指南](example/LockManager/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20LockManager%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Logger** | 轻量级多功能日志系统 | [Logger 模块使用指南](example/Logger/LSX_LIB%E5%B7%A5%E5%85%B7%E5%BA%93Logger%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Timer** | 单线程多定时器与计时工具 | [Timer 模块使用指南](example/Timer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Timer%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **EventBus** | 类型安全发布-订阅事件总线 | [EventBus 模块使用指南](example/EventBus/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20EventBus%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Serialize** | 二进制序列化（varint/TLV） | [Serialize 模块使用指南](example/Serialize/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Serialize%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **IPC** | 本机进程间通信（Unix domain socket） | [IPC 模块使用指南](example/IPC/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20IPC%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Result** | 统一错误处理类型 | [Result 模块使用指南](example/Result/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Result%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Bus** | I2C / SPI 板级总线（Linux） | [Bus 模块使用指南](example/Bus/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Bus%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Protocol** | 通用协议帧解析（找帧头帧尾） | [Protocol 模块使用指南](example/Protocol/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Protocol%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Checksum** | CRC / 和校验 / 异或校验 | [Checksum 模块使用指南](example/Checksum/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Checksum%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Crypto** | AES / SHA-256 / HMAC / 编码 | [Crypto 模块使用指南](example/Crypto/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Crypto%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Compress** | DEFLATE / zlib / gzip / RLE | [Compress 模块使用指南](example/Compress/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Compress%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **ConfigStore** | 可读写配置 + 全局变量绑定 | [ConfigStore 模块使用指南](example/Config/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20ConfigStore%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **StateMachine** | 通用可扩展有限状态机 | [StateMachine 模块使用指南](example/StateMachine/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20StateMachine%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
+| **Channel** | 有界线程间消息队列与关闭排空 | [Channel 模块使用指南](example/Channel/README.md) |
 
 ## 项目状态与贡献
 
-- **当前版本**：v0.7.0
+- **当前版本**：v0.8.0
 - **模块数**：18 个自研模块 + Config/INIReader 等既有组件
 - **测试用例**：284 个
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
@@ -446,7 +446,7 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.7.0（带 SOVERSION 软链）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.0（带 SOVERSION 软链）
 ```
 
 ### 交叉编译（x86 / arm32 / arm64）
@@ -517,6 +517,12 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
 ## 更新日志
+
+### v0.8.0
+
+- 新增有界线程间消息通道 Channel，支持截止时间与关闭后排空。
+- 改进 ThreadPool 停止流程、EventBus 订阅句柄转移及 CMake 下游集成。
+- 完善 18 个模块的使用指南和可验证示例，新增 `example_check` 构建目标。
 
 ### v0.7.0（2026-11-11）—— 通用状态机模块 + 文档体系完善
 - **文档体系完善**：README 开头更新为 17 模块全貌与嵌入式 Linux 定位；模块文档表修复断裂（合并为一张 17 行连续表）、补齐 StateMachine；测试章节从"53 用例/五大模块"更新为 257 用例完整覆盖清单；新增 **[tests/README.md](tests/README.md)** 测试套件使用说明（框架、编写规范、运行方式、扩展方法、常见问题）；修正许可证链接指向错误的 google 搜索。

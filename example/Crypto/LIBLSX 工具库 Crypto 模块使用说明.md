@@ -1,5 +1,29 @@
 # LIBLSX 工具库 Crypto 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_crypto lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_crypto|verify_example_crypto)$')
+```
+
+[可运行源码](../../examples/example_crypto.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 分清加解密、鉴别和编码
+
+| 任务 | 接口 | 结果 |
+|---|---|---|
+| 对照协议实现 AES | `Aes` 与 `AesMode` | CBC 可处理非整块，CTR 保留原长度，ECB 以 16 字节对齐 |
+| 计算摘要或带密钥的鉴别值 | `sha256*`、`hmacSha256*` | 可选原始字节或十六进制字符串 |
+| 让字节能放进文本 | `base64Encode/Decode`、`hexEncode/Decode` | 可逆文本表示 |
+| 比较等长候选字节 | `constantTimeEquals()` | 返回相等与否 |
+
+先运行固定向量验证。示例里的固定密钥和 IV 用于复现输出。应用应管理独立密钥和符合模式要求的 IV，并使用带认证的方案保护敏感消息。原始 AES-CBC/CTR 接口只完成加解密。失败或空输入可能得到空向量，协议需规定允许的消息长度。示例及专项用例覆盖三种 AES 模式、密钥长度、填充、摘要、HMAC 和两种编码。
+
+
 ## 模块概述
 
 Crypto 提供嵌入式设备常用的对称加密、摘要、消息认证与编码能力。AES 基于 vendor 的 **tiny-AES-c**（Unlicense，公有领域），SHA-256/HMAC/Base64/Hex 为库内纯实现。全部随库编译，目标板无需 OpenSSL 等外部动态库。命名空间：LSX_LIB::Crypto。

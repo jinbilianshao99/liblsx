@@ -14,14 +14,18 @@
  *   - 宏 LSX_LOG_DEBUG/INFO/WARNING/ERROR 自动带上文件名、行号、函数名。
  */
 
+#include "example_temp_file.h"
+
 #include "Logger/Logger.h"
 
+#include <fstream>
 #include <iostream>
+#include <vector>
 #include <string>
 
 namespace lg = LSX_LIB::Logger;
 
-int main()
+int main() try
 {
     std::cout << "===== Logger 日志系统示例 =====\n";
 
@@ -45,7 +49,8 @@ int main()
 
     // ---- 3) 切到文件输出，最大 3 行轮转 ----
     logger.SetLogLevel(lg::LogLevel::DEBUG);
-    cfg.filepath = "/tmp/lsx_log_example.log";
+    example::TemporaryFile file;
+    cfg.filepath = file.path;
     cfg.maxLines = 3;
     lg::Logger file_logger(cfg);      // 用带文件路径的配置重建
     file_logger.SetOutputMode(lg::OutputMode::File);
@@ -53,9 +58,21 @@ int main()
     for (int i = 1; i <= 5; ++i) {
         LSX_LOG_INFO(file_logger, "第 " + std::to_string(i) + " 条日志");
     }
-    // 文件里只保留最近 3 条（第 3/4/5 条）
-    std::cout << "  文件日志已写入 /tmp/lsx_log_example.log（只保留最近 3 条）\n";
-
-    file_logger.Flush();              // 确保落盘（析构也会 flush）
+    file_logger.SetLogLevel(lg::LogLevel::WARNING);
+    LSX_LOG_DEBUG(file_logger, "被过滤的消息");
+    file_logger.Flush();              // 读取文件验证前先刷新
+    std::ifstream input(file.path);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(input, line); )
+        lines.push_back(line);
+    example::check(file_logger.GetOutputMode() == lg::OutputMode::File &&
+                   file_logger.GetLogLevel() == lg::LogLevel::WARNING, "切换输出方式和级别");
+    example::check(lines.size() == 3 && lines.front().find("第 3 条") != std::string::npos &&
+                   lines.back().find("第 5 条") != std::string::npos, "保留最近三条日志并过滤 DEBUG");
+    std::cout << "文件轮转与级别过滤验证通过\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

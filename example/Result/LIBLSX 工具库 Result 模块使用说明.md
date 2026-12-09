@@ -1,5 +1,24 @@
 # LIBLSX 工具库 Result 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_result lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_result|verify_example_result)$')
+```
+
+[可运行源码](../../examples/example_result.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 第一次处理可能失败的调用
+
+返回 `Ok(value)` 或 `Err(error)`，调用者先用 `isOk()/isErr()` 判断分支，再访问 `value()/error()`。需要提供默认值时用 `valueOr(fallback)`。只想对成功结果做转换时用 `map()`，错误会沿调用链传递。保存文件等只有成败的操作使用 `Result<void, E>`，默认字符串错误类型可用 `VoidResult` 和 `OkVoid()`。
+
+访问错误分支以外的成员是编程错误。调试构建的 `assert` 会提示这个错误。错误类型建议用与成功类型不同的枚举或字符串，`Result<T,E>` 的内部变体按类型区分两个分支。示例比较成功值、默认值、保留错误的映射和 void 成败。
+
+
 ---
 
 ## 目录

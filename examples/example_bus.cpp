@@ -1,88 +1,113 @@
-/**
- * @file example_bus.cpp
- * @brief LIBLSX Bus 模块使用示例（I2C / SPI，Linux 用户态）
- *
- * 演示内容：
- *   1. I2cBus —— 注入 socketpair fd 做读写回显，免真实硬件演示寄存器读写逻辑
- *   2. SpiBus —— 注入 fd 演示全双工 transfer 的上层逻辑
- *
- * 关键点：
- *   - 真实硬件：I2cBus(设备路径, 从机地址).open()，SpiBus(设备路径).open()。
- *   - 注入 fd（构造传已打开的 fd）让 CI / 无硬件环境也能跑通上层逻辑。
- *   - 注入模式下 I2C 回退到 write/read、SPI 回退到 write 后读回等长数据，
- *     因此需要另一端有一个回显线程，把收到的字节原样写回（模拟硬件响应）。
- *   - 所有操作返回 Result，错误携带 errno 说明；isOk()/isErr() 判断。
- */
-
+// 用 Unix socketpair 模拟 I2C/SPI，不访问板卡设备。真实设备使用路径构造。
+#include "example_check.h"
 #include "Bus/Bus.h"
 
-#include <atomic>
-#include <iostream>
 #include <sys/socket.h>
-#include <thread>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace bus = LSX_LIB::Bus;
+using Bytes = std::vector<std::uint8_t>;
 
-int main()
+struct SimulatedBus
 {
-    std::cout << "===== Bus（I2C/SPI）示例 =====\n";
+    int fd[2];
 
-    // ---- 1) 造一对 socketpair，另一端起回显线程模拟硬件 ----
-    int sv[2];
-    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-        std::cerr << "  socketpair 失败\n";
-        return 1;
+    SimulatedBus()
+    {
+        example::check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0, "创建模拟总线");
     }
 
-    // 回显线程：从 sv[1] 读多少字节，就原样写回多少字节。
-    // 这样 sv[0] 端（注入给总线的 fd）的 read 才能拿到数据，模拟硬件响应。
-    std::atomic<bool> echo_run{true};
-    std::thread echo([&]() {
-        std::uint8_t buf[256];
-        while (echo_run.load()) {
-            ssize_t n = ::read(sv[1], buf, sizeof(buf));
-            if (n <= 0) break;
-            ::write(sv[1], buf, static_cast<std::size_t>(n));  // 原样回显
-        }
-    });
-
-    // ---- 2) I2cBus：注入 sv[0]（own=false，不接管 fd 所有权）----
-    bus::I2cBus i2c(sv[0], 0x48, false);
-    if (auto r = i2c.open(); r.isOk()) {
-        // 写寄存器 0x00 = 0xAB：注入模式把 [reg, value] 写到 socketpair
-        if (auto w = i2c.writeRegister8(0x00, 0xAB); w.isOk()) {
-            std::cout << "  [i2c] 写寄存器成功\n";
-        }
-        // 读寄存器 0x00：注入模式写 [reg] 后 read 回显字节。
-        // 注意：注入模式退化为「write 后 read 流」，回读值是回显流的第一个字节；
-        // 真实硬件走 I2C_RDWR ioctl，会原子地返回目标寄存器内容。
-        if (auto v = i2c.readRegister8(0x00); v.isOk()) {
-            std::cout << "  [i2c] 读寄存器 = 0x" << std::hex
-                      << static_cast<int>(v.value()) << std::dec << "\n";
-        }
-        i2c.close();
-    } else {
-        std::cout << "  [i2c] open 失败: " << r.error() << "\n";
+    ~SimulatedBus()
+    {
+        ::close(fd[0]);
+        ::close(fd[1]);
     }
 
-    // ---- 3) SpiBus：同样注入 sv[0]（回显线程在另一端）----
-    bus::SpiBus spi(sv[0], false);
-    if (auto r = spi.open(); r.isOk()) {
-        auto rx = spi.transfer({0x01, 0x02, 0x03});
-        if (rx.isOk()) {
-            std::cout << "  [spi] transfer 回读 " << rx.value().size() << " 字节\n";
-        }
-        spi.close();
+    void setTimeouts() const
+    {
+        const timeval timeout{2, 0};
+        for (int socket : fd)
+            example::check(::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+                           "设置模拟设备的接收超时");
     }
 
-    // ---- 4) 收尾 ----
-    echo_run.store(false);
-    ::shutdown(sv[1], SHUT_RDWR);   // 唤醒回显线程的 read 使其退出
-    echo.join();
-    ::close(sv[0]);
-    ::close(sv[1]);
+    // 模拟设备预先提供该次事务的响应。
+    void respond(const Bytes& bytes) const
+    {
+        example::check(::write(fd[1], bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()),
+                       "写入模拟设备响应");
+    }
 
-    std::cout << "  提示：真实硬件请把构造参数换成 /dev/i2c-1 或 /dev/spidev0.0 路径\n";
+    // 检查库实际写给设备的字节。MSG_WAITALL 等待该事务的全部字节。
+    void expectRequest(const Bytes& expected) const
+    {
+        Bytes bytes(expected.size());
+        const auto received = ::recv(fd[1], bytes.data(), bytes.size(), MSG_WAITALL);
+        example::check(received == static_cast<ssize_t>(bytes.size()) && bytes == expected,
+                       "总线请求字节与预期一致");
+    }
+};
+
+int main() try
+{
+    SimulatedBus mock;
+    mock.setTimeouts();
+
+    bus::I2cBus i2c(mock.fd[0], 0x48, false); // false 表示 fd 仍归模拟设备所有。
+    example::check(i2c.open().isOk() && i2c.probe(), "打开并探测 I2C 从机");
+    example::check(i2c.writeRegister8(0x10, 0xAB).isOk(), "写入 8 位地址的寄存器");
+    mock.expectRequest({0x10, 0xAB});
+    example::check(i2c.writeRegister16(0x1234, 0xEF).isOk(), "写入 16 位地址的寄存器");
+    mock.expectRequest({0x12, 0x34, 0xEF});
+    mock.respond({0xAB});
+    const auto register8 = i2c.readRegister8(0x10);
+    example::check(register8.isOk() && register8.value() == 0xAB, "读取 8 位地址的寄存器");
+    mock.expectRequest({0x10});
+    mock.respond({0xCD});
+    const auto register16 = i2c.readRegister16(0x1234);
+    example::check(register16.isOk() && register16.value() == 0xCD, "读取 16 位地址的寄存器");
+    mock.expectRequest({0x12, 0x34});
+
+    mock.respond({0x01, 0x02});
+    const auto block = i2c.readBlock(0x20, 2);
+    example::check(block.isOk() && block.value() == Bytes{0x01, 0x02}, "按寄存器地址读取 I2C 数据块");
+    mock.expectRequest({0x20});
+    example::check(i2c.writeBlock(0x20, {0x03, 0x04}).isOk(), "写入 I2C 数据块");
+    mock.expectRequest({0x20, 0x03, 0x04});
+    example::check(i2c.writeRaw({0x33}).isOk() && i2c.slaveAddress() == 0x48, "I2C 裸写及从机地址");
+    mock.expectRequest({0x33});
+    mock.respond({0x44});
+    const auto raw = i2c.readRaw(1);
+    example::check(raw.isOk() && raw.value() == Bytes{0x44}, "I2C 裸读");
+    i2c.close();
+    example::check(!i2c.isOpen(), "关闭 I2C");
+
+    bus::SpiBus spi(mock.fd[0], false);
+    example::check(spi.open().isOk(), "打开 SPI");
+    example::check(spi.setMode(3).isOk() && spi.setBitsPerWord(8).isOk() &&
+                   spi.setSpeedHz(500000).isOk() && spi.setLsbFirst(false).isOk(),
+                   "配置 SPI 模式、位宽、速率及位序");
+    example::check(spi.mode() == 3 && spi.bitsPerWord() == 8 && spi.speedHz() == 500000,
+                   "检查 SPI 配置");
+    mock.respond({0x05, 0x06});
+    const auto received = spi.transfer({0xA0, 0xA1});
+    example::check(received.isOk() && received.value() == Bytes{0x05, 0x06}, "SPI 全双工传输");
+    mock.expectRequest({0xA0, 0xA1});
+    mock.respond({0});
+    example::check(spi.write({0xA2}).isOk(), "SPI 写入并丢弃同长度响应");
+    mock.expectRequest({0xA2});
+    mock.respond({0x07});
+    const auto readback = spi.read(1);
+    example::check(readback.isOk() && readback.value() == Bytes{0x07}, "SPI 读取");
+    mock.expectRequest({0}); // 读时发送占位字节产生时钟。
+    spi.close();
+    example::check(!spi.isOpen(), "关闭 SPI");
+
+    std::cout << "I2C 寄存器、数据块和 SPI 传输验证通过\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

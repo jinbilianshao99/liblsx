@@ -10,8 +10,10 @@
  *
  * 关键点：
  *   - feed 逐字节喂入，状态机内部切帧；超长帧/校验失败自动丢弃并计数。
- *   - 无动态分配，可与 Checksum、Serialize 直接组合。
+ *   - 可与 Checksum、Serialize 直接组合。
  */
+
+#include "example_check.h"
 
 #include "Protocol/FrameParser.h"
 #include "Checksum/Checksum.h"
@@ -22,7 +24,7 @@
 
 namespace pr = LSX_LIB::Protocol;
 
-int main()
+int main() try
 {
     std::cout << "===== Protocol 帧解析示例 =====\n";
 
@@ -51,6 +53,11 @@ int main()
     std::cout << "  已接受帧: " << parser.framesAccepted()
               << "，拒绝帧: " << parser.framesRejected() << "\n";
     std::cout << "  半帧残留字节: " << parser.pending() << "\n";
+    example::check(parser.framesAccepted() == 2 && parser.framesRejected() == 0 &&
+                   parser.pending() == 3, "粘包及半帧保留");
+    parser.feed(0x0D);
+    parser.feed(0x0A);
+    example::check(parser.framesAccepted() == 3 && parser.pending() == 0, "续传后完成半帧");
 
     // ---- 2) 长度字段定帧 + 校验回调 ----
     pr::FrameParser p2(64);
@@ -81,5 +88,14 @@ int main()
     pr::extractFrames(raw.data(), raw.size(), {0xAA, 0x55}, {0x0D, 0x0A}, out);
     std::cout << "  extractFrames 切出 " << out.size() << " 帧\n";
 
+    example::check(p2.framesAccepted() == 1, "长度字段和校验通过");
+    const std::uint8_t invalid[] = {0xAA, 0x55, 3, 0x10, 0x20, 0};
+    p2.feed(invalid, sizeof(invalid));
+    example::check(p2.framesRejected() == 1, "丢弃校验失败的帧");
+    example::check(out.size() == 2 && out[0][2] == 1 && out[1][2] == 2, "批量提取顺序");
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

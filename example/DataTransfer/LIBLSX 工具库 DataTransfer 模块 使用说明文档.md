@@ -1,5 +1,29 @@
 # LIBLSX 工具库 DataTransfer 模块 使用说明文档
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_datatransfer lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_datatransfer|verify_example_datatransfer)$')
+```
+
+[可运行源码](../../examples/example_datatransfer.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 一次通信的顺序
+
+| 类型 | 调用顺序 | 如何判定成功 |
+|---|---|---|
+| UDP | 服务端和客户端分别 `create()`，客户端 `send()`，服务端 `receive()` | 返回的字节数和单个数据报内容吻合 |
+| TCP | 服务端 `create()`，客户端连接，服务端 `acceptConnection()` | TCP 是字节流。用固定长度、长度前缀或帧解析器确认消息读完整 |
+| 广播、多播 | 选择地址和网络接口，分别创建对象，必要时加入组 | 专项用例验证加入组和发送。跨机器还需在目标接口实测 |
+| 串口 | 选择设备路径和波特率，`create()` 后收发 | Linux 示例用伪终端双向收发，实板需要匹配线序和设备配置 |
+
+`ICommunication` 让调用方共享 `create/send/receive/close` 流程。超时设置需检查返回值。Linux 串口使用固定的 100 ms 读取等待，通用超时设置会返回 `false`。当前 `UdpServer::send()` 缺少目的地址参数，会返回 `false`。示例使用本机 9001 和 9002 端口，若绑定失败先检查端口是否被占用。
+
+
 ---
 
 ## 目录
@@ -41,20 +65,20 @@
 1. **包含头文件**
 
    ```cpp
-   #include "CommunicationFactory.h"
-   #include "ICommunication.h"
-   #include "GlobalErrorMutex.h"  // extern std::mutex g_error_mutex
+   #include "DataTransfer/CommunicationFactory.h"
+   #include "DataTransfer/ICommunication.h"
+   #include "DataTransfer/GlobalErrorMutex.h"  // extern std::mutex g_error_mutex
    ```
 2. **定义日志宏**
 
    ```cpp
-   #define LOG_INFO(...)  do { std::lock_guard<std::mutex> L(LSX_LIB::g_error_mutex); std::cout << __VA_ARGS__; } while(0)
-   #define LOG_ERROR(...) do { std::lock_guard<std::mutex> L(LSX_LIB::g_error_mutex); std::cerr << __VA_ARGS__; } while(0)
+   #define LOG_INFO(...)  do { std::lock_guard<std::mutex> L(LSX_LIB::DataTransfer::g_error_mutex); std::cout << __VA_ARGS__; } while(0)
+   #define LOG_ERROR(...) do { std::lock_guard<std::mutex> L(LSX_LIB::DataTransfer::g_error_mutex); std::cerr << __VA_ARGS__; } while(0)
    ```
 3. **创建 & 初始化**
 
    ```cpp
-   using namespace LSX_LIB;
+   using namespace LSX_LIB::DataTransfer;
    auto comm = CommunicationFactory::create(
        CommType::TCP_CLIENT,    // 通信类型
        "192.168.1.100", 8888,   // address, port
@@ -285,59 +309,29 @@ auto sp = CommunicationFactory::create(
 
 ---
 
-## 示例代码
+## 用通信工厂创建客户端
+
+下例适合已有测试服务监听 `127.0.0.1:9000` 时调用。独立练习时运行本页开头的示例，它会创建自己的客户端、服务端和伪终端。
 
 ```cpp
-#include "CommunicationFactory.h"
-#include "GlobalErrorMutex.h"
-#include <thread>
-#include <vector>
-
-#define LOG_INFO(...)  do { std::lock_guard<std::mutex> L(LSX_LIB::g_error_mutex); std::cout << __VA_ARGS__; } while(0)
-#define LOG_ERROR(...) do { std::lock_guard<std::mutex> L(LSX_LIB::g_error_mutex); std::cerr << __VA_ARGS__; } while(0)
+#include "DataTransfer/CommunicationFactory.h"
+#include <array>
+#include <cstdint>
+#include <iostream>
 
 int main() {
-    using namespace LSX_LIB;
-
-    // 创建 TCP 客户端
-    auto tcp = CommunicationFactory::create(CommType::TCP_CLIENT, "127.0.0.1", 9000, "", 0, 2000);
-    if (!tcp || !tcp->create()) {
-        LOG_ERROR("TCP init fail\n"); return -1;
+    namespace dt = LSX_LIB::DataTransfer;
+    auto client = dt::CommunicationFactory::create(dt::CommType::TCP_CLIENT, "127.0.0.1", 9000);
+    if (!client || !client->create()) {
+        std::cerr << "请先启动本机 9000 端口的 TCP 测试服务\n";
+        return 1;
     }
-    LOG_INFO("TCP connected\n");
-
-    // 创建 UDP 多播
-    auto udpM = CommunicationFactory::create(CommType::UDP_MULTICAST, "239.1.2.3", 5001);
-    if (udpM && udpM->create()) LOG_INFO("Multicast ready\n");
-
-    // 创建串口
-    auto sp = CommunicationFactory::create(CommType::SERIAL, "", 0,
-                                           #ifdef _WIN32 "COM4" #else "/dev/ttyS0" #endif,
-                                           115200, 100);
-    if (sp && sp->create()) LOG_INFO("Serial open\n");
-
-    // 并发接收示例
-    std::thread rx([&](){
-        std::vector<uint8_t> buf(256);
-        while (true) {
-            int n = udpM->receive(buf.data(), buf.size());
-            if (n>0) LOG_INFO("Mcast recv " << n << "\n");
-        }
-    });
-
-    // 发送示例
-    std::vector<uint8_t> pkt = {0xA5,0x5A};
-    tcp->send(pkt.data(), pkt.size());
-    sp->send(pkt.data(), pkt.size());
-
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    tcp->close(); udpM->close(); sp->close();
-    rx.detach();
-    return 0;
+    const std::array<std::uint8_t, 2> message{0xA5, 0x5A};
+    const bool sent = client->send(message.data(), message.size());
+    client->close();
+    return sent ? 0 : 1;
 }
 ```
-
----
 
 ## FAQ
 
@@ -346,7 +340,7 @@ int main() {
     * 本库 `send()` 不暴露客户端地址，需在 `recvfrom` 后保存地址并自行调用 `sendto`。
 2. **多连接 TCP 服务器？**
 
-    * 建议在外部循环中调用 `acceptConnection()`，或为每次 `connFd` 新建 `TcpClient` 实例处理。
+    * 此类一次管理一个客户端。关闭当前客户端后，可以继续接受下一个连接。需要同时维护多个连接时使用支持多连接的服务端实现。
 3. **串口超时精度不准？**
 
     * POSIX `VTIME` 单位 0.1s，Windows `COMMTIMEOUTS` 精度有限。需根据需求自定义。

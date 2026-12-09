@@ -15,6 +15,8 @@
  *   - 动作内部再次 dispatch 会排队（返回 Busy）而非递归，避免重入。
  */
 
+#include "example_check.h"
+
 #include "StateMachine/StateMachine.h"
 
 #include <iostream>
@@ -24,7 +26,7 @@ namespace sm = LSX_LIB::StateMachine;
 
 // 状态 / 事件 / 上下文
 enum class S { Idle, Running, Paused, Stopped };
-enum class E { Start, Pause, Resume, Stop, Timeout };
+enum class E { Start, Pause, Resume, Stop, Timeout, Reset };
 
 struct Ctx {
     int ticks = 0;
@@ -42,7 +44,7 @@ static const char* name(S s)
     return "?";
 }
 
-int main()
+int main() try
 {
     std::cout << "===== StateMachine 状态机示例 =====\n";
 
@@ -62,13 +64,20 @@ int main()
     fsm.onExit(S::Running, [](Ctx&) { std::cout << "  [exit] 离开 Running\n"; });
 
     // ---- 3) 通配 ANY 转换：任何状态收到 Reset 都回 Idle ----
-    // （本示例未定义 Reset 事件，仅演示 API，可自行扩展）
+    fsm.addAnyTransition(E::Reset, S::Idle);
+    fsm.setParent(S::Paused, S::Running); // Paused 没有 Stop 转换时查找父状态。
 
     // ---- 4) 派发事件并观察结果 ----
     auto r1 = fsm.dispatch(E::Start);
     std::cout << "  dispatch(Start) -> " << (r1 == sm::TransitionResult::Ok ? "Ok" : "其他")
               << "，当前状态 " << name(fsm.currentState()) << "\n";
 
+    example::check(r1 == sm::TransitionResult::Ok && fsm.currentState() == S::Running,
+                   "启动并进入 Running");
+    ctx.ticks = 3;
+    example::check(fsm.dispatch(E::Stop) == sm::TransitionResult::GuardRejected, "守卫拒绝转换");
+    example::check(fsm.dispatch(E::Pause) == sm::TransitionResult::Ok && fsm.isIn(S::Running),
+                   "Paused 属于 Running 层次");
     ctx.ticks = 2;
     auto r2 = fsm.dispatch(E::Stop);   // ticks=2 < 3，守卫通过
     std::cout << "  dispatch(Stop, ticks=2) -> " 
@@ -79,12 +88,22 @@ int main()
     sm::StateMachine<S, E, Ctx> fsm2(S::Idle, ctx);
     fsm2.addTimeout(S::Idle, 100, E::Timeout);
     fsm2.addTransition(S::Idle, E::Timeout, S::Stopped);
-    std::cout << "  tick(50)  触发数 = " << fsm2.tick(50) << "（未到期）\n";
-    std::cout << "  tick(150) 触发数 = " << fsm2.tick(150)
-              << "，状态 " << name(fsm2.currentState()) << "\n";
+    example::check(fsm2.tick(50) == 0 && fsm2.tick(150) == 1 && fsm2.currentState() == S::Stopped,
+                   "tick 在到期后触发状态转换");
+
+    example::check(r2 == sm::TransitionResult::Ok && fsm.currentState() == S::Stopped,
+                   "从 Paused 使用父状态的 Stop 转换");
+    example::check(fsm.dispatch(E::Reset) == sm::TransitionResult::Ok && fsm.currentState() == S::Idle,
+                   "通配 Reset 转换");
+    example::check(!fsm.history().empty() && fsm.toDot().find("digraph") != std::string::npos,
+                   "历史与 DOT 图导出");
 
     // ---- 6) 导出 DOT ----
     std::cout << "  ---- toDot() ----\n" << fsm.toDot();
 
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

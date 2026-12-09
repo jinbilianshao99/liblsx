@@ -7,7 +7,7 @@ tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 
 | 文件 | 职责 |
 |------|------|
 | test_framework.h | 测试框架：注册宏、断言宏、运行入口 |
-| test_main.cpp | main()：仅调用 lsx_test::run_all() |
+| test_main.cpp | main()：运行全部或按源文件筛选用例 |
 | test_*.cpp | 各模块测试用例（按模块/主题分文件） |
 | CMakeLists.txt | 构建目标 lsx_tests + CTest 注册 + run_tests 自定义目标 |
 | README.md | 本文档 |
@@ -164,7 +164,7 @@ A：file(GLOB) 在首次 cmake 时固化，新增源文件后重新跑一次 cma
 A：多半是缺少超时设置的阻塞 IO 或观察线程没退出。按上面"测试编写规范"第 3/4 条检查；可用 timeout 30 ./x86/bin/lsx_tests 快速定位停在哪个 [ RUN ]。
 
 **Q：如何只跑某个模块的用例？**
-A：框架目前不支持按 suite 过滤（保持极简）。临时调试可注释掉其它 test_*.cpp，或在 test_main.cpp 里给 run_all() 加 suite 过滤参数后重新编译。
+A：传入一个或多个源文件名。例如 `./x86/bin/lsx_tests test_config.cpp test_configstore.cpp` 只运行配置相关用例。启用 `BUILD_EXAMPLES=ON` 后，也可以用 `ctest -R "^verify_example_config$" --output-on-failure` 运行该组。源文件名写错时会返回非零。
 
 **Q：CI 里怎么用？**
 A：cmake -DENABLE_TESTS=ON && make -j && ctest --output-on-failure；退出码非 0 即失败，无需解析输出。三轮稳定性验证做法是连续跑三次全绿。

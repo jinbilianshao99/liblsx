@@ -14,6 +14,8 @@
  *   - BinaryReader 任何越界/格式错误只置 fail()，后续读返回零值，调用方最后统一检查。
  */
 
+#include "example_check.h"
+
 #include "Serialize/Serialize.h"
 
 #include <cstdint>
@@ -23,20 +25,27 @@
 
 namespace se = LSX_LIB::Serialize;
 
-int main()
+int main() try
 {
     std::cout << "===== Serialize 二进制序列化示例 =====\n";
 
     // ---- 1) 写入 ----
     se::BinaryWriter w;
     w.writeU8(0xAB);                    // 定宽整数（小端）
+    w.writeU16(0x1234);
     w.writeU32(0x12345678);
-    w.writeI32(-42);                    // 有符号定宽
-    w.writeF32(3.5f);                   // 浮点
+    w.writeU64(0x123456789ABCDEF0ULL);
+    w.writeI8(-8);
+    w.writeI16(-16);
+    w.writeI32(-42);
+    w.writeI64(-64);
+    w.writeF32(3.5f);
+    w.writeF64(0.125);
     w.writeBool(true);                  // 布尔（1 字节）
     w.writeVarint(300);                 // varint：300 -> 2 字节
     w.writeVarintZZ(-3);                // zigzag：-3 -> 5（省字节）
-    w.writeString("hello");             // 长度前缀 + 字节
+    w.writeString("hello");
+    w.writeBytes(std::vector<std::uint8_t>{0, 1, 255});
     w.writeField(1, static_cast<std::uint64_t>(7));  // TLV 字段 tag=1（显式 uint64 消歧义）
     w.writeField(2, std::string("device-01"));       // TLV 字符串字段
 
@@ -44,14 +53,15 @@ int main()
 
     // ---- 2) 对称读取 ----
     se::BinaryReader r(w.data().data(), w.size());
-    std::cout << "  readU8 = 0x" << std::hex << static_cast<int>(r.readU8()) << std::dec << "\n";
-    std::cout << "  readU32 = 0x" << std::hex << r.readU32() << std::dec << "\n";
-    std::cout << "  readI32 = " << r.readI32() << "\n";
-    std::cout << "  readF32 = " << r.readF32() << "\n";
-    std::cout << "  readBool = " << (r.readBool() ? "true" : "false") << "\n";
-    std::cout << "  readVarint = " << r.readVarint() << "\n";
-    std::cout << "  readVarintZZ = " << r.readVarintZZ() << "\n";
-    std::cout << "  readString = " << r.readString() << "\n";
+    example::check(r.readU8() == 0xAB && r.readU16() == 0x1234 &&
+                   r.readU32() == 0x12345678 && r.readU64() == 0x123456789ABCDEF0ULL, "定宽无符号整数");
+    example::check(r.readI8() == -8 && r.readI16() == -16 && r.readI32() == -42 &&
+                   r.readI64() == -64, "定宽有符号整数");
+    example::check(r.readF32() == 3.5f && r.readF64() == 0.125 && r.readBool(),
+                   "浮点数和布尔值");
+    example::check(r.readVarint() == 300 && r.readVarintZZ() == -3 && r.readString() == "hello",
+                   "varint、ZigZag 和字符串");
+    example::check(r.readBytes() == std::vector<std::uint8_t>{0, 1, 255}, "含零字节的二进制数据");
 
     auto f1 = r.readField();
     std::cout << "  field tag=" << f1.tag << " varint=" << f1.varint << "\n";
@@ -68,5 +78,13 @@ int main()
     std::cout << "  损坏输入 readVarint=" << v << "，fail=" 
               << (br.fail() ? "true（应检查）" : "false") << "\n";
 
+    example::check(f1.tag == 1 && f1.varint == 7 && f2.tag == 2 &&
+                   std::string(f2.bytes.begin(), f2.bytes.end()) == "device-01" &&
+                   !r.fail() && r.remaining() == 0, "TLV 标签、数据与结束位置");
+    example::check(v == 0 && br.fail(), "截断的 varint 置失败状态");
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

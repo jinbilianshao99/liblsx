@@ -1,67 +1,52 @@
-/**
- * @file example_ipc.cpp
- * @brief LIBLSX IPC 模块使用示例（POSIX Unix domain socket）
- *
- * 演示内容：
- *   IpcServer / IpcClient 本机进程间通信回环（同进程内起服务端线程 + 客户端）。
- *
- * 关键点：
- *   - create() 会清理残留 socket 文件；close() 自动删除 socket 文件。
- *   - acceptClient() 阻塞等待一个客户端；receive 支持超时（setReceiveTimeout）。
- *   - 单客户端模型：accept 前会关闭旧连接。
- */
-
+// Unix 域套接字示例。服务端先监听，客户端连接成功后服务端 accept。
+#include "example_temp_file.h"
 #include "IPC/IpcSocket.h"
 
-#include <cstring>
-#include <iostream>
-#include <thread>
-#include <vector>
+#include <array>
+#include <string>
 
 namespace ipc = LSX_LIB::IPC;
 
-int main()
+int main() try
 {
-    std::cout << "===== IPC（Unix domain socket）示例 =====\n";
+    example::TemporaryFile socket;
+    example::check(std::remove(socket.path.c_str()) == 0, "保留唯一套接字路径");
+    ipc::IpcServer server(socket.path);
+    example::check(server.create(), "创建本地监听套接字");
+    example::check(server.setReceiveTimeout(500), "设置服务端接收超时");
 
-    const std::string sock_path = "/tmp/lsx_ipc_example.sock";
+    ipc::IpcClient client(socket.path);
+    example::check(client.create() && server.acceptClient(), "建立并接受连接");
+    example::check(server.isListening() && server.hasClient() && client.isConnected(), "查询连接状态");
+    example::check(client.setReceiveTimeout(500), "设置客户端接收超时");
 
-    // ---- 服务端（在子线程里跑 accept + receive）----
-    ipc::IpcServer server(sock_path);
-    if (!server.create()) {
-        std::cerr << "  服务端创建失败\n";
-        return 1;
+    // 流式套接字没有消息边界。这个示例使用固定的 3 字节消息来演示循环读取。
+    const std::array<std::uint8_t, 3> message{'i', 'p', 'c'};
+    example::check(client.send(message.data(), message.size()), "客户端发送");
+    std::array<std::uint8_t, 3> buffer{};
+    std::size_t offset = 0;
+    while (offset < buffer.size()) {
+        const int bytes = server.receive(buffer.data() + offset, buffer.size() - offset);
+        example::check(bytes > 0, "服务端读完 3 字节");
+        offset += static_cast<std::size_t>(bytes);
     }
-    server.setReceiveTimeout(2000);    // 接收超时 2 秒
+    example::check(buffer == message, "收到约定的数据");
+    std::uint8_t ack = 0x06;
+    example::check(server.send(&ack, 1), "服务端回应");
+    ack = 0;
+    example::check(client.receive(&ack, 1) == 1 && ack == 0x06, "客户端收到回应");
+    example::check(client.receive(&ack, 1) == 0, "无数据时接收超时");
 
-    std::thread server_thread([&server]() {
-        if (!server.acceptClient()) {
-            std::cerr << "  [server] accept 失败或超时\n";
-            return;
-        }
-        std::cout << "  [server] 已接受客户端\n";
-        std::vector<std::uint8_t> buf(256);
-        int n = server.receive(buf.data(), buf.size());
-        if (n > 0) {
-            std::cout << "  [server] 收到 " << n << " 字节: "
-                      << std::string(buf.begin(), buf.begin() + n) << "\n";
-        }
-    });
-
-    // ---- 客户端 ----
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    ipc::IpcClient client(sock_path);
-    if (client.create()) {
-        const char* msg = "hello ipc";
-        client.send(reinterpret_cast<const std::uint8_t*>(msg), std::strlen(msg));
-        std::cout << "  [client] 已发送\n";
-        client.close();
-    } else {
-        std::cerr << "  [client] 连接失败（服务端未就绪？）\n";
-    }
-
-    server_thread.join();
-    server.close();                   // 关闭并删除 socket 文件
-    std::cout << "  IPC 回环完成\n";
+    client.close();
+    server.closeClient();
+    example::check(!client.isConnected() && !server.hasClient() && server.isListening(),
+                   "关闭客户端后继续监听");
+    server.close();
+    example::check(::access(socket.path.c_str(), F_OK) != 0, "关闭时清理套接字路径");
+    std::cout << "IPC 双向回环、超时和路径清理验证通过\n";
     return 0;
+}
+catch (const std::exception& error)
+{
+    return example::fail(error);
 }

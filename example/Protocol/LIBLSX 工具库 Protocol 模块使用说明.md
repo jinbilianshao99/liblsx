@@ -1,10 +1,33 @@
 # LIBLSX 工具库 Protocol 模块使用说明
 
+## 第一次运行
+
+在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+
+```bash
+cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_protocol lsx_tests
+(cd build/examples && ctest --output-on-failure -R '^(example_protocol|verify_example_protocol)$')
+```
+
+[可运行源码](../../examples/example_protocol.cpp) · [验证入口和环境要求](../../examples/README.md)
+
+### 先把协议画成字节布局
+
+| 帧格式 | 配置 | 适用场景 |
+|---|---|---|
+| 帧头 + 内容 + 帧尾 | `setHeader()`、`setEnder()` | 有固定结束符的串口协议 |
+| 帧头 + 长度字段 + 后续数据 | `setHeader()`、`setLengthField(offset, bytes)` | 载荷包含任意字节的协议 |
+| 内容可能包含帧尾字节 | 帧尾模式下配置 `setEscapeByte()` | 发送端和接收端采用同一套转义规则 |
+
+从套接字收到的实际字节数作为 `feed(data, length)` 的长度。帧回调中的指针借用解析器缓冲，需要长久保存时在回调内复制。异常长度和校验失败可用 `framesRejected()` 观察。 `reset()` 清掉未完成帧，保留统计。示例验证半帧续传、粘包、校验失败和批量提取，专项用例验证噪声、转义和长度边界。
+
+
 ## 模块概述
 
 Protocol 提供通用**流式帧解析**：从串口/总线收到的杂乱字节流中，按"帧头 + 帧尾"或"帧头 + 长度字段"切出完整帧，天然处理粘包与半包。
 
-命名空间：LSX_LIB::Protocol。header + 单个 .cpp，内部固定缓冲无动态分配。
+命名空间：LSX_LIB::Protocol。header + 单个 .cpp，构造时按最大帧长分配内部缓冲，解析时在此缓冲中累积帧。
 
 | 组件 | 用途 |
 |------|------|

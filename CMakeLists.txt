@@ -21,7 +21,7 @@ if (NOT DEFINED PROJECT_NAME OR NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOUR
     set(PROJECT_NAME "lsx")
 endif ()
 project(${PROJECT_NAME}
-        VERSION 0.7.0
+        VERSION 0.8.0
         DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library"
         LANGUAGES C CXX)
 
@@ -171,7 +171,7 @@ if (ENABLE_TESTS OR BUILD_EXAMPLES)
     endif ()
 endif ()
 
-if (ENABLE_TESTS)
+if (ENABLE_TESTS OR BUILD_EXAMPLES)
     enable_testing()
     add_subdirectory(tests)
 endif ()
