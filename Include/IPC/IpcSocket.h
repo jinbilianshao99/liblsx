@@ -8,7 +8,7 @@
  *
  * 设计要点：
  *  - 与 DataTransfer 的 ICommunication 相同的 create/send/receive/close 风格
- *  - RAII 管理 fd；服务端 create 时自动清理残留的旧 socket 文件
+ *  - RAII 管理 fd；服务端只清理由本实例创建且身份仍匹配的 socket 路径
  *  - receive 支持 SO_RCVTIMEO 超时（setReceiveTimeout）
  *  - 默认阻塞；非阻塞需求配合超时使用
  *
@@ -44,6 +44,7 @@
 #include <string>
 
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -65,7 +66,7 @@ public:
     IpcServer(const IpcServer&) = delete;
     IpcServer& operator=(const IpcServer&) = delete;
 
-    /// @brief 创建监听 socket 并绑定 path；自动清理残留旧 socket 文件
+    /// @brief 在应用管理的目录绑定新路径；已有路径保留并返回失败
     bool create();
 
     /// @brief 阻塞接受一个客户端连接（受 setReceiveTimeout 影响可超时）
@@ -86,17 +87,19 @@ public:
     /// @brief 设置 accept/receive 超时毫秒（<=0 表示永久阻塞）
     bool setReceiveTimeout(int timeout_ms);
 
-    bool isListening() const { return listen_fd_ >= 0; }
-    bool hasClient() const { return conn_fd_ >= 0; }
+    bool isListening() const { std::lock_guard<std::mutex> lock(mtx_); return listen_fd_ >= 0; }
+    bool hasClient() const { std::lock_guard<std::mutex> lock(mtx_); return conn_fd_ >= 0; }
 
 private:
-    bool applyTimeout(int fd);
+    void closeClientUnlocked();
 
     std::string socket_path_;
     int listen_fd_ = -1;
     int conn_fd_ = -1;
     int timeout_ms_ = -1;               // <0 永久阻塞
-    std::mutex mtx_;                    // 保护 fd 与 accept/send/receive
+    dev_t socket_device_{};
+    ino_t socket_inode_{};
+    mutable std::mutex mtx_;            // 保护 fd 与 accept/send/receive
 };
 
 /**

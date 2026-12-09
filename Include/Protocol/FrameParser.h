@@ -76,7 +76,7 @@ public:
 
     // ---- 配置 ----
 
-    void setHeader(std::vector<std::uint8_t> h) { header_ = std::move(h); }
+    void setHeader(std::vector<std::uint8_t> h);
     void setEnder(std::vector<std::uint8_t> e) { ender_ = std::move(e); }
     void setEscapeByte(std::uint8_t esc) { escape_ = esc; use_escape_ = true; }
     void disableEscape() { use_escape_ = false; }
@@ -108,7 +108,7 @@ public:
         for (std::size_t i = 0; i < len; ++i) feed(data[i]);
     }
 
-    void reset() { buf_len_ = 0; state_ = State::SeekHeader; matched_ = 0; }
+    void reset() { buf_len_ = 0; state_ = State::SeekHeader; matched_ = 0; expected_total_ = 0; }
 
     /// 已缓存但尚未成帧的字节数（调试用）
     std::size_t pending() const { return buf_len_; }
@@ -118,7 +118,7 @@ public:
                           std::size_t header_len, std::size_t ender_len,
                           const std::uint8_t** out, std::size_t* out_len)
     {
-        if (len < header_len + ender_len) return false;
+        if (!frame || !out || !out_len || header_len > len || ender_len > len - header_len) return false;
         *out = frame + header_len;
         *out_len = len - header_len - ender_len;
         return true;
@@ -137,6 +137,7 @@ private:
     std::size_t declaredLength() const;
 
     std::vector<std::uint8_t> header_;
+    std::vector<std::size_t> header_prefix_;
     std::vector<std::uint8_t> ender_;
     std::uint8_t escape_ = 0;
     bool use_escape_ = false;

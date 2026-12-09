@@ -312,3 +312,14 @@ LSX_TEST(Serialize, LargePayloadRoundtrip) {
     LSX_EXPECT_EQ(r.readString(), big);
     LSX_EXPECT_TRUE(!r.fail());
 }
+
+LSX_TEST(Serialize, SkipHonorsReaderBoundsAndFailureState) {
+    const std::vector<std::uint8_t> bytes{1, 2, 3};
+    BinaryReader reader(bytes);
+    reader.skip(1);
+    LSX_EXPECT_EQ(reader.readU8(), 2);
+    reader.skip(2);
+    LSX_EXPECT_EQ(reader.error(), ReadError::OutOfBounds);
+    reader.skip(1);
+    LSX_EXPECT_EQ(reader.remaining(), 1u);
+}

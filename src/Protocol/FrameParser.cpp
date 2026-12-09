@@ -10,38 +10,41 @@
 namespace LSX_LIB {
 namespace Protocol {
 
+void FrameParser::setHeader(std::vector<std::uint8_t> header)
+{
+    std::vector<std::size_t> prefix(header.size());
+    for (std::size_t i = 1, matched = 0; i < header.size(); ++i)
+    {
+        while (matched && header[i] != header[matched]) matched = prefix[matched - 1];
+        if (header[i] == header[matched]) ++matched;
+        prefix[i] = matched;
+    }
+    header_ = std::move(header);
+    header_prefix_ = std::move(prefix);
+    reset();
+}
+
 void FrameParser::feed(std::uint8_t b)
 {
-    if (state_ == State::SeekHeader)
+    if (max_frame_ == 0 || header_.size() > max_frame_)
     {
-        // 帧头匹配：允许部分匹配后回退（例如帧头 AA 55，收到 AA AA 55 仍能命中）
-        if (!header_.empty())
-        {
-            if (b == header_[matched_])
-            {
-                buf_[buf_len_++] = b;
-                ++matched_;
-                if (matched_ == header_.size())
-                {
-                    state_ = State::InFrame;
-                    matched_ = 0;
-                    expected_total_ = 0;
-                }
-            }
-            else
-            {
-                // 不匹配：重新从当前字节开始匹配（处理 AA AA 55 这类重叠情形）
-                matched_ = (b == header_[0]) ? 1u : 0u;
-                buf_len_ = matched_;
-                if (matched_ > 0) buf_[0] = b;
-            }
-            return;
-        }
-        // 无帧头配置：任何字节都算帧开始
-        state_ = State::InFrame;
-        buf_[buf_len_++] = b;
+        ++rejected_;
         return;
     }
+    if (state_ == State::SeekHeader && !header_.empty())
+    {
+        while (matched_ && b != header_[matched_]) matched_ = header_prefix_[matched_ - 1];
+        if (b == header_[matched_]) ++matched_;
+        buf_len_ = matched_;
+        if (matched_ == header_.size())
+        {
+            std::copy(header_.begin(), header_.end(), buf_.begin());
+            state_ = State::InFrame;
+            matched_ = 0;
+        }
+        return;
+    }
+    if (state_ == State::SeekHeader) state_ = State::InFrame;
 
     // ---- InFrame / Escaped ----
     if (state_ == State::Escaped)
@@ -49,7 +52,7 @@ void FrameParser::feed(std::uint8_t b)
         // 转义字节后的一个字节原样入帧，不参与帧尾/长度判断
         state_ = State::InFrame;
         if (buf_len_ < max_frame_) buf_[buf_len_++] = b;
-        else { reset(); }
+        else { ++rejected_; reset(); }
         return;
     }
 
@@ -70,14 +73,29 @@ void FrameParser::feed(std::uint8_t b)
 
     if (use_length_)
     {
-        if (expected_total_ == 0 && buf_len_ >= header_.size() + len_offset_ + len_bytes_)
-            expected_total_ = header_.size() + len_offset_ + len_bytes_ + declaredLength();
+        const auto available = max_frame_ - header_.size();
+        if (len_offset_ > available || len_bytes_ > available - len_offset_)
+        {
+            emit(false);
+            return;
+        }
+        const auto prefix_size = header_.size() + len_offset_ + len_bytes_;
+        if (expected_total_ == 0 && buf_len_ >= prefix_size)
+        {
+            const auto length = declaredLength();
+            if (length > max_frame_ - prefix_size)
+            {
+                emit(false);
+                return;
+            }
+            expected_total_ = prefix_size + length;
+        }
         if (expected_total_ != 0 && buf_len_ >= expected_total_)
             emit(runCheck());
         return;
     }
 
-    if (!ender_.empty() && buf_len_ >= header_.size() + ender_.size() && matchesEnder())
+    if (!ender_.empty() && ender_.size() <= buf_len_ - header_.size() && matchesEnder())
     {
         emit(runCheck());
     }

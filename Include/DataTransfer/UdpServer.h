@@ -213,7 +213,9 @@ namespace LSX_LIB
              */
             // 注意: UdpServer 的 send 方法通常需要一个目标地址，ICommunication 的 send 接口不支持这个。
             // 典型的服务器会从 receive 获取地址，并使用 sendto 发送。
-            bool send(const uint8_t* data, size_t size) override; // 功能受限
+            bool send(const uint8_t* data, size_t size) override; // 无目标地址时返回 false
+            /// 向 receiveFrom 提供的对端发送一个数据报。
+            bool sendTo(const uint8_t* data, size_t size, const sockaddr_in& peer);
 
             /**
              * @brief 接收数据报。
@@ -228,7 +230,9 @@ namespace LSX_LIB
              * - 0: 在非阻塞模式或设置了超时的情况下，当前没有可用的数据。
              * - < 0: 发生错误。
              */
-            int receive(uint8_t* buffer, size_t size) override; // 修改返回类型
+            int receive(uint8_t* buffer, size_t size) override;
+            /// 接收数据报及其来源。超时或失败会将 peer 清空（sin_family 为 0）。
+            int receiveFrom(uint8_t* buffer, size_t size, sockaddr_in& peer);
 
             /**
              * @brief 关闭 UDP socket 并释放资源。

@@ -36,7 +36,7 @@ static void demo_queues()
 
     mem::Queue<int> queue;
     queue.Push(9);
-    example::check(queue.Peek() == 9 && queue.Pop() == 9 && !queue.Pop(),
+    example::check(queue.PeekCopy() == 9 && queue.Pop() == 9 && !queue.Pop(),
                    "Queue 查看队首后仍可取出");
 
     mem::CircularQueue<int> ring(2);

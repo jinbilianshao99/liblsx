@@ -130,7 +130,9 @@ bool CircularFixedSizeQueue::GetBlocking(uint8_t* buffer, size_t buffer_size, lo
     std::unique_lock<std::mutex> lock(mutex_);
     auto not_empty = [&]{ return current_size_ != 0; };
 
-    if (!cv_read_.wait_for(lock, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0), not_empty))
+    if (timeout_ms < 0)
+        cv_read_.wait(lock, not_empty);
+    else if (!cv_read_.wait_for(lock, std::chrono::milliseconds(timeout_ms), not_empty))
         return false;
 
     if (current_size_ == 0) return false;
@@ -145,7 +147,9 @@ std::optional<std::vector<uint8_t>> CircularFixedSizeQueue::GetBlocking(long tim
     std::unique_lock<std::mutex> lock(mutex_);
     auto not_empty = [&]{ return current_size_ != 0; };
 
-    if (!cv_read_.wait_for(lock, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0), not_empty))
+    if (timeout_ms < 0)
+        cv_read_.wait(lock, not_empty);
+    else if (!cv_read_.wait_for(lock, std::chrono::milliseconds(timeout_ms), not_empty))
         return std::nullopt;
 
     if (current_size_ == 0) return std::nullopt;
@@ -163,7 +167,9 @@ bool CircularFixedSizeQueue::PutBlocking(const uint8_t* data, size_t data_size, 
     std::unique_lock<std::mutex> lock(mutex_);
     auto not_full = [&]{ return current_size_ != block_count_; };
 
-    if (!cv_write_.wait_for(lock, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0), not_full))
+    if (timeout_ms < 0)
+        cv_write_.wait(lock, not_full);
+    else if (!cv_write_.wait_for(lock, std::chrono::milliseconds(timeout_ms), not_full))
         return false;
 
     std::memcpy(get_block_address(tail_), data, block_size_);

@@ -2,7 +2,7 @@
 
 ## 概述
 
-tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **284 个用例**，覆盖全部 18 个功能模块。
+tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **298 个用例**，覆盖全部 18 个功能模块。
 
 | 文件 | 职责 |
 |------|------|
@@ -131,29 +131,29 @@ tests/CMakeLists.txt 中 set_tests_properties(lsx_deep_tests PROPERTIES TIMEOUT 
 
 | 文件 | 用例数 | 主要覆盖 |
 |------|--------|----------|
-| test_thread.cpp | 19 | ThreadWrapper/Scheduler/ThreadPool 并发关闭 |
-| test_timer.cpp | 18 | TimerWheel/Stopwatch/Deadline |
-| test_datatransfer.cpp | 10 | TCP/UDP/串口/工厂 |
+| test_thread.cpp | 21 | ThreadWrapper/Scheduler/ThreadPool 并发关闭 |
+| test_timer.cpp | 19 | TimerWheel/Stopwatch/Deadline |
+| test_datatransfer.cpp | 11 | TCP/UDP/串口/工厂 |
 | test_lock.cpp | 9 | 全锁类型/Condition/MultiLockGuard |
-| test_memory.cpp | 14 | Buffer/Pipe/FIFO/队列/SharedMemory |
+| test_memory.cpp | 15 | Buffer/Pipe/FIFO/队列/SharedMemory |
 | test_logger.cpp | 4 | 级别/轮转/并发 |
-| test_eventbus.cpp | 12 | pub/sub/句柄/嵌套 |
-| test_serialize.cpp | 20 | varint/TLV/损坏输入 |
-| test_ipc.cpp | 9 | UDS 回环/超时/断线 |
+| test_eventbus.cpp | 13 | pub/sub/句柄/嵌套 |
+| test_serialize.cpp | 21 | varint/TLV/损坏输入 |
+| test_ipc.cpp | 10 | UDS 回环/超时/断线 |
 | test_result.cpp | 12 | Result/void/map |
 | test_bus.cpp | 17 | I2C/SPI 注入 fd |
-| test_protocol.cpp | 13 | 帧解析/粘包/转义/校验 |
+| test_protocol.cpp | 14 | 帧解析/粘包/转义/校验 |
 | test_checksum.cpp | 10 | CRC 标准向量 |
 | test_crypto.cpp | 19 | AES/SHA/HMAC/编码 |
 | test_compress.cpp | 14 | DEFLATE/zlib/gzip/RLE |
 | test_config.cpp | 6 | INIReader |
-| test_configstore.cpp | 18 | ConfigStore 绑定/回调/并发 |
+| test_configstore.cpp | 19 | ConfigStore 绑定/回调/并发 |
 | test_interfaces.cpp | 6 | 头文件自包含/接口回归 |
 | test_gapfill.cpp | 9 | 未覆盖类补盲 |
-| test_statemachine.cpp | 21 | 泛型 FSM/层次/超时/重入 |
+| test_statemachine.cpp | 25 | 泛型 FSM/层次/超时/重入 |
 | test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
 | test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
-| **合计** | **284** | 18 个模块 |
+| **合计** | **298** | 18 个模块 |
 
 ## 常见问题
 

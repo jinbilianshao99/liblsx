@@ -101,14 +101,36 @@ LSX_TEST(IpcSocket, ReceiveTimeoutReturnsZero) {
     LSX_EXPECT_EQ(n, 0);  // 超时语义
 }
 
-LSX_TEST(IpcSocket, StaleSocketFileCleanedOnCreate) {
-    auto path = sock_path("stale");
-    // 模拟上次进程遗留的 socket 文件
-    { FILE* f = fopen(path.c_str(), "w"); fputs("garbage", f); fclose(f); }
+LSX_TEST(IpcSocket, FailedCreateAndClosePreserveExistingFile) {
+    const auto path = sock_path("existing");
+    FILE* file = std::fopen(path.c_str(), "w");
+    LSX_EXPECT_TRUE(file != nullptr);
+    std::fputs("marker", file);
+    std::fclose(file);
+    bool created;
+    {
+        IPC::IpcServer server(path);
+        created = server.create();
+    }
+    file = std::fopen(path.c_str(), "r");
+    const int byte = file ? std::fgetc(file) : EOF;
+    if (file) std::fclose(file);
+    ::unlink(path.c_str());
+    LSX_EXPECT_TRUE(!created);
+    LSX_EXPECT_EQ(byte, 'm');
+}
 
-    IPC::IpcServer server(path);
-    LSX_EXPECT_TRUE(server.create());   // 自动清理残留并成功绑定
-    server.close();
+LSX_TEST(IpcSocket, SecondServerPreservesFirstListener) {
+    const auto path = sock_path("active");
+    IPC::IpcServer first(path);
+    LSX_EXPECT_TRUE(first.create());
+    LSX_EXPECT_TRUE(first.setReceiveTimeout(1000));
+    {
+        IPC::IpcServer second(path);
+        LSX_EXPECT_TRUE(!second.create());
+    }
+    IPC::IpcClient client(path);
+    LSX_EXPECT_TRUE(client.create() && first.acceptClient());
 }
 
 LSX_TEST(IpcSocket, ServerCloseRemovesSocketFile) {

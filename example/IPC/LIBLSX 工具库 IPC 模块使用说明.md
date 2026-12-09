@@ -16,7 +16,7 @@ cmake --build build/examples --target example_ipc lsx_tests
 
 服务端先在独立路径调用 `IpcServer::create()`，监听就绪后客户端 `IpcClient::create()` 连接，再由服务端调用 `acceptClient()`。同一服务端对象只有一个活动客户端。 `closeClient()` 仅断开当前连接，`close()` 同时停止监听并清理路径。
 
-流式套接字的 `send()` 负责发送给定字节数，`receive()` 可能只读到其中一部分。示例约定发送三字节，再用一字节应答确认。 `receive()` 返回正数表示实际字节数，返回 0 可能是超时或对端关闭，返回负数表示错误。选择应用专用路径，避免覆盖其他进程的 socket 文件。专项用例覆盖超时、旧路径、连接切换、断线和大数据收发。
+流式套接字的 `send()` 负责发送给定字节数，`receive()` 可能只读到其中一部分。示例约定发送三字节，再用一字节应答确认。 `receive()` 返回正数表示实际字节数，返回 0 可能是超时或对端关闭，返回负数表示错误。选择应用专用路径，避免覆盖其他进程的 socket 文件。专项用例覆盖超时、保留已有路径、连接切换、断线和大数据收发。
 
 
 ---
@@ -41,7 +41,7 @@ IPC 模块基于 Unix domain socket 提供本机进程间的字节流收发（PO
 核心特性：
 
 * **接口风格与 DataTransfer 一致**：create/send/receive/close，学习成本为零
-* **RAII fd 管理**：析构自动关闭；服务端自动清理残留 socket 文件
+* **RAII fd 管理**：析构自动关闭；服务端仅清理本实例成功绑定的 socket 路径
 * **超时可控**：accept/receive/send 均受 SO_RCVTIMEO/SO_SNDTIMEO 影响
 * **单客户端模型**：与 TcpServer 一致，多客户端请自扩展线程分发
 
@@ -96,7 +96,7 @@ client.close();
 
 | 方法 | 说明 |
 |------|------|
-| `bool create()` | 创建监听 socket 并绑定；自动清理残留旧 socket 文件 |
+| `bool create()` | 创建监听 socket 并绑定；已有路径时绑定失败，保留原路径 |
 | `bool acceptClient()` | 阻塞接受一个客户端（可超时） |
 | `bool send(const uint8_t*, size_t)` | 向当前客户端全量发送 |
 | `int receive(uint8_t*, size_t)` | 接收：>0 字节数，0=超时或对端关闭，-1=错误 |
@@ -152,7 +152,7 @@ sun_path 上限约 108 字节。长路径 create 会返回 false，注意 /tmp �
 
 ### 2. 残留 socket 文件导致绑定失败
 
-本模块已在 create 时自动清理残留文件；若你的下游自行实现，记得先 remove。
+使用应用独享的目录。仅在确认旧服务已停止后，由运维清理残留 socket 文件，再启动服务。
 
 ### 3. 接收端假设一次 recv 收到完整消息
 

@@ -20,7 +20,7 @@ cmake --build build/examples --target example_thread lsx_tests
 | 延迟执行或按周期调度 | `Thread/Scheduler.h` 中的 `scheduleOnce()`、`schedulePeriodic()` | 外部调用 `shutdown()` |
 | 用固定数量的工作线程执行一批任务 | `Thread/ThreadPool.h` 中的 `enqueue()` | `requestStop()` 停止接收，`shutdown()` 等待排空 |
 
-`ThreadWrapper` 每次启动调用任务一次。已经进入任务函数的代码会继续运行。需要可暂停的循环时，让任务在合适的检查点读取状态，需要按周期执行时用 `Scheduler`。使用默认的可 join 模式，确保被引用的数据活到 `stop()` 返回。
+`ThreadWrapper` 每次启动调用任务一次。已经进入任务函数的代码会继续运行。需要可暂停的循环时，让任务在合适的检查点读取状态，需要按周期执行时用 `Scheduler`。确保被引用的数据活到 `stop()` 返回。旧的 `start(true)` 参数仍可传入，工作线程由对象管理，外部 `stop()` 会等待其退出。任务可以请求停止，包装器由任务之外的所有者销毁。
 
 `ThreadPool` 的模板 `enqueue()` 返回 `std::future`。调用 `get()` 可取结果，任务抛出的异常也由 `get()` 传递。停止后再提交会得到无效的 future，可先检查 `valid()`。工作线程发出的 `shutdown()` 请求只启动关闭，池对象由外部线程销毁。示例验证线程状态、两种调度、任务返回值及停止后拒绝提交。专项用例另验证重启、任务异常和并发关闭。
 

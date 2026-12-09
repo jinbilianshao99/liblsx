@@ -258,12 +258,19 @@ namespace LSX_LIB {
              * @return 队列头部元素的常量引用。
              * @throws std::out_of_range 如果队列为空。
              */
-            // Get the element at the front without removing it (Peek)
+            // 返回的引用只能在调用方排除并发修改时使用。
             const T& Peek() const {
                 std::lock_guard<std::mutex> lock(mutex_); // Thread safe peek
                 if (data_deque_.empty()) {
                     throw std::out_of_range("Queue: Queue is empty, cannot peek");
                 }
+                return data_deque_.front();
+            }
+
+            /// 在锁内复制队首。空队列返回 std::nullopt。
+            std::optional<T> PeekCopy() const {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (data_deque_.empty()) return std::nullopt;
                 return data_deque_.front();
             }
 

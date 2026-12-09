@@ -198,3 +198,15 @@ LSX_TEST(FrameParser, ContentOfStripsHeaderEnder) {
     LSX_EXPECT_EQ(n, 2u);
     LSX_EXPECT_EQ(content[0], std::uint8_t(0x01));
 }
+
+LSX_TEST(FrameParser, RetainsLongestOverlappingHeaderPrefix) {
+    FrameParser parser(8);
+    parser.setHeader({'A', 'A', 'B'});
+    parser.setEnder({'Z'});
+    std::string frame;
+    parser.onFrame([&](const std::uint8_t* data, std::size_t size) {
+        frame.assign(reinterpret_cast<const char*>(data), size);
+    });
+    for (const std::uint8_t byte : std::string("AAABZ")) parser.feed(byte);
+    LSX_EXPECT_EQ(frame, "AABZ");
+}

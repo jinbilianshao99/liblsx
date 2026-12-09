@@ -21,7 +21,7 @@ cmake --build build/examples --target example_datatransfer lsx_tests
 | 广播、多播 | 选择地址和网络接口，分别创建对象，必要时加入组 | 专项用例验证加入组和发送。跨机器还需在目标接口实测 |
 | 串口 | 选择设备路径和波特率，`create()` 后收发 | Linux 示例用伪终端双向收发，实板需要匹配线序和设备配置 |
 
-`ICommunication` 让调用方共享 `create/send/receive/close` 流程。超时设置需检查返回值。Linux 串口使用固定的 100 ms 读取等待，通用超时设置会返回 `false`。当前 `UdpServer::send()` 缺少目的地址参数，会返回 `false`。示例使用本机 9001 和 9002 端口，若绑定失败先检查端口是否被占用。
+`ICommunication` 让调用方共享 `create/send/receive/close` 流程。超时设置需检查返回值。Linux 串口使用固定的 100 ms 读取等待，通用超时设置会返回 `false`。UDP 服务端用 `receiveFrom()` 取得本次报文来源，再将其传给 `sendTo()` 回包。旧的 `send()` 无目标地址，仍返回 `false`。示例使用本机 9001 和 9002 端口，若绑定失败先检查端口是否被占用。
 
 
 ---
@@ -337,7 +337,7 @@ int main() {
 
 1. **UDP 服务器如何回复特定客户端？**
 
-    * 本库 `send()` 不暴露客户端地址，需在 `recvfrom` 后保存地址并自行调用 `sendto`。
+    * 用 `sockaddr_in peer{};` 接收 `UdpServer::receiveFrom(buffer, size, peer)` 返回的发送方地址，再调用 `sendTo(data, size, peer)`。
 2. **多连接 TCP 服务器？**
 
     * 此类一次管理一个客户端。关闭当前客户端后，可以继续接受下一个连接。需要同时维护多个连接时使用支持多连接的服务端实现。

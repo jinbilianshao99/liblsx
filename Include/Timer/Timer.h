@@ -92,7 +92,7 @@ public:
     /// 启动工作线程（幂等）
     void start();
 
-    /// 停止工作线程并清空未触发的定时器（幂等；之后不可再 schedule）
+    /// 停止并清空待触发定时器。回调内调用只请求停止，外部调用等待线程退出。
     void shutdown();
 
     /// @brief 一次性定时器：delay_ms 后在定时器线程执行一次 func
@@ -143,7 +143,9 @@ private:
     std::uint64_t next_id_ = 1;
     std::thread worker_;
     std::atomic<bool> running_{false};
-    std::atomic<bool> shutdown_done_{false};
+    std::mutex join_mutex_;
+    bool shutdown_requested_ = false; // 由 mtx_ 保护
+    inline static thread_local TimerWheel* current_wheel_ = nullptr;
 };
 
 /**

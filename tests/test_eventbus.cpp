@@ -181,3 +181,14 @@ LSX_TEST(EventBus, BusDestroyInvalidatesSubscriptions) {
     sub.unsubscribe();  // 对已销毁总线退订不崩溃
     LSX_EXPECT_TRUE(true);
 }
+
+LSX_TEST(EventBus, MutableSubscriberKeepsStateBetweenPublications) {
+    EventBus::EventBus bus;
+    std::vector<int> observations;
+    auto handle = bus.subscribe<int>([&observations, count = 0](const int&) mutable {
+        observations.push_back(++count);
+    });
+    bus.publish(0);
+    bus.publish(0);
+    LSX_EXPECT_EQ(observations, (std::vector<int>{1, 2}));
+}

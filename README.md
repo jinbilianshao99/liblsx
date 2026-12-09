@@ -5,7 +5,7 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **284 个深度测试用例**。当前版本 **v0.8.0**。
+特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **298 个深度测试用例**。当前版本 **v0.8.1**。
 
 ## 功能特性
 
@@ -68,7 +68,7 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 
 ### 9. IPC 模块（v0.4.0 新增，POSIX）
 - **Unix domain socket 封装**：IpcServer/IpcClient，接口风格与 DataTransfer 一致。
-- **RAII fd**：析构自动关闭；create 自动清理残留 socket 文件，close 自动删除。
+- **RAII fd**：析构自动关闭；已有路径时 create 返回失败，close 只清理本实例的 socket。
 - **超时可控**：accept/receive/send 均支持 SO_RCVTIMEO/SO_SNDTIMEO。
 
 ### 10. Result 模块（v0.4.0 新增）
@@ -434,9 +434,9 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 
 ## 项目状态与贡献
 
-- **当前版本**：v0.8.0
+- **当前版本**：v0.8.1
 - **模块数**：18 个自研模块 + Config/INIReader 等既有组件
-- **测试用例**：284 个
+- **测试用例**：298 个
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
 
 ## 构建方式（v3.0 构建系统）
@@ -446,7 +446,7 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.0（带 SOVERSION 软链）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.1（带 SOVERSION 软链）
 ```
 
 ### 交叉编译（x86 / arm32 / arm64）
@@ -493,23 +493,23 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 | 测试文件 | 用例数 | 覆盖模块 |
 |----------|--------|----------|
-| test_thread.cpp | 19 | 线程生命周期/调度/线程池并发关闭 |
-| test_timer.cpp | 18 | TimerWheel/Stopwatch/Deadline |
-| test_datatransfer.cpp | 10 | TCP/UDP 回环、广播、多播、串口 |
+| test_thread.cpp | 21 | 线程生命周期/调度/线程池并发关闭 |
+| test_timer.cpp | 19 | TimerWheel/Stopwatch/Deadline |
+| test_datatransfer.cpp | 11 | TCP/UDP 回环、广播、多播、串口 |
 | test_lock.cpp | 9 | 全锁类型/Condition/MultiLockGuard |
-| test_memory.cpp | 14 | Buffer/Pipe/FIFO/队列/SharedMemory |
+| test_memory.cpp | 15 | Buffer/Pipe/FIFO/队列/SharedMemory |
 | test_logger.cpp | 4 | 级别过滤/轮转/并发写入 |
-| test_eventbus.cpp | 12 | 发布订阅/嵌套分发/句柄语义 |
-| test_serialize.cpp | 20 | varint/TLV/损坏输入/协议演化 |
-| test_ipc.cpp | 9 | UDS 回环/大载荷/超时/断线 |
+| test_eventbus.cpp | 13 | 发布订阅/嵌套分发/句柄语义 |
+| test_serialize.cpp | 21 | varint/TLV/损坏输入/协议演化 |
+| test_ipc.cpp | 10 | UDS 回环/大载荷/超时/断线 |
 | test_result.cpp | 12 | Result 全语义/void 特化/map |
 | test_bus.cpp | 17 | I2C/SPI 注入 fd 路径 |
-| test_protocol.cpp | 13 | 帧头帧尾/粘包半包/转义/校验 |
+| test_protocol.cpp | 14 | 帧头帧尾/粘包半包/转义/校验 |
 | test_checksum.cpp | 10 | CRC8/16/32 标准向量 |
 | test_crypto.cpp | 19 | AES 标准向量/SHA-256/HMAC/编码 |
 | test_compress.cpp | 14 | DEFLATE/zlib/gzip/RLE 回环 |
-| test_config.cpp / test_configstore.cpp | 24 | INIReader 与 ConfigStore 绑定/回调 |
-| test_statemachine.cpp | 21 | 泛型 FSM/层次/超时/重入/并发 |
+| test_config.cpp / test_configstore.cpp | 25 | INIReader 与 ConfigStore 绑定/回调 |
+| test_statemachine.cpp | 25 | 泛型 FSM/层次/超时/重入/并发 |
 | test_interfaces.cpp / test_gapfill.cpp | 15 | 头文件自包含/接口回归/补盲 |
 | test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
 | test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
@@ -517,6 +517,14 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
 ## 更新日志
+
+### v0.8.1
+
+- 加固状态机、定时器和线程包装器的生命周期管理以及回调重入行为。
+- 修复协议处理与二进制反序列化的边界检查，恢复循环固定块队列的负超时等待行为。
+- 保护 IPC socket 路径归属，采用原子替换保存配置，拒绝 POSIX 不支持的波特率。
+- 为 UDP 增加显式对端回包接口，为队列增加快照查询，并保留 EventBus 回调状态。
+- 扩充回归测试至 298 项。
 
 ### v0.8.0
 

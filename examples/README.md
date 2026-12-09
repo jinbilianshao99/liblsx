@@ -39,7 +39,7 @@ cmake --build build/examples --target example_timer lsx_tests
 | Timer | [example_timer.cpp](example_timer.cpp) | 一次和周期定时器、查询、取消、回调内调度、关闭，Stopwatch 三种时间单位与 Deadline |
 | EventBus | [example_eventbus.cpp](example_eventbus.cpp) | 按类型分发、多个订阅者、计数、嵌套发布、回调退订、复制和移动句柄、总线销毁 |
 | Serialize | [example_serialize.cpp](example_serialize.cpp) | 定宽整数、浮点、布尔、两种 varint、字符串、字节数组、TLV、跳过未知字段及损坏输入 |
-| IPC | [example_ipc.cpp](example_ipc.cpp) | 本机监听、连接、接受、双向收发、超时、路径清理、接受后续客户端及关闭 |
+| IPC | [example_ipc.cpp](example_ipc.cpp) | 本机监听、连接、接受、双向收发、超时、保留已有路径及清理自身路径、接受后续客户端及关闭 |
 | Result | [example_result.cpp](example_result.cpp) | 成功值、错误类型、默认值、成功映射与失败传播、void 特化、复制和移动 |
 | Bus | [example_bus.cpp](example_bus.cpp) | I²C 开关与探测、8/16 位地址、块和裸数据，SPI 模式/位宽/频率/位序和半双工、全双工 |
 | Protocol | [example_protocol.cpp](example_protocol.cpp) | 帧头帧尾、长度字段、转义、噪声、粘包半包、校验回调、大小限制、重置和批量提取 |

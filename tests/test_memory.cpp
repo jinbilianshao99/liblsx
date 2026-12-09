@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -236,4 +237,26 @@ LSX_TEST(SharedMemory, SecondProcessOrObjectOpensSameRegion) {
     shm2.Detach();
     shm1.Detach();
     shm1.Destroy();
+}
+
+LSX_TEST(CircularFixedSizeQueue, NegativeTimeoutWaitsForDataAndSpace) {
+    using Bytes = std::vector<std::uint8_t>;
+    Memory::CircularFixedSizeQueue queue(1, 1);
+    auto reader = std::async(std::launch::async, [&] { return queue.GetBlocking(-1); });
+    const auto empty_state = reader.wait_for(20ms);
+    const bool offered = queue.Put(Bytes{1});
+    const auto first = reader.get();
+
+    const bool filled = queue.Put(Bytes{2});
+    auto writer = std::async(std::launch::async, [&] { return queue.PutBlocking(Bytes{3}, -1); });
+    const auto full_state = writer.wait_for(20ms);
+    const auto second = queue.Get();
+    const bool written = writer.get();
+
+    LSX_EXPECT_TRUE(offered && filled && written);
+    LSX_EXPECT_EQ(empty_state, std::future_status::timeout);
+    LSX_EXPECT_EQ(full_state, std::future_status::timeout);
+    LSX_EXPECT_EQ(first, Bytes{1});
+    LSX_EXPECT_EQ(second, Bytes{2});
+    LSX_EXPECT_EQ(queue.Get(), Bytes{3});
 }

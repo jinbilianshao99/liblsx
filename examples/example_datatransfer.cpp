@@ -28,12 +28,15 @@ static void demo_udp()
     const std::array<std::uint8_t, 3> payload{'u', 'd', 'p'};
     example::check(client.send(payload.data(), payload.size()), "发送 UDP 数据报");
     std::array<std::uint8_t, 64> buffer{};
-    int received = server.receive(buffer.data(), buffer.size());
+    sockaddr_in peer{};
+    const int received = server.receiveFrom(buffer.data(), buffer.size(), peer);
     example::check(received == 3 && std::string(buffer.begin(), buffer.begin() + received) == "udp",
                    "服务端收到完整 UDP 数据报");
 
-    // 当前 UdpServer 接口没有目标地址参数，send 返回 false。
-    example::check(!server.send(payload.data(), payload.size()), "UDP 服务端拒绝无目标地址的发送");
+    // 保留这份报文的来源，避免把回复发给另一客户端。
+    example::check(server.sendTo(payload.data(), payload.size(), peer), "UDP 服务端向来源回包");
+    example::check(client.receive(buffer.data(), buffer.size()) == 3 &&
+                   std::string(buffer.begin(), buffer.begin() + 3) == "udp", "UDP 客户端收到回复");
 }
 
 static void demo_tcp()
@@ -75,6 +78,8 @@ static void demo_serial()
                    "创建 Linux 伪终端");
     const char* path = ::ptsname(device.fd);
     example::check(path != nullptr, "取得串口设备路径");
+    dt::SerialPort unsupported(path, 12345);
+    example::check(!unsupported.create(), "拒绝不支持的 POSIX 波特率");
     dt::SerialPort serial(path, 115200);
     example::check(serial.create(), "配置并打开串口");
 

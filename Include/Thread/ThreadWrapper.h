@@ -104,7 +104,7 @@
  * - **任务实现**: 绑定的任务函数内部需要包含一个循环，并在循环中检查 `stopFlag_` 来响应停止请求，以及检查 `pauseFlag_` 和使用条件变量 `cv_` 来实现暂停/恢复。直接执行一次就结束的任务不需要这些控制逻辑。
  * - **线程安全**: `ThreadWrapper` 类内部通过互斥锁和原子变量保证了自身的线程安全。但是，如果绑定的任务函数访问共享资源，任务函数本身需要自行处理同步问题。
  * - **拷贝/移动**: 线程对象是不可拷贝的，因为线程句柄是唯一的资源。支持移动语义，允许转移线程的所有权。
- * - **分离线程**: 如果使用 `start(true)` 启动分离线程，主程序退出时不会等待该线程。分离线程的资源由系统管理。通常推荐使用可 join 的线程，并在需要时调用 `stop` 或 `join`。
+ * - 工作线程由 ThreadWrapper 管理。旧的 detached 参数仍可传入，stop 会等待线程退出。
  * - **占位接口**: `threadPool_` 和 `communicator_` 成员变量以及相关的 `set` 方法是占位符，当前 `ThreadWrapper` 的核心功能不依赖于它们。
  * - **异常处理**: 任务函数内部抛出的未捕获异常会导致程序终止。建议在任务函数内部捕获并处理异常。
  */
@@ -127,6 +127,7 @@
 #include <condition_variable> // 包含 std::condition_variable
 #include <atomic> // 包含 std::atomic
 #include <functional> // 包含 std::function, std::bind
+#include <chrono>
 #include <memory> // 包含 std::shared_ptr
 #include "ThreadState.h" // 包含 ThreadState 枚举定义
 #include "IThreadPool.h" // 包含 IThreadPool 接口定义 (占位)
@@ -199,9 +200,10 @@ namespace LSX_LIB
             {
                 std::lock_guard<std::mutex> lk(mtx_); // 保护 task_ 和 state_ 的访问
                 // 使用 std::bind 绑定函数和参数，std::forward 保持参数的左右值属性
-                task_ = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
+                task_ = std::make_shared<std::function<void()>>(
+                    std::bind(std::forward<F>(f), std::forward<Args>(args)...));
                 // 设置状态为 INIT，表示任务已设置但线程未启动
-                state_.store(ThreadState::INIT);
+                if (state_ == ThreadState::STOPPED) state_.store(ThreadState::INIT);
             }
 
             /**
@@ -209,14 +211,14 @@ namespace LSX_LIB
              * 创建并启动内部的 std::thread 对象，该线程将执行 threadFunc 方法。
              * 只能在线程状态为 INIT 或 STOPPED 时调用。
              *
-             * @param detached 如果为 true，线程将分离（detach），主程序退出时不会等待该线程；否则默认可 join。默认为 false。
+             * @param detached 保留旧参数以兼容调用。工作线程由对象管理，stop 会等待退出。
              */
             void start(bool detached = false);
 
             /**
              * @brief 请求停止线程并等待其退出 (join)。
              * 设置停止标志，通知线程退出其任务循环，然后等待线程完成执行并 join。
-             * 如果线程已分离，此方法无效。
+             * 工作线程自身调用时只发出停止请求。
              */
             void stop();
 
@@ -283,7 +285,14 @@ namespace LSX_LIB
              * 并在任务执行过程中处理暂停/恢复和停止的逻辑（如果任务函数支持）。
              * 还会更新线程状态 (`state_`)。
              */
-            void threadFunc();
+            void threadFunc(const std::function<void()>& task);
+            void startLocked();
+            void stopLocked();
+            void requestStop();
+            bool waitForStop(std::chrono::milliseconds delay);
+            friend class Scheduler;
+            inline static thread_local ThreadWrapper* current_worker_ = nullptr;
+            std::mutex lifecycle_mutex_;
 
             /**
              * @brief 工作线程对象。
@@ -295,7 +304,7 @@ namespace LSX_LIB
              * @brief 要执行的任务。
              * 存储通过 setTask 绑定的可调用对象。
              */
-            std::function<void()> task_;
+            std::shared_ptr<std::function<void()>> task_;
 
             /**
              * @brief 互斥锁。

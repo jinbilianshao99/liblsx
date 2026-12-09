@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <string>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -299,4 +300,87 @@ LSX_TEST(StateMachineTimer, TimerWheelDrivesTimeout) {
     timers.shutdown();
     LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
     LSX_EXPECT_EQ(c.fired.load(), 1);
+}
+
+LSX_TEST(StateMachine, RegistrationsDuringDispatchApplyToLaterEvents) {
+    Ctx ctx;
+    StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+    int observed = 0;
+    fsm.onExit(S::Idle, [&](Ctx&) { fsm.addTransition(S::Running, E::Tick, S::Fault); });
+    fsm.addTransition(S::Idle, E::Start, S::Running, {}, [](Ctx& c) { ++c.ticks; });
+    fsm.onTransition([&](S, E event, S, TransitionResult) {
+        if (event == E::Start)
+            fsm.onTransition([&](S, E, S, TransitionResult) { ++observed; });
+    });
+    LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+    LSX_EXPECT_EQ(ctx.ticks, 1);
+    LSX_EXPECT_EQ(observed, 0);
+    LSX_EXPECT_EQ(fsm.dispatch(E::Tick), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
+    LSX_EXPECT_EQ(observed, 1);
+}
+
+LSX_TEST(StateMachineTimer, DestructionCancelsPendingTimeoutAndDisablesObserver) {
+    Ctx ctx;
+    LSX_LIB::Timer::TimerWheel timers;
+    timers.start();
+    StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+    fsm.addTransition(S::Idle, E::Timeout, S::Fault);
+    fsm.addTransition(S::Idle, E::Start, S::Running);
+    {
+        TimerDriven<decltype(fsm), S, E> driven(fsm, timers);
+        driven.autoTimeout(S::Idle, 10000, E::Timeout);
+        LSX_EXPECT_EQ(timers.size(), 1u);
+    }
+    LSX_EXPECT_EQ(timers.size(), 0u);
+    LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Running);
+}
+
+LSX_TEST(StateMachineTimer, DestructionWaitsForActiveDispatch) {
+    using namespace std::chrono_literals;
+    Ctx ctx;
+    LSX_LIB::Timer::TimerWheel timers;
+    StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+    std::promise<void> entered, release;
+    auto entered_future = entered.get_future();
+    auto gate = release.get_future();
+    fsm.addTransition(S::Idle, E::Timeout, S::Fault, {}, [&](Ctx&) {
+        entered.set_value();
+        gate.wait_for(3s);
+    });
+    timers.start();
+
+    using Adapter = TimerDriven<decltype(fsm), S, E>;
+    auto adapter = std::make_unique<Adapter>(fsm, timers);
+    adapter->autoTimeout(S::Idle, 0, E::Timeout);
+    const auto started = entered_future.wait_for(2s);
+    auto teardown = std::async(std::launch::async, [owned = std::move(adapter)]() mutable {
+        owned.reset();
+    });
+    const auto pending = teardown.wait_for(20ms);
+    release.set_value();
+    teardown.get();
+    LSX_EXPECT_EQ(started, std::future_status::ready);
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
+}
+
+LSX_TEST(StateMachineTimer, ForcedStateIgnoresTimeoutFromPreviousState) {
+    using namespace std::chrono_literals;
+    Ctx ctx;
+    LSX_LIB::Timer::TimerWheel timers;
+    StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+    fsm.addTransition(S::Paused, E::Timeout, S::Fault);
+    std::promise<void> later;
+    auto deadline = later.get_future();
+    timers.start();
+    TimerDriven<decltype(fsm), S, E> adapter(fsm, timers);
+    adapter.autoTimeout(S::Idle, 20, E::Timeout);
+    fsm.forceState(S::Paused);
+    LSX_EXPECT_TRUE(timers.scheduleOnce(40, [&] { later.set_value(); }).isValid());
+    const auto result = deadline.wait_for(2s);
+    timers.shutdown();
+    LSX_EXPECT_EQ(result, std::future_status::ready);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Paused);
 }

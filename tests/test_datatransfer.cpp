@@ -118,6 +118,32 @@ LSX_TEST(Udp, ClientServerRoundtrip) {
     LSX_EXPECT_TRUE(std::memcmp(buf, msg.data(), msg.size()) == 0);
 }
 
+LSX_TEST(Udp, ExplicitRepliesKeepEachDatagramPeer) {
+    const auto port = next_port();
+    DataTransfer::UdpServer server(port);
+    DataTransfer::UdpClient first("127.0.0.1", port), second("127.0.0.1", port);
+    LSX_EXPECT_TRUE(server.create() && first.create() && second.create());
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(1000) &&
+                    first.setReceiveTimeout(1000) && second.setReceiveTimeout(1000));
+
+    sockaddr_in first_peer{}, second_peer{};
+    std::uint8_t value = 1;
+    LSX_EXPECT_TRUE(first.send(&value, 1));
+    LSX_EXPECT_EQ(server.receiveFrom(&value, 1, first_peer), 1);
+    value = 2;
+    LSX_EXPECT_TRUE(second.send(&value, 1));
+    LSX_EXPECT_EQ(server.receiveFrom(&value, 1, second_peer), 1);
+
+    value = 3;
+    LSX_EXPECT_TRUE(server.sendTo(&value, 1, first_peer));
+    value = 4;
+    LSX_EXPECT_TRUE(server.sendTo(&value, 1, second_peer));
+    LSX_EXPECT_EQ(first.receive(&value, 1), 1);
+    LSX_EXPECT_EQ(value, 3);
+    LSX_EXPECT_EQ(second.receive(&value, 1), 1);
+    LSX_EXPECT_EQ(value, 4);
+}
+
 LSX_TEST(Udp, OversizedPacketRejectedGracefully) {
     uint16_t port = next_port();
     auto server = DataTransfer::CommunicationFactory::create(

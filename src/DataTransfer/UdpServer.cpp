@@ -79,8 +79,32 @@ namespace LSX_LIB::DataTransfer
         return false;
     }
 
+    bool UdpServer::sendTo(const uint8_t* data, size_t size, const sockaddr_in& peer)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+#ifdef _WIN32
+        if (sockfd == INVALID_SOCKET) return false;
+#else
+        if (sockfd < 0) return false;
+#endif
+        if (peer.sin_family != AF_INET || peer.sin_port == 0 || size > 65507 || (!data && size))
+            return false;
+        const char empty = 0;
+        const auto sent = ::sendto(sockfd, data ? reinterpret_cast<const char*>(data) : &empty,
+                                   static_cast<int>(size), 0,
+                                   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+        return sent >= 0 && static_cast<size_t>(sent) == size;
+    }
+
     int UdpServer::receive(uint8_t* buffer, size_t size)
     {
+        sockaddr_in peer{};
+        return receiveFrom(buffer, size, peer);
+    }
+
+    int UdpServer::receiveFrom(uint8_t* buffer, size_t size, sockaddr_in& peer)
+    {
+        peer = {};
         // 修改了函数签名
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
@@ -95,7 +119,7 @@ namespace LSX_LIB::DataTransfer
             return -1; // 指示错误
         }
 
-        struct sockaddr_in clientAddr;
+        struct sockaddr_in clientAddr{};
         socklen_t addrLen = sizeof(clientAddr);
         // 接收一个数据报，并保存发送者的地址
         // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
@@ -146,11 +170,8 @@ namespace LSX_LIB::DataTransfer
             return -1; // 指示错误
         }
 
-        // 在一个真正的服务器中，通常需要保存 clientAddr
-        // 以便之后使用 sendto 进行回复。
-        // 示例: std::cout << "Received from: " << inet_ntoa(clientAddr.sin_addr) << ":" << ntohs(clientAddr.sin_port) << std::endl;
-
-        return received; // 返回读取到的字节数
+        peer = clientAddr;
+        return received;
     }
 
     void UdpServer::close()

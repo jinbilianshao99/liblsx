@@ -241,6 +241,15 @@ public:
         return result;
     }
 
+    /// 在状态机锁下验证事件仍然有效，再将事件派发。
+    template <typename Predicate>
+    TransitionResult dispatchIf(Event event, Predicate&& valid)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        if (!valid(current_)) return TransitionResult::NoTransition;
+        return dispatch(std::move(event));
+    }
+
     /// 时间驱动（嵌入式主循环里调用）：now_ms 单调递增毫秒
     /// 返回本次触发的超时事件数量
     std::size_t tick(std::int64_t now_ms)
@@ -489,7 +498,10 @@ private:
     }
     void notify(const State& from, const Event& e, const State& to, TransitionResult r)
     {
-        for (auto& obs : observers_) if (obs) obs(from, e, to, r);
+        // Appending keeps references stable. New observers start on the next notification.
+        const auto count = observers_.size();
+        for (std::size_t i = 0; i < count; ++i)
+            if (auto& observer = observers_[i]; observer) observer(from, e, to, r);
     }
 
     /// 键/名字符串化：枚举走底层整数，字符串直接用
@@ -513,10 +525,10 @@ private:
     std::int64_t time_ms_;
 
     std::unordered_map<State, StateNodeT, StateHash> nodes_;
-    std::vector<TransitionT> transitions_;
+    std::deque<TransitionT> transitions_; // Appends preserve the active transition reference.
     std::vector<TimeoutDef> timeouts_;
     std::vector<ActiveTimeout> active_timeouts_;
-    std::vector<Observer> observers_;
+    std::deque<Observer> observers_;
     std::deque<HistoryT> history_;
     std::size_t history_limit_ = 64;
     std::deque<Event> queue_;

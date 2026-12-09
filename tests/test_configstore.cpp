@@ -3,6 +3,9 @@
  * @brief ConfigStore 深度测试：INI 读写/类型/绑定/回调/线程安全/边界
  */
 #include "test_framework.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -242,3 +245,20 @@ LSX_TEST(ConfigStore, INIReaderCompatibleGet) {
     LSX_EXPECT_EQ(cfg.Get("s", "k", "def"), std::string("v"));
     LSX_EXPECT_EQ(cfg.Get("s", "missing", "def"), std::string("def"));
 }
+
+#ifndef _WIN32
+LSX_TEST(ConfigStore, RefusesToReplaceNonRegularTarget) {
+    const std::string link = std::string(kPath) + ".save-link";
+    writeFile("[server]\nport=1234\n");
+    LSX_EXPECT_EQ(::symlink(kPath, link.c_str()), 0);
+    ConfigStore replacement;
+    replacement.set("server", "port", 9876);
+    const auto saved = replacement.save(link);
+    ConfigStore original;
+    const auto loaded = original.load(kPath);
+    ::unlink(link.c_str());
+    std::remove(kPath);
+    LSX_EXPECT_TRUE(saved.isErr() && loaded.isOk());
+    LSX_EXPECT_EQ(original.getInt("server", "port"), 1234);
+}
+#endif

@@ -10,6 +10,7 @@
 
 #include <fcntl.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 
 namespace LSX_LIB {
@@ -36,6 +37,14 @@ bool applySocketTimeout(int fd, int timeout_ms)
         return false;
     }
     return true;
+}
+
+void unlinkOwnedSocket(const std::string& path, dev_t device, ino_t inode)
+{
+    struct stat current{};
+    if (::lstat(path.c_str(), &current) == 0 && S_ISSOCK(current.st_mode) &&
+        current.st_dev == device && current.st_ino == inode)
+        ::unlink(path.c_str());
 }
 
 /// 单次 send 全量发送循环；返回是否全部发出
@@ -69,22 +78,14 @@ bool IpcServer::create()
         return true;   // 已在监听
     }
 
-    // 清理残留的旧 socket 文件（上次进程异常退出的遗留）
-    ::remove(socket_path_.c_str());
-
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0)
-    {
-        return false;
-    }
-
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    if (socket_path_.size() >= sizeof(addr.sun_path))
-    {
-        ::close(fd);
-        return false;   // path 过长
-    }
+    if (socket_path_.empty() || socket_path_.size() >= sizeof(addr.sun_path) ||
+        socket_path_.find('\0') != std::string::npos)
+        return false;
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
     std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
 
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
@@ -92,13 +93,20 @@ bool IpcServer::create()
         ::close(fd);
         return false;
     }
+    struct stat bound{};
+    if (::lstat(socket_path_.c_str(), &bound) < 0 || !S_ISSOCK(bound.st_mode))
+    {
+        ::close(fd);
+        return false;
+    }
     if (::listen(fd, 4) < 0)
     {
         ::close(fd);
-        ::remove(socket_path_.c_str());
+        unlinkOwnedSocket(socket_path_, bound.st_dev, bound.st_ino);
         return false;
     }
-
+    socket_device_ = bound.st_dev;
+    socket_inode_ = bound.st_ino;
     listen_fd_ = fd;
     applySocketTimeout(listen_fd_, timeout_ms_);   // 影响 accept
     return true;
@@ -111,7 +119,7 @@ bool IpcServer::acceptClient()
     {
         return false;
     }
-    closeClient();   // 单客户端模型：accept 前关闭旧连接（同锁内调用，安全）
+    closeClientUnlocked();
 
     int fd = ::accept(listen_fd_, nullptr, nullptr);
     if (fd < 0)
@@ -154,7 +162,12 @@ int IpcServer::receive(std::uint8_t* buffer, std::size_t size)
 
 void IpcServer::closeClient()
 {
-    // 仅在已持有 mtx_ 的成员函数内调用
+    std::lock_guard<std::mutex> lock(mtx_);
+    closeClientUnlocked();
+}
+
+void IpcServer::closeClientUnlocked()
+{
     if (conn_fd_ >= 0)
     {
         ::shutdown(conn_fd_, SHUT_RDWR);
@@ -166,13 +179,13 @@ void IpcServer::closeClient()
 void IpcServer::close()
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    closeClient();
+    closeClientUnlocked();
     if (listen_fd_ >= 0)
     {
         ::close(listen_fd_);
         listen_fd_ = -1;
+        unlinkOwnedSocket(socket_path_, socket_device_, socket_inode_);
     }
-    ::remove(socket_path_.c_str());
 }
 
 bool IpcServer::setReceiveTimeout(int timeout_ms)
@@ -181,11 +194,6 @@ bool IpcServer::setReceiveTimeout(int timeout_ms)
     timeout_ms_ = timeout_ms;
     return applySocketTimeout(listen_fd_, timeout_ms_) &&
            (conn_fd_ < 0 || applySocketTimeout(conn_fd_, timeout_ms_));
-}
-
-bool IpcServer::applyTimeout(int fd)
-{
-    return applySocketTimeout(fd, timeout_ms_);
 }
 
 // ---------- IpcClient ----------

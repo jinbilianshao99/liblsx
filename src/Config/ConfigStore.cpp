@@ -7,9 +7,21 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace LSX_LIB {
 namespace Config {
@@ -175,11 +187,61 @@ std::string ConfigStore::toString() const
 
 OpResult ConfigStore::save(const std::string& path) const
 {
-    std::string text = toString();
-    std::ofstream f(path, std::ios::trunc);
-    if (!f.is_open()) return Result::Err("无法写入配置文件: " + path);
-    f << text;
-    if (!f.good()) return Result::Err("写入配置文件失败: " + path);
+    const std::string text = toString();
+    const auto failed = [&] { return Result::Err("无法保存配置文件: " + path); };
+    if (path.empty() || path.find('\0') != std::string::npos) return failed();
+
+#ifdef _WIN32
+    const auto separator = path.find_last_of("/\\");
+    const auto directory = separator == std::string::npos ? "." : path.substr(0, separator + 1);
+    char temporary[MAX_PATH]{};
+    if (!GetTempFileNameA(directory.c_str(), "lsx", 0, temporary)) return failed();
+    auto* file = std::fopen(temporary, "wb");
+#else
+    // 与目标同目录，保证 rename 在同一文件系统内。
+    auto temporary = path + ".tmp.XXXXXX";
+    const int fd = ::mkstemp(temporary.data());
+    if (fd < 0) return failed();
+    const auto* temporary_path = temporary.c_str();
+
+    struct stat original{};
+    if (::lstat(path.c_str(), &original) == 0 &&
+        (!S_ISREG(original.st_mode) || ::fchmod(fd, original.st_mode & 0777) != 0))
+    {
+        ::close(fd);
+        std::remove(temporary_path);
+        return failed();
+    }
+    auto* file = ::fdopen(fd, "wb");
+    if (!file) ::close(fd);
+#endif
+#ifdef _WIN32
+    const auto* temporary_path = temporary;
+#endif
+    if (!file)
+    {
+        std::remove(temporary_path);
+        return failed();
+    }
+    bool ok = std::fwrite(text.data(), 1, text.size(), file) == text.size() &&
+              std::fflush(file) == 0;
+#ifdef _WIN32
+    if (ok) ok = ::_commit(::_fileno(file)) == 0;
+#else
+    if (ok) ok = ::fsync(fd) == 0;
+#endif
+    if (std::fclose(file) != 0) ok = false;
+#ifdef _WIN32
+    if (ok) ok = MoveFileExA(temporary_path, path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    if (ok) ok = std::rename(temporary_path, path.c_str()) == 0;
+#endif
+    if (!ok)
+    {
+        std::remove(temporary_path);
+        return failed();
+    }
     return OpResult();
 }
 

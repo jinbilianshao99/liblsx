@@ -16,7 +16,7 @@ cmake --build build/examples --target example_statemachine lsx_tests
 
 以 `当前状态 → 事件 → 下一状态` 为基本单元。给需要判定条件的转换加 guard，需要更新上下文的转换加 action。以 `currentState()` 查看当前状态，`isIn()` 判断当前状态是否属于父层次。子状态没有精确规则时会查找父层次，`addAnyTransition()` 可补充通配规则。
 
-主循环调用 `tick(ms)` 推进相对时间，参数是毫秒增量。使用 `TimerDriven` 时由 `TimerWheel` 驱动。 `onTransition()` 和 `history()` 适合诊断，`toDot()` 可检查注册的边。Context 由调用方持有，应至少与状态机同寿命。示例验证 guard 成功与拒绝、父层次、通配、到期和历史导出；专项用例覆盖重入、并发及计时器适配。
+主循环用单调递增的毫秒时间戳调用 `tick(now_ms)`。使用 `TimerDriven` 时由 `TimerWheel` 驱动。 `onTransition()` 和 `history()` 适合诊断，`toDot()` 可检查注册的边。Context 由调用方持有，应至少与状态机同寿命。示例验证 guard 成功与拒绝、父层次、通配、到期和历史导出；专项用例覆盖重入、并发及计时器适配。
 
 
 ## 模块概述
@@ -104,6 +104,8 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
     fsm.setHistoryLimit(64);         // 环形历史，默认 64
     const auto& h = fsm.history();  // 含 from/event/to/time_ms/guard_rejected
     fsm.toDot();                     // 导出 Graphviz DOT（含层次边、当前状态标记）
+
+在状态转换暂停时创建 `TimerDriven`，并在状态机回调外销毁它。状态机与 TimerWheel 的生命周期应覆盖适配器。销毁适配器会取消尚未派发的超时，并等待正在执行的定时派发完成。
 
 ## 重入与并发
 

@@ -5,6 +5,7 @@
 #include "Timer/Timer.h"
 
 #include <algorithm>
+#include <iostream>
 
 namespace LSX_LIB {
 namespace Timer {
@@ -19,37 +20,28 @@ TimerWheel::~TimerWheel()
 void TimerWheel::start()
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (running_.load())
-    {
-        return;  // 幂等
-    }
-    shutdown_done_.store(false);
-    running_.store(true);
+    if (running_.load() || shutdown_requested_)
+        return;
     worker_ = std::thread(&TimerWheel::workerLoop, this);
-    cv_.notify_one();
+    running_.store(true);
 }
 
 void TimerWheel::shutdown()
 {
-    if (shutdown_done_.exchange(true))
+    decltype(queue_) pending;
     {
-        return;  // 已 shutdown
-    }
-    running_.store(false);
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        // 清空待触发定时器
-        while (!queue_.empty())
-        {
-            queue_.pop();
-        }
+        std::lock_guard<std::mutex> lock(mtx_);
+        shutdown_requested_ = true;
+        running_.store(false);
+        queue_.swap(pending);
         alive_.clear();
     }
     cv_.notify_all();
+    if (current_wheel_ == this)
+        return;
+    std::lock_guard<std::mutex> lock(join_mutex_);
     if (worker_.joinable())
-    {
         worker_.join();
-    }
 }
 
 TimerId TimerWheel::insert(Entry entry)
@@ -130,6 +122,7 @@ std::size_t TimerWheel::size() const
 
 void TimerWheel::workerLoop()
 {
+    current_wheel_ = this;
     std::unique_lock<std::mutex> lk(mtx_);
     while (running_.load())
     {
@@ -181,7 +174,20 @@ void TimerWheel::workerLoop()
             // 解锁执行回调（回调中允许调用 cancel/schedule 等公开方法）
             Callback func = std::move(e.func);
             lk.unlock();
-            func();
+            try
+            {
+                func();
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "[LIBLSX] Timer callback failed: " << error.what() << '\n';
+            }
+            catch (...)
+            {
+                std::cerr << "[LIBLSX] Timer callback failed\n";
+            }
+            // 回调捕获对象的析构也在锁外执行。
+            func = {};
             lk.lock();
         }
     }

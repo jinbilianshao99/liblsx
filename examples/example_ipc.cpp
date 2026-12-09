@@ -10,7 +10,7 @@ namespace ipc = LSX_LIB::IPC;
 int main() try
 {
     example::TemporaryFile socket;
-    example::check(std::remove(socket.path.c_str()) == 0, "保留唯一套接字路径");
+    example::check(std::remove(socket.path.c_str()) == 0, "释放临时文件以使用唯一套接字路径");
     ipc::IpcServer server(socket.path);
     example::check(server.create(), "创建本地监听套接字");
     example::check(server.setReceiveTimeout(500), "设置服务端接收超时");

@@ -250,12 +250,7 @@ public:
     /// 跳过 n 字节（越界置 fail）
     void skip(std::size_t n)
     {
-        if (pos_ + n > size_)
-        {
-            err_ = ReadError::OutOfBounds;
-            return;
-        }
-        pos_ += n;
+        if (check(n)) pos_ += n;
     }
 
     // ---- 固定宽度整数（小端） ----
@@ -337,6 +332,11 @@ public:
         {
             if (!check(1)) return 0;
             std::uint8_t b = data_[pos_++];
+            if (i == 9 && b > 1)
+            {
+                err_ = ReadError::LengthOverflow;
+                return 0;
+            }
             v |= static_cast<std::uint64_t>(b & 0x7F) << shift;
             if ((b & 0x80) == 0)
             {
@@ -417,15 +417,8 @@ public:
             if (check(4)) { f.varint = readU32(); }
             break;
         case WireType::LengthDelimited:
-        {
-            std::uint64_t len = readVarint();
-            if (!fail() && check(static_cast<std::size_t>(len)))
-            {
-                f.bytes.assign(data_ + pos_, data_ + pos_ + len);
-                pos_ += static_cast<std::size_t>(len);
-            }
+            f.bytes = readBytes();
             break;
-        }
         default:
             err_ = ReadError::BadWireType;   // wire type 3/4/6/7 未定义
             break;

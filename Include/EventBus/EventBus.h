@@ -173,7 +173,7 @@ public:
             {
                 id = next_id_++;
                 auto& list = handlers_[std::type_index(typeid(T))];
-                list.push_back({id, std::move(erased)});
+                list.push_back({id, std::make_shared<std::function<void(const void*)>>(std::move(erased))});
                 alive_.emplace(id, typeid(T).name());
                 states_[id] = state;
             }
@@ -202,7 +202,7 @@ public:
         }
         for (const auto& h : snapshot)
         {
-            h.func(static_cast<const void*>(&event));
+            (*h.func)(static_cast<const void*>(&event));
         }
     }
 
@@ -221,7 +221,7 @@ private:
     struct Handler
     {
         std::uint64_t id;
-        std::function<void(const void*)> func;
+        std::shared_ptr<std::function<void(const void*)>> func;
     };
 
     void unsubscribeById(std::type_index type, std::uint64_t id)

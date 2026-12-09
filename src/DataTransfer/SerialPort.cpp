@@ -218,6 +218,9 @@ namespace LSX_LIB::DataTransfer
 
         return true;
 #else // POSIX 实现
+        const int speed = getPlatformBaudRate(baudRate);
+        if (speed < 0) return false;
+
         // 以阻塞模式打开串口
         fd = open(portName.c_str(), O_RDWR | O_NOCTTY); // 移除 O_NDELAY 实现阻塞模式
         if (fd < 0)
@@ -242,7 +245,13 @@ namespace LSX_LIB::DataTransfer
         std::memset(&newtio, 0, sizeof(newtio)); // 清零结构体
 
         // 配置设置 (8N1, 启用接收器, 忽略调制解调器状态线)
-        newtio.c_cflag = getPlatformBaudRate(baudRate) | CS8 | CLOCAL | CREAD;
+        newtio.c_cflag = CS8 | CLOCAL | CREAD;
+        if (cfsetispeed(&newtio, speed) < 0 || cfsetospeed(&newtio, speed) < 0)
+        {
+            ::close(fd);
+            fd = -1;
+            return false;
+        }
         newtio.c_iflag = IGNPAR; // 忽略奇偶校验错误的字节
         newtio.c_oflag = 0; // 无输出处理 (原始模式)
         newtio.c_lflag = 0; // 无行处理 (原始模式)

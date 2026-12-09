@@ -23,9 +23,10 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
+#include <condition_variable>
 #include <memory>
-#include <unordered_map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "StateMachine.h"
@@ -38,7 +39,7 @@ namespace StateMachine {
  * @class TimerDriven
  * @brief 把状态机的状态进入事件接到 TimerWheel，实现自动超时派发
  * @details 原理：用 onTransition 观察所有成功转换，进入新状态时取消旧定时器、
- *          按该状态注册的超时表启动新定时器；定时器回调里向状态机 dispatch。
+ *          按该状态启动新定时器；用 StateMachine::dispatchIf 核验后派发。
  * @warning 定时器回调运行在 TimerWheel 工作线程，dispatch 是线程安全的，
  *          但业务 Context 若跨线程访问需自行同步。
  */
@@ -48,23 +49,31 @@ class TimerDriven
 public:
     using TimerWheelT = LSX_LIB::Timer::TimerWheel;
 
+    // 构造时由调用方暂停状态转换。状态机和 TimerWheel 必须比适配器活得更久。
     TimerDriven(SM& fsm, TimerWheelT& timers)
-        : fsm_(fsm), timers_(timers), alive_(std::make_shared<bool>(true))
+        : shared_(std::make_shared<Shared>(fsm, timers))
     {
-        fsm_.onTransition(
-            [this](const State& from, const Event& e, const State& to, TransitionResult r)
+        fsm.onTransition([weak = std::weak_ptr<Shared>(shared_)](
+            const State&, const Event&, const State& to, TransitionResult result) {
+            if (result != TransitionResult::Ok) return;
+            if (auto shared = weak.lock())
             {
-                (void)from; (void)e;
-                if (r == TransitionResult::Ok) onEntered(to);
-            });
-        // 初始状态也启动超时
-        onEntered(fsm_.currentState());
+                std::lock_guard<std::mutex> lock(shared->mutex);
+                if (shared->stopped) return;
+                shared->current = to;
+                arm(shared);
+            }
+        });
     }
 
+    // 在状态机回调外销毁，避免持有状态机锁等待另一个线程完成派发。
     ~TimerDriven()
     {
-        *alive_ = false;
-        if (active_id_.isValid()) timers_.cancel(active_id_);
+        std::unique_lock<std::mutex> lock(shared_->mutex);
+        shared_->stopped = true;
+        shared_->timers.cancel(shared_->active);
+        if (shared_->dispatching != std::this_thread::get_id())
+            shared_->idle.wait(lock, [this] { return shared_->dispatching == std::thread::id{}; });
     }
 
     TimerDriven(const TimerDriven&) = delete;
@@ -73,36 +82,81 @@ public:
     /// 注册：进入 s 后 ms 毫秒自动派发 e
     void autoTimeout(State s, std::int64_t ms, Event e)
     {
-        defs_.push_back({s, ms, e});
-        if (s == fsm_.currentState()) onEntered(s);
+        std::unique_lock<std::mutex> lock(shared_->mutex);
+        const auto generation = shared_->generation;
+        lock.unlock();
+        const auto current = shared_->fsm.currentState();
+        lock.lock();
+        // forceState() does not notify observers. Refresh the snapshot unless a
+        // transition has already supplied a newer one while the lock was released.
+        if (shared_->generation == generation)
+            shared_->current = current;
+        shared_->defs.push_back({s, ms, e});
+        if (s == shared_->current) arm(shared_);
     }
 
 private:
     struct Def { State s; std::int64_t ms; Event e; };
 
-    void onEntered(State s)
+    struct Shared
     {
-        if (active_id_.isValid()) { timers_.cancel(active_id_); active_id_ = {}; }
-        for (const auto& d : defs_)
+        Shared(SM& machine, TimerWheelT& wheel)
+            : fsm(machine), timers(wheel), current(machine.currentState()) {}
+
+        SM& fsm;
+        TimerWheelT& timers;
+        State current;
+        std::mutex mutex;
+        std::condition_variable idle;
+        std::vector<Def> defs;
+        LSX_LIB::Timer::TimerId active{};
+        std::uint64_t generation = 0;
+        std::thread::id dispatching;
+        bool stopped = false;
+    };
+
+    struct DispatchGuard
+    {
+        Shared& shared;
+        ~DispatchGuard()
         {
-            if (d.s == s)
             {
-                auto alive = alive_;
-                Event e = d.e;
-                SM* fsm = &fsm_;
-                active_id_ = timers_.scheduleOnce(d.ms, [alive, fsm, e]() {
-                    if (*alive) fsm->dispatch(e);
-                });
-                return;
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                shared.dispatching = {};
             }
+            shared.idle.notify_all();
+        }
+    };
+
+    // 调用者持有 shared->mutex。
+    static void arm(const std::shared_ptr<Shared>& shared)
+    {
+        shared->timers.cancel(shared->active);
+        shared->active = {};
+        const auto generation = ++shared->generation;
+        for (const auto& def : shared->defs)
+        {
+            if (!(def.s == shared->current)) continue;
+            shared->active = shared->timers.scheduleOnce(def.ms,
+                [weak = std::weak_ptr<Shared>(shared), generation, event = def.e, expected = def.s] {
+                    auto state = weak.lock();
+                    if (!state) return;
+                    {
+                        std::lock_guard<std::mutex> lock(state->mutex);
+                        if (state->stopped || state->generation != generation) return;
+                        state->dispatching = std::this_thread::get_id();
+                    }
+                    DispatchGuard guard{*state};
+                    state->fsm.dispatchIf(event, [&](const State& current) {
+                        std::lock_guard<std::mutex> lock(state->mutex);
+                        return !state->stopped && state->generation == generation && current == expected;
+                    });
+                });
+            return;
         }
     }
 
-    SM& fsm_;
-    TimerWheelT& timers_;
-    std::shared_ptr<bool> alive_;
-    std::vector<Def> defs_;
-    LSX_LIB::Timer::TimerId active_id_{};
+    std::shared_ptr<Shared> shared_;
 };
 
 } // namespace StateMachine

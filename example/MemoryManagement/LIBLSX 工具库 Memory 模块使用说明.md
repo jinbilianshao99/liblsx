@@ -22,6 +22,8 @@ cmake --build build/examples --target example_memory lsx_tests
 | 每条记录恰好占固定字节数 | `FixedSizeQueue`、`CircularFixedSizeQueue`、`FixedSizePipe` | 验证错长度、满、窥视、阻塞超时；两类固定队列均拒绝满队列写入 |
 | 将一段字节共享给其他进程 | `SharedMemory` | 创建者 `Create`，使用者 `Open`，读写偏移一致，最后 `Detach/Destroy` |
 
+并发使用 `Queue<T>` 或 `FIFO<T>` 时选择 `PeekCopy()`，它会在锁内复制队首。使用原有的引用式 `Peek()` 时，调用方应保证引用使用期间队列不会被修改。
+
 入口是 `MemoryManagement/lsx_memory.h`，也可以单独包含组件头。Linux `SharedMemory` 使用 System V 共享内存，作为键的路径必须先存在。对象锁只协调同一对象内部访问，跨对象或跨进程的数据协议需要额外同步。要在线程间传递带所有权的对象，并在关闭时排空队列，使用 [Channel](../Channel/README.md)。
 
 `BRAMMapper` 通过 `/dev/mem` 访问板卡映射区，`RegisterAccess` 调用平台的 `devmem`。它们需要设备权限和厂商给出的地址范围。普通示例只验证软件容器与共享内存。真机验证请使用板卡资料明确标注为可读写的测试寄存器，根据寄存器宽度在授权测试台记录写入与读回结果。
@@ -521,9 +523,9 @@ CircularFixedSizeQueue(size_t block_size, size_t block_count); // 创建指定�
 
 **数据存取函数 (阻塞):**
 
-* `bool GetBlocking(uint8_t* buffer, size_t buffer_size, long timeout_ms = -1);` : 阻塞获取块，等待直到队列非空。正数毫秒等待，非正值立即检查。成功返回 `true`，超时返回 `false`。
+* `bool GetBlocking(uint8_t* buffer, size_t buffer_size, long timeout_ms = -1);` : 阻塞获取块，等待直到队列非空。正数为毫秒超时，零立即检查，负数一直等待。成功返回 `true`，超时返回 `false`。
 * `std::optional<std::vector<uint8_t>> GetBlocking(long timeout_ms = -1);` : 阻塞获取块，返回 `std::optional<std::vector<uint8_t>>`。
-* `bool PutBlocking(const uint8_t* data, size_t data_size, long timeout_ms = -1);` : 等待空位。正数毫秒等待，非正值立即检查。成功返回 `true`，超时或长度不符返回 `false`。
+* `bool PutBlocking(const uint8_t* data, size_t data_size, long timeout_ms = -1);` : 等待空位。正数为毫秒超时，零立即检查，负数一直等待。成功返回 `true`，超时或长度不符返回 `false`。
 * `bool PutBlocking(const std::vector<uint8_t>& data, long timeout_ms = -1);` : 阻塞放入块，接收 `std::vector<uint8_t>`。
 
 **状态函数:**

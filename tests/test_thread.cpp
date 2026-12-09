@@ -7,7 +7,6 @@
 #include <atomic>
 #include <chrono>
 #include <future>
-#include <set>
 #include <thread>
 #include <vector>
 
@@ -188,18 +187,27 @@ LSX_TEST(ThreadPool, ConcurrentTasksAllComplete) {
 }
 
 LSX_TEST(ThreadPool, TasksRunOnMultipleWorkerThreads) {
-    Thread::ThreadPool pool(4);
-    std::mutex mtx;
-    std::set<std::thread::id> ids;
-    std::vector<std::future<void>> futs;
-    for (int i = 0; i < 16; ++i) {
-        futs.push_back(pool.enqueue([&]() {
-            std::lock_guard<std::mutex> lk(mtx);
-            ids.insert(std::this_thread::get_id());
-        }));
-    }
-    for (auto& f : futs) f.get();
-    LSX_EXPECT_TRUE(ids.size() >= 2);  // 16 个任务应至少落在 2 个工作线程上
+    Thread::ThreadPool pool(2);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::promise<std::thread::id> first, second;
+    auto first_id = first.get_future();
+    auto second_id = second.get_future();
+    auto occupy_worker = [gate](std::promise<std::thread::id>& started) {
+        started.set_value(std::this_thread::get_id());
+        gate.wait();
+    };
+    auto task1 = pool.enqueue(occupy_worker, std::ref(first));
+    auto task2 = pool.enqueue(occupy_worker, std::ref(second));
+    const auto first_state = first_id.wait_for(2s);
+    const auto second_state = second_id.wait_for(2s);
+    release.set_value();
+    task1.get();
+    task2.get();
+
+    LSX_EXPECT_EQ(first_state, std::future_status::ready);
+    LSX_EXPECT_EQ(second_state, std::future_status::ready);
+    LSX_EXPECT_TRUE(first_id.get() != second_id.get());
 }
 
 LSX_TEST(ThreadPool, VoidTasksAndExceptions) {
@@ -279,4 +287,43 @@ LSX_TEST(ThreadPool, WorkerShutdownCanCoincideWithExternalShutdown) {
     LSX_EXPECT_EQ(worker.get(), std::future_status::ready);
     LSX_EXPECT_EQ(external_state, std::future_status::timeout);
     LSX_EXPECT_EQ(queued.get(), 42);
+}
+
+LSX_TEST(ThreadWrapper, CanStartAgainAfterTaskReturns) {
+    Thread::ThreadWrapper worker;
+    std::promise<void> second;
+    auto completed = second.get_future();
+    int calls = 0;
+    worker.setTask([&] {
+        if (++calls == 2) second.set_value();
+    });
+    worker.start();
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (worker.getState() != Thread::ThreadState::STOPPED &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    LSX_EXPECT_EQ(worker.getState(), Thread::ThreadState::STOPPED);
+    worker.start();
+    const auto result = completed.wait_for(2s);
+    worker.stop();
+    LSX_EXPECT_EQ(result, std::future_status::ready);
+}
+
+LSX_TEST(ThreadWrapper, LegacyDetachedFlagStillWaitsForTaskOnStop) {
+    Thread::ThreadWrapper worker;
+    std::promise<void> entered, release;
+    auto entered_future = entered.get_future();
+    auto gate = release.get_future();
+    worker.setTask([&] {
+        entered.set_value();
+        gate.wait_for(3s);
+    });
+    worker.start(true);
+    const auto began = entered_future.wait_for(2s);
+    auto stopped = std::async(std::launch::async, [&] { worker.stop(); });
+    const auto pending = stopped.wait_for(20ms);
+    release.set_value();
+    stopped.get();
+    LSX_EXPECT_EQ(began, std::future_status::ready);
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
 }

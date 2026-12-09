@@ -3,6 +3,7 @@
  * @brief Timer 模块深度测试：TimerWheel 一次性/周期/取消/并发、Stopwatch、Deadline
  */
 #include "test_framework.h"
+#include <future>
 
 #include <atomic>
 #include <chrono>
@@ -215,4 +216,20 @@ LSX_TEST(Deadline, RemainingCountsDown) {
     std::int64_t r2 = d.remainingMs();
     LSX_EXPECT_TRUE(r1 > r2);
     LSX_EXPECT_TRUE(r1 <= 500 && r2 >= 0);
+}
+
+LSX_TEST(TimerWheel, CallbackShutdownAndExternalJoin) {
+    Timer::TimerWheel timers;
+    std::promise<void> done;
+    auto completion = done.get_future();
+    timers.start();
+    LSX_EXPECT_TRUE(timers.scheduleOnce(0, [&] {
+        timers.shutdown();
+        done.set_value();
+    }).isValid());
+    const auto result = completion.wait_for(2s);
+    timers.shutdown();
+    timers.start(); // 关闭后不能重新启动
+    LSX_EXPECT_EQ(result, std::future_status::ready);
+    LSX_EXPECT_TRUE(!timers.scheduleOnce(0, [] {}).isValid());
 }
