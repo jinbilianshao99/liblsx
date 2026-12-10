@@ -96,6 +96,12 @@ namespace LSX_LIB::DataTransfer
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
 #ifdef _WIN32
+        if (hComm != INVALID_HANDLE_VALUE) return true;
+#else
+        if (fd >= 0) return true;
+#endif
+
+#ifdef _WIN32
         // Windows 实现
         // 对于 COM 端口号 > 9 的，需要添加 "\\\\.\\" 前缀
         std::string fullPortName = portName;
@@ -459,7 +465,8 @@ namespace LSX_LIB::DataTransfer
         // read 返回读取的字节数，0 如果 VTIME 超时且 VMIN=0，或 -1 错误。
         // VTIME=1, VMIN=0 配置下，read 会阻塞最多 0.1 秒。如果在 0.1 秒内收到数据，立即返回已收到字节数。
         // 如果 0.1 秒内没有收到数据，返回 0。
-        ssize_t received = ::read(fd, buffer, size);
+        ssize_t received;
+        do { received = ::read(fd, buffer, size); } while (received < 0 && errno == EINTR);
 
         if (received < 0)
         {

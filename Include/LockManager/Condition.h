@@ -33,7 +33,7 @@
  * }
  *
  * std::mutex g_mutex; // 用于保护共享数据和条件变量
- * LIBLSX::LockManager::Condition g_condition; // 条件变量实例
+ * LSX_LIB::LockManager::Condition g_condition; // 条件变量实例
  * bool g_data_ready = false; // 共享数据状态标志
  * int g_shared_value = 0;
  *

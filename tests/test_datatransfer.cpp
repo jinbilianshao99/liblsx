@@ -200,3 +200,21 @@ LSX_TEST(Factory, TcpTypeCreatesInstance) {
         DataTransfer::CommType::TCP_CLIENT, "127.0.0.1", next_port());
     LSX_EXPECT_TRUE(c != nullptr);  // 工厂按类型返回正确实例
 }
+
+LSX_TEST(Udp, TimeoutsCanBeClearedAndSocketCanBeCreatedAgain) {
+    const auto port = next_port();
+    DataTransfer::UdpServer server(port);
+    DataTransfer::UdpClient client("127.0.0.1", port);
+    LSX_EXPECT_TRUE(server.create() && server.create() && client.create());
+    LSX_EXPECT_TRUE(server.setSendTimeout(-1));
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(-1));
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(30));
+    std::uint8_t received = 0;
+    LSX_EXPECT_EQ(server.receive(&received, 1), 0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(0));
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(200));
+    const std::uint8_t sent = 42;
+    LSX_EXPECT_TRUE(client.send(&sent, 1));
+    LSX_EXPECT_EQ(server.receive(&received, 1), 1);
+    LSX_EXPECT_EQ(received, sent);
+}

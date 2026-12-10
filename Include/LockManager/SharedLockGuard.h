@@ -1,7 +1,7 @@
 /**
  * @file SharedLockGuard.h
  * @brief 共享锁守卫类 (模板)
- * @details 定义了 LIBLSX::LockManager 命名空间下的 SharedLockGuard 类，
+ * @details 定义了 LSX_LIB::LockManager 命名空间下的 SharedLockGuard 类，
  * 这是一个模板类，用于实现 RAII (Resource Acquisition Is Initialization) 风格的共享锁管理。
  * 它内部使用 std::shared_lock 封装了任意满足 SharedMutex 要求（即可共享锁定的互斥量）的类型，
  * 确保在 SharedLockGuard 对象生命周期内持有共享锁，并在对象超出作用域时自动释放。
@@ -46,7 +46,7 @@
  * void read_shared_resource(int id) {
  * std::cout << "[Reader Thread " << id << "] Attempting to acquire shared lock..." << std::endl;
  * // 使用 SharedLockGuard 自动锁定 g_shared_mutex (共享模式)
- * LIBLSX::LockManager::SharedLockGuard<std::shared_mutex> lock(g_shared_mutex);
+ * LSX_LIB::LockManager::SharedLockGuard<std::shared_mutex> lock(g_shared_mutex);
  * std::cout << "[Reader Thread " << id << "] Shared lock acquired." << std::endl;
  *
  * // 访问共享资源 (读操作)
@@ -78,7 +78,7 @@
  * std::cout << "[Timed Reader Thread " << id << "] Attempting to acquire shared timed lock with timeout..." << std::endl;
  *
  * // 使用 SharedLockGuard 进行带超时的尝试共享锁定
- * LIBLSX::LockManager::SharedLockGuard<std::shared_timed_mutex> lock(g_shared_timed_mutex, std::defer_lock); // 延迟锁定
+ * LSX_LIB::LockManager::SharedLockGuard<std::shared_timed_mutex> lock(g_shared_timed_mutex, std::defer_lock); // 延迟锁定
  *
  * // 尝试共享锁定，最多等待 50 毫秒
  * if (lock.try_lock_shared_for(std::chrono::milliseconds(50))) {

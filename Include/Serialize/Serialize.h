@@ -67,8 +67,7 @@ enum class ReadError : std::uint8_t
 /**
  * @class BinaryWriter
  * @brief 小端二进制写入器
- * @details 内部持有 std::vector<uint8_t> 缓冲区，写入失败（如 TLV 超上限）
- * 置 fail 标志；写入永不抛异常。
+ * @details 写入追加到内部 vector，内存分配失败时可抛异常。
  */
 class BinaryWriter
 {
@@ -397,11 +396,7 @@ public:
     {
         Field f;
         std::uint64_t key = readVarint();
-        if (fail())
-        {
-            err_ = ReadError::OutOfBounds;
-            return f;
-        }
+        if (fail()) return f;
         f.tag = static_cast<std::uint32_t>(key >> 3);
         auto wt = static_cast<WireType>(key & 0x07);
         f.type = wt;

@@ -3,6 +3,8 @@
 #include <limits>
 #include <algorithm>
 
+#include "SocketTimeout.h"
+
 namespace LSX_LIB::DataTransfer
 {
     UdpMulticast::UdpMulticast(const std::string& mcastIp, uint16_t port)
@@ -38,6 +40,12 @@ namespace LSX_LIB::DataTransfer
             std::cerr << "[LIBLSX] UdpMulticast::create: invalid multicast address (inet_pton failed in ctor)" << std::endl;
             return false;
         } // 锁定互斥锁
+
+#ifdef _WIN32
+        if (sockfd != INVALID_SOCKET) return true;
+#else
+        if (sockfd >= 0) return true;
+#endif
 
 #ifdef _WIN32
   sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -215,8 +223,15 @@ namespace LSX_LIB::DataTransfer
         }
 
         // 从多播组接收一个数据报
-        int received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
-                                  intSize, 0, nullptr, nullptr); // 丢弃发送者信息
+        int received;
+        do {
+            received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
+                                  intSize, 0, nullptr, nullptr);
+#ifdef _WIN32
+        } while (received < 0 && WSAGetLastError() == WSAEINTR);
+#else
+        } while (received < 0 && errno == EINTR);
+#endif // 丢弃发送者信息
 
         if (received < 0)
         {
@@ -314,25 +329,7 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false;
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpMulticast::setSendTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpMulticast::setSendTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_SNDTIMEO, timeout_ms);
     }
 
     bool UdpMulticast::setReceiveTimeout(int timeout_ms)
@@ -346,24 +343,6 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false;
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpMulticast::setReceiveTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpMulticast::setReceiveTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_RCVTIMEO, timeout_ms);
     }
 } // namespace LSX_LIB

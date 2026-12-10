@@ -1,5 +1,6 @@
 #include "FixedSizeQueue.h"
 
+#include <limits>
 #include <cstring>
 #include <algorithm>
 #include <mutex>
@@ -43,7 +44,8 @@ namespace LSX_LIB
         FixedSizeQueue::FixedSizeQueue(size_t block_size, size_t block_count)
             : block_size_(block_size), block_count_(block_count), head_(0), tail_(0), current_size_(0)
         {
-            if (block_size == 0 || block_count == 0)
+            if (block_size == 0 || block_count == 0 ||
+        block_count > std::numeric_limits<std::size_t>::max() / block_size)
             {
                 throw std::invalid_argument("FixedSizeQueue: block_size and block_count must be greater than 0");
             }

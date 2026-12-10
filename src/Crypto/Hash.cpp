@@ -273,14 +273,14 @@ std::vector<std::uint8_t> hexDecode(const std::string& text)
 bool constantTimeEquals(const std::uint8_t* a, std::size_t an,
                         const std::uint8_t* b, std::size_t bn)
 {
-    // 旧实现长度不同就提前 return，长度差异本身成为时序侧信道。
-    // 改为固定遍历 max(an,bn) 次，把长度差也累积进 diff（volatile 防优化）。
-    volatile std::uint8_t diff = static_cast<std::uint8_t>((an ^ bn) & 0xFF);
-    const std::size_t n = an > bn ? an : bn;
+    // 长度为公开协议属性；同长度时遍历每个字节。
+    if (an != bn) return false;
+    volatile std::uint8_t diff = 0;
+    const std::size_t n = an;
     for (std::size_t i = 0; i < n; ++i)
     {
-        std::uint8_t x = i < an ? a[i] : 0;
-        std::uint8_t y = i < bn ? b[i] : 0;
+        std::uint8_t x = a[i];
+        std::uint8_t y = b[i];
         diff |= static_cast<std::uint8_t>(x ^ y);
     }
     return diff == 0;

@@ -79,6 +79,7 @@ public:
     // ---- 读写文件 ----
 
     /// @brief 从 INI 文件加载；返回 Result（文件不存在/解析出错时携带说明）
+    // 成功加载会替换所有键，并在锁外通知变化。
     OpResult load(const std::string& path);
 
     /// @brief 保存到 INI 文件（覆盖写）；失败返回 Err
@@ -176,6 +177,7 @@ public:
         const auto k = makeKey(section, key);
         if (values_.find(k) == values_.end())
             values_[k] = valueToStringT<T>(default_value);
+        section_of_key_[k] = section;
         *ptr = parseValue<T>(values_[k], default_value);
         bindings_[k] = [ptr](const std::string& v) { *ptr = parseValue<T>(v, T{}); };
         ensureSection(section);
@@ -245,8 +247,6 @@ private:
     }
 
     void ensureSection(const std::string& section);
-    void applyBindingsAndNotify(const std::string& key, const std::string& old_value,
-                                const std::string& new_value);
 
     mutable std::shared_mutex mtx_;
     std::map<std::string, std::string> values_;       // "section.key" -> 字符串值

@@ -1,7 +1,7 @@
 /**
  * @file MultiLockGuard.h
  * @brief 多互斥量锁守卫类 (模板)
- * @details 定义了 LIBLSX::LockManager 命名空间下的 MultiLockGuard 类，
+ * @details 定义了 LSX_LIB::LockManager 命名空间下的 MultiLockGuard 类，
  * 这是一个模板类，用于实现 RAII (Resource Acquisition Is Initialization) 风格的多个互斥量锁管理。
  * 它内部使用 std::scoped_lock 封装了可变数量的互斥量，
  * 确保在 MultiLockGuard 对象构造时原子地锁定所有指定的互斥量，并在对象超出作用域时自动释放它们。
@@ -48,7 +48,7 @@
  * std::cout << "[Thread " << id << "] Attempting to acquire multiple mutexes..." << std::endl;
  *
  * // 使用 MultiLockGuard 原子地锁定 mutex1, mutex2, mutex3
- * LIBLSX::LockManager::MultiLockGuard<std::mutex, std::mutex, std::mutex> lock(mutex1, mutex2, mutex3);
+ * LSX_LIB::LockManager::MultiLockGuard<std::mutex, std::mutex, std::mutex> lock(mutex1, mutex2, mutex3);
  *
  * std::cout << "[Thread " << id << "] All mutexes acquired." << std::endl;
  *

@@ -21,7 +21,7 @@ cmake --build build/examples --target example_datatransfer lsx_tests
 | 广播、多播 | 选择地址和网络接口，分别创建对象，必要时加入组 | 专项用例验证加入组和发送。跨机器还需在目标接口实测 |
 | 串口 | 选择设备路径和波特率，`create()` 后收发 | Linux 示例用伪终端双向收发，实板需要匹配线序和设备配置 |
 
-`ICommunication` 让调用方共享 `create/send/receive/close` 流程。超时设置需检查返回值。Linux 串口使用固定的 100 ms 读取等待，通用超时设置会返回 `false`。UDP 服务端用 `receiveFrom()` 取得本次报文来源，再将其传给 `sendTo()` 回包。旧的 `send()` 无目标地址，仍返回 `false`。示例使用本机 9001 和 9002 端口，若绑定失败先检查端口是否被占用。
+`ICommunication` 让调用方共享 `create/send/receive/close` 流程。超时设置需检查返回值。TCP 和 UDP 的正数设置按毫秒计，传 0 或负数可清除超时。TCP 发送超时适用于整次 `send()`。如果返回 `false`，对端仍可能已收到一部分数据。Linux 串口使用固定的 100 ms 读取等待，通用超时设置会返回 `false`。UDP 服务端用 `receiveFrom()` 取得本次报文来源，再将其传给 `sendTo()` 回包。旧的 `send()` 无目标地址，仍返回 `false`。示例使用本机 9001 和 9002 端口，若绑定失败先检查端口是否被占用。
 
 
 ---
@@ -163,7 +163,7 @@ namespace LSX_LIB {
     * `port`：网络端口
     * `serialName`：串口设备
     * `baudRate`：串口波特率
-    * `timeout_ms`：发送/接收超时（`-1` 阻塞，`0` 非阻塞，`>0` 毫秒）
+    * `timeout_ms`：发送/接收超时（`<=0` 清除套接字超时，`>0` 毫秒）
 
 ---
 

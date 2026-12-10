@@ -3,11 +3,13 @@
 #include <limits> // 包含 numeric_limits
 #include <algorithm> // 包含 std::min
 #ifdef _WIN32
-    #include <Ws2tcpip.h> // For inet_pton (already included in h), but also define WIN32_LEAN_AND_MEAN etc.
+    #include <ws2tcpip.h> // For inet_pton (already included in h), but also define WIN32_LEAN_AND_MEAN etc.
 #else // POSIX
 #include <arpa/inet.h> // For inet_ntop (示例中注释掉的代码可能用到)
 #endif
 
+
+#include "TcpSend.h"
 
 namespace LSX_LIB::DataTransfer
 {
@@ -24,6 +26,12 @@ namespace LSX_LIB::DataTransfer
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
         // 创建监听 socket
+#ifdef _WIN32
+        if (listenFd != INVALID_SOCKET) return true;
+#else
+        if (listenFd >= 0) return true;
+#endif
+
 #ifdef _WIN32
     listenFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listenFd == INVALID_SOCKET) {
@@ -203,8 +211,15 @@ namespace LSX_LIB::DataTransfer
             return -1;
         }
 
-        int received = ::recv(connFd, reinterpret_cast<char*>(buffer),
+        int received;
+        do {
+            received = ::recv(connFd, reinterpret_cast<char*>(buffer),
                               intSize, 0);
+#ifdef _WIN32
+        } while (received < 0 && WSAGetLastError() == WSAEINTR);
+#else
+        } while (received < 0 && errno == EINTR);
+#endif
 
         if (received < 0)
         {
@@ -259,66 +274,7 @@ namespace LSX_LIB::DataTransfer
             return false;
         }
 
-        size_t totalSent = 0;
-        // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
-        int intSize = static_cast<int>(size);
-        if (intSize < 0 || static_cast<size_t>(intSize) != size)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] TcpServer::send: Data size too large for single send call." << std::endl;
-            if (size > static_cast<size_t>(std::numeric_limits<int>::max()))
-            {
-                std::lock_guard<std::mutex> lock_err_large(g_error_mutex);
-                std::cerr << "[LIBLSX] TcpServer::send: Total data size exceeds maximum send chunk size." << std::endl;
-                return false; // 数据过大，需要更高级的分块发送逻辑
-            }
-            intSize = static_cast<int>(size); // 重新确保 intSize 正确
-        }
-
-        while (totalSent < size)
-        {
-            size_t remaining = size - totalSent;
-            int sendSize = static_cast<int>(std::min(remaining, static_cast<size_t>(std::numeric_limits<int>::max())));
-            // 确保不超过 int 最大值
-
-            int sent = ::send(connFd, reinterpret_cast<const char*>(data + totalSent),
-                              sendSize, 0);
-
-            if (sent < 0)
-            {
-#ifdef _WIN32
-            int err = WSAGetLastError();
-            // 处理非阻塞/超时错误
-            if (err == WSAEWOULDBLOCK) continue; // 理论上不应该发生
-            if (err == WSAETIMEDOUT) {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] TcpServer::send: Timed out." << std::endl;
-                return false; // 发送超时
-            }
-            {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] TcpServer::send: send failed. Error: " << err << std::endl;
-            }
-#else
-                // 处理非阻塞/超时错误
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue; // 理论上不应该发生
-                {
-                    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                    std::cerr << "[LIBLSX] TcpServer::send: send failed. Error: " << strerror(errno) << std::endl;
-                }
-#endif
-                return false; // 发生错误
-            }
-            if (sent == 0)
-            {
-                // 发送时连接被对端关闭
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] TcpServer::send: Connection closed by peer during send." << std::endl;
-                return false;
-            }
-            totalSent += sent;
-        }
-        return true; // 所有数据发送完毕
+        return detail::sendTcp(connFd, data, size, "TcpServer::send");
     }
 
     // 供已持有 mtx 锁的内部路径（如 acceptConnection）调用；
@@ -403,25 +359,7 @@ namespace LSX_LIB::DataTransfer
             std::cerr << "[LIBLSX] TcpServer::setSendTimeout: No client connection accepted." << std::endl;
             return false; // 只能在连接的 socket 上设置超时
         }
-#ifdef _WIN32
-    DWORD timeout = timeout_ms;
-    if (setsockopt(connFd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-        std::cerr << "[LIBLSX] TcpServer::setSendTimeout failed. Error: " << WSAGetLastError() << std::endl;
-        return false;
-    }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(connFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::setSendTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(connFd, SO_SNDTIMEO, timeout_ms);
     }
 
     bool TcpServer::setReceiveTimeout(int timeout_ms)
@@ -439,24 +377,6 @@ namespace LSX_LIB::DataTransfer
             std::cerr << "[LIBLSX] TcpServer::setReceiveTimeout: No client connection accepted." << std::endl;
             return false; // 只能在连接的 socket 上设置超时
         }
-#ifdef _WIN32
-    DWORD timeout = timeout_ms;
-    if (setsockopt(connFd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-        std::cerr << "[LIBLSX] TcpServer::setReceiveTimeout failed. Error: " << WSAGetLastError() << std::endl;
-        return false;
-    }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(connFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::setReceiveTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(connFd, SO_RCVTIMEO, timeout_ms);
     }
 } // namespace LSX_LIB

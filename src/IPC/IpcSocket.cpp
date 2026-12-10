@@ -2,6 +2,7 @@
  * @file IpcSocket.cpp
  * @brief IPC 模块实现（POSIX Unix domain socket）
  */
+#ifndef _WIN32
 #include "IPC/IpcSocket.h"
 
 #include <cerrno>
@@ -12,6 +13,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include "../DataTransfer/SocketTimeout.h"
 
 namespace LSX_LIB {
 namespace IPC {
@@ -21,22 +23,24 @@ namespace
 /// 向 fd 应用 SO_RCVTIMEO/SO_SNDTIMEO 超时（timeout_ms <= 0 表示阻塞）
 bool applySocketTimeout(int fd, int timeout_ms)
 {
-    if (fd < 0 || timeout_ms <= 0)
+    if (fd < 0) return true;
+    return DataTransfer::detail::setSocketTimeout(fd, SO_RCVTIMEO, timeout_ms) &&
+           DataTransfer::detail::setSocketTimeout(fd, SO_SNDTIMEO, timeout_ms);
+}
+
+int openUnixSocket()
+{
+#ifdef SOCK_CLOEXEC
+    return ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && ::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
     {
-        return true;   // 阻塞模式无需设置
+        ::close(fd);
+        return -1;
     }
-    timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
-    {
-        return false;
-    }
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-    {
-        return false;
-    }
-    return true;
+    return fd;
+#endif
 }
 
 void unlinkOwnedSocket(const std::string& path, dev_t device, ino_t inode)
@@ -84,7 +88,7 @@ bool IpcServer::create()
         socket_path_.find('\0') != std::string::npos)
         return false;
 
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = openUnixSocket();
     if (fd < 0) return false;
     std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
 
@@ -94,8 +98,11 @@ bool IpcServer::create()
         return false;
     }
     struct stat bound{};
-    if (::lstat(socket_path_.c_str(), &bound) < 0 || !S_ISSOCK(bound.st_mode))
+    int status;
+    do { status = ::lstat(socket_path_.c_str(), &bound); } while (status < 0 && errno == EINTR);
+    if (status < 0 || !S_ISSOCK(bound.st_mode))
     {
+        // 路径可能已被替换；仅在确认设备号和 inode 后才清理路径。
         ::close(fd);
         return false;
     }
@@ -121,11 +128,22 @@ bool IpcServer::acceptClient()
     }
     closeClientUnlocked();
 
-    int fd = ::accept(listen_fd_, nullptr, nullptr);
+#ifdef __linux__
+    const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+    const int fd = ::accept(listen_fd_, nullptr, nullptr);
+#endif
     if (fd < 0)
     {
         return false;   // 超时（EAGAIN）或错误
     }
+#ifndef __linux__
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+    {
+        ::close(fd);
+        return false;
+    }
+#endif
     applySocketTimeout(fd, timeout_ms_);
     conn_fd_ = fd;
     return true;
@@ -148,7 +166,8 @@ int IpcServer::receive(std::uint8_t* buffer, std::size_t size)
     {
         return -1;
     }
-    ssize_t n = ::recv(conn_fd_, buffer, size, 0);
+    ssize_t n;
+    do { n = ::recv(conn_fd_, buffer, size, 0); } while (n < 0 && errno == EINTR);
     if (n < 0)
     {
         if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -206,7 +225,7 @@ bool IpcClient::create()
         return true;   // 已连接
     }
 
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = openUnixSocket();
     if (fd < 0)
     {
         return false;
@@ -249,7 +268,8 @@ int IpcClient::receive(std::uint8_t* buffer, std::size_t size)
     {
         return -1;
     }
-    ssize_t n = ::recv(fd_, buffer, size, 0);
+    ssize_t n;
+    do { n = ::recv(fd_, buffer, size, 0); } while (n < 0 && errno == EINTR);
     if (n < 0)
     {
         if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -281,3 +301,5 @@ void IpcClient::close()
 
 } // namespace IPC
 } // namespace LSX_LIB
+
+#endif

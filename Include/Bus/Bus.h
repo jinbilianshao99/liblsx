@@ -73,7 +73,7 @@ public:
     /// 打开设备（注入 fd 时直接返回成功）
     OpResult open();
     void close();
-    bool isOpen() const { return fd_ >= 0; }
+    bool isOpen() const { std::lock_guard<std::mutex> lock(mtx_); return fd_ >= 0; }
 
     /// 写 8 位寄存器地址 + 1 字节数据
     OpResult writeRegister8(std::uint8_t reg, std::uint8_t value);
@@ -109,7 +109,7 @@ private:
     int fd_ = -1;   // 声明顺序与上面构造函数的初始化列表一致
     bool own_fd_ = true;
     bool injected_ = false;
-    std::mutex mtx_;
+    mutable std::mutex mtx_;
 };
 
 /**
@@ -133,7 +133,7 @@ public:
 
     OpResult open();
     void close();
-    bool isOpen() const { return fd_ >= 0; }
+    bool isOpen() const { std::lock_guard<std::mutex> lock(mtx_); return fd_ >= 0; }
 
     /// SPI 模式（0~3，对应 CPOL/CPHA 组合）
     OpResult setMode(std::uint8_t mode);

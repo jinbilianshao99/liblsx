@@ -229,7 +229,8 @@ LSX_TEST(SharedMemory, SecondProcessOrObjectOpensSameRegion) {
     LSX_EXPECT_EQ(shm1.Write(0, std::vector<uint8_t>{1, 2, 3}), 3u);
 
     Memory::SharedMemory shm2;  // 同进程内第二个对象 Open 同一区域
-    LSX_EXPECT_TRUE(shm2.Open(key, 64));
+    LSX_EXPECT_TRUE(shm2.Open(key, 0));
+    LSX_EXPECT_EQ(shm2.GetSize(), 64u);
     uint8_t back[3] = {};
     LSX_EXPECT_EQ(shm2.Read(0, back, 3), 3u);
     LSX_EXPECT_EQ(back[0], 1);

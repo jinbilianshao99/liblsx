@@ -24,8 +24,9 @@ int toMZLevel(Level l)
 
 std::vector<std::uint8_t> deflate(const std::uint8_t* data, std::size_t len, Level level)
 {
-    if (len == 0) return {};
+    if (!data || len == 0 || len > std::numeric_limits<unsigned int>::max()) return {};
     mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(len));
+    if (bound < len || bound > std::numeric_limits<unsigned int>::max()) return {};
     std::vector<std::uint8_t> out(static_cast<std::size_t>(bound));
     mz_ulong out_len = static_cast<mz_ulong>(out.size());
     int rc = mz_compress2(out.data(), &out_len, data, static_cast<mz_ulong>(len),
@@ -38,58 +39,51 @@ std::vector<std::uint8_t> deflate(const std::uint8_t* data, std::size_t len, Lev
     return out;
 }
 
-std::vector<std::uint8_t> inflate(const std::uint8_t* data, std::size_t len,
-                                  std::size_t expected_size)
+static std::vector<std::uint8_t> decompress(const std::uint8_t* data, std::size_t len,
+                                            std::size_t hint, int window_bits)
 {
-    if (len == 0) return {};
-    std::size_t cap = expected_size > 0 ? expected_size : std::max<std::size_t>(len * 4, 1024);
-    // expected_size 超过上限时不静默截断成"半成品"：直接让后续扩容逻辑
-    // 在达到 kMaxInflate 时明确返回失败，避免误把截断数据当完整解压结果。
-    if (expected_size > kMaxInflate) return {};
-    cap = std::min(cap, kMaxInflate);
-    std::vector<std::uint8_t> out(cap);
-    mz_stream s{};
-    s.next_in = data;
-    s.avail_in = static_cast<unsigned int>(len);
-    s.next_out = out.data();
-    s.avail_out = static_cast<unsigned int>(out.size());
-    if (mz_inflateInit2(&s, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return {};  // 原始 DEFLATE
-
-    // miniz 的 MZ_FINISH 在输出缓冲扩容后无法续解（返回 MZ_STREAM_ERROR），
-    // 用 MZ_NO_FLUSH 循环驱动：输出满则扩容，输入耗尽即结束。
-    while (true)
+    if (!data || !len || len > std::numeric_limits<unsigned int>::max() ||
+        hint > kMaxInflate) return {};
+    const auto initial = std::min(len, kMaxInflate / 4) * 4;
+    std::vector<std::uint8_t> out(hint ? hint : std::max<std::size_t>(initial, 1024));
+    mz_stream stream{};
+    if (mz_inflateInit2(&stream, window_bits) != MZ_OK) return {};
+    struct End { mz_stream& stream; ~End() { mz_inflateEnd(&stream); } } end{stream};
+    stream.next_in = data;
+    stream.avail_in = static_cast<unsigned int>(len);
+    for (;;)
     {
-        int rc = mz_inflate(&s, MZ_NO_FLUSH);
-        if (rc != MZ_OK && rc != MZ_STREAM_END && rc != MZ_BUF_ERROR)
+        const auto used = static_cast<std::size_t>(stream.total_out);
+        stream.next_out = out.data() + used;
+        stream.avail_out = static_cast<unsigned int>(out.size() - used);
+        const auto input_before = stream.avail_in;
+        const int result = mz_inflate(&stream, MZ_NO_FLUSH);
+        if (result == MZ_STREAM_END)
         {
-            mz_inflateEnd(&s);
+            out.resize(stream.total_out);
+            return out;
+        }
+        if (result != MZ_OK && result != MZ_BUF_ERROR) return {};
+        if (stream.avail_out == 0)
+        {
+            if (out.size() == kMaxInflate) return {};
+            out.resize(std::min(out.size() * 2, kMaxInflate));
+        }
+        else if (stream.avail_in == input_before && stream.total_out == used)
             return {};
-        }
-        if (s.avail_out == 0)
-        {
-            if (out.size() >= kMaxInflate)
-            {
-                mz_inflateEnd(&s);
-                return {};
-            }
-            std::size_t old = out.size();
-            out.resize(std::min(old * 2, kMaxInflate));
-            s.next_out = out.data() + old;
-            s.avail_out = static_cast<unsigned int>(out.size() - old);
-        }
-        if (rc == MZ_STREAM_END) break;
-        // 原始 DEFLATE 无尾部长度信息：输入耗尽且已无输出进展时结束
-        if (s.avail_in == 0 && s.avail_out > 0 && rc == MZ_BUF_ERROR) break;
     }
-    mz_inflateEnd(&s);
-    out.resize(static_cast<std::size_t>(s.total_out));
-    return out;
+}
+
+std::vector<std::uint8_t> inflate(const std::uint8_t* data, std::size_t len, std::size_t expected_size)
+{
+    return decompress(data, len, expected_size, -MZ_DEFAULT_WINDOW_BITS);
 }
 
 std::vector<std::uint8_t> zlibCompress(const std::vector<std::uint8_t>& data, Level level)
 {
-    if (data.empty()) return {};
+    if (data.empty() || data.size() > std::numeric_limits<unsigned int>::max()) return {};
     mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(data.size()));
+    if (bound < data.size() || bound > std::numeric_limits<unsigned int>::max()) return {};
     std::vector<std::uint8_t> out(static_cast<std::size_t>(bound));
     mz_ulong out_len = static_cast<mz_ulong>(out.size());
     if (mz_compress2(out.data(), &out_len, data.data(),
@@ -101,40 +95,7 @@ std::vector<std::uint8_t> zlibCompress(const std::vector<std::uint8_t>& data, Le
 
 std::vector<std::uint8_t> zlibDecompress(const std::vector<std::uint8_t>& data)
 {
-    if (data.empty()) return {};
-    std::size_t cap = std::min(std::max<std::size_t>(data.size() * 4, 4096), kMaxInflate);
-    std::vector<std::uint8_t> out(cap);
-    mz_stream s{};
-    s.next_in = data.data();
-    s.avail_in = static_cast<unsigned int>(data.size());
-    s.next_out = out.data();
-    s.avail_out = static_cast<unsigned int>(out.size());
-    if (mz_inflateInit(&s) != MZ_OK) return {};   // zlib 封装（RFC1950）
-    while (true)
-    {
-        int rc = mz_inflate(&s, MZ_NO_FLUSH);
-        if (rc != MZ_OK && rc != MZ_STREAM_END && rc != MZ_BUF_ERROR)
-        {
-            mz_inflateEnd(&s);
-            return {};
-        }
-        if (s.avail_out == 0)
-        {
-            if (out.size() >= kMaxInflate)
-            {
-                mz_inflateEnd(&s);
-                return {};
-            }
-            std::size_t old = out.size();
-            out.resize(std::min(old * 2, kMaxInflate));
-            s.next_out = out.data() + old;
-            s.avail_out = static_cast<unsigned int>(out.size() - old);
-        }
-        if (rc == MZ_STREAM_END) break;   // zlib 尾部校验完成后才结束，不能因 avail_in==0 提前退出
-    }
-    mz_inflateEnd(&s);
-    out.resize(static_cast<std::size_t>(s.total_out));
-    return out;
+    return decompress(data.data(), data.size(), 0, MZ_DEFAULT_WINDOW_BITS);
 }
 
 std::vector<std::uint8_t> gzipCompress(const std::vector<std::uint8_t>& data, Level level)

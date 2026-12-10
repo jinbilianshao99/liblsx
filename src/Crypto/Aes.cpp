@@ -170,6 +170,7 @@ std::vector<std::uint8_t> Aes::ecbDecrypt(const std::vector<std::uint8_t>& data)
 
 std::vector<std::uint8_t> pkcs7Pad(const std::vector<std::uint8_t>& data, std::size_t block)
 {
+    if (block == 0 || block > 255) return {};
     std::size_t pad = block - (data.size() % block);
     auto out = data;
     out.insert(out.end(), pad, static_cast<std::uint8_t>(pad));
@@ -178,7 +179,7 @@ std::vector<std::uint8_t> pkcs7Pad(const std::vector<std::uint8_t>& data, std::s
 
 bool pkcs7Unpad(std::vector<std::uint8_t>& data, std::size_t block)
 {
-    if (data.empty() || data.size() % block != 0) return false;
+    if (block == 0 || block > 255 || data.empty() || data.size() % block != 0) return false;
     std::uint8_t pad = data.back();
     if (pad == 0 || pad > block || pad > data.size()) return false;
     for (std::size_t i = data.size() - pad; i < data.size(); ++i)

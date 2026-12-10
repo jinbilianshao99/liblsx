@@ -262,3 +262,32 @@ LSX_TEST(ConfigStore, RefusesToReplaceNonRegularTarget) {
     LSX_EXPECT_EQ(original.getInt("server", "port"), 1234);
 }
 #endif
+
+LSX_TEST(ConfigStore, DottedSectionAndDottedKeyRoundtrip) {
+    ConfigStore cfg;
+    cfg.set("Network.Primary", "port", 8080);
+    cfg.set("Network", "primary.port", 9090);
+    LSX_EXPECT_TRUE(cfg.hasSection("NETWORK.PRIMARY"));
+
+    ConfigStore restored;
+    LSX_EXPECT_TRUE(restored.loadFromString(cfg.toString()).isOk());
+    LSX_EXPECT_EQ(restored.get<int>("Network.Primary", "port"), 8080);
+    LSX_EXPECT_EQ(restored.get<int>("Network", "primary.port"), 9090);
+    LSX_EXPECT_EQ(restored.keys("NETWORK").size(), 1u);
+}
+
+LSX_TEST(ConfigStore, LoadReplacesKeysAndNotifiesAfterCommit) {
+    ConfigStore cfg;
+    LSX_EXPECT_TRUE(cfg.loadFromString("[app]\nmode=old\nobsolete=yes\nsame=ok\n").isOk());
+    std::vector<ChangeEvent> changes;
+    cfg.onChange([&](const ChangeEvent& change) {
+        LSX_EXPECT_EQ(cfg.getString("app", "mode"), std::string("new"));
+        LSX_EXPECT_TRUE(!cfg.has("app", "obsolete"));
+        changes.push_back(change);
+    });
+    LSX_EXPECT_TRUE(cfg.loadFromString("[app]\nmode=new\nsame=ok\n").isOk());
+    LSX_EXPECT_EQ(changes.size(), 2u);
+    LSX_EXPECT_EQ(changes.at(0).old_value, std::string("old"));
+    LSX_EXPECT_EQ(changes.at(1).key, std::string("obsolete"));
+    LSX_EXPECT_TRUE(changes.at(1).new_value.empty());
+}

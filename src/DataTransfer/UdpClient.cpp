@@ -3,6 +3,8 @@
 #include <limits>
 #include <algorithm>
 
+#include "SocketTimeout.h"
+
 namespace LSX_LIB::DataTransfer
 {
     UdpClient::UdpClient(const std::string& ip, uint16_t port)
@@ -37,6 +39,12 @@ namespace LSX_LIB::DataTransfer
             std::cerr << "[LIBLSX] UdpClient::create: invalid target address (inet_pton failed in ctor)" << std::endl;
             return false;
         } // 锁定互斥锁
+
+#ifdef _WIN32
+        if (sockfd != INVALID_SOCKET) return true;
+#else
+        if (sockfd >= 0) return true;
+#endif
 
 #ifdef _WIN32
   sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -78,7 +86,7 @@ namespace LSX_LIB::DataTransfer
         size_t totalSent = 0;
         // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
         // sendto 函数一次发送的最大字节数通常是 int 的最大值
-        if (size > static_cast<size_t>(std::numeric_limits<int>::max()))
+        if (size > 65507u)
         {
             std::lock_guard<std::mutex> lock_err_large(g_error_mutex);
             std::cerr << "[LIBLSX] UdpClient::send: Total data size exceeds maximum sendto chunk size." << std::endl;
@@ -90,7 +98,7 @@ namespace LSX_LIB::DataTransfer
         while (totalSent < size)
         {
             size_t remaining = size - totalSent;
-            int sendSize = static_cast<int>(std::min(remaining, static_cast<size_t>(std::numeric_limits<int>::max())));
+            int sendSize = static_cast<int>(std::min<std::size_t>(remaining, 65507));
             // 确保不超过 int 最大值
 
             int sent = ::sendto(sockfd, reinterpret_cast<const char*>(data + totalSent),
@@ -158,8 +166,15 @@ namespace LSX_LIB::DataTransfer
         }
 
         // 返回值约定：>0 成功（读取字节数），0 超时/无数据，<0 错误。
-        int received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
-                                  intSize, 0, nullptr, nullptr); // 丢弃发送者信息
+        int received;
+        do {
+            received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
+                                  intSize, 0, nullptr, nullptr);
+#ifdef _WIN32
+        } while (received < 0 && WSAGetLastError() == WSAEINTR);
+#else
+        } while (received < 0 && errno == EINTR);
+#endif // 丢弃发送者信息
 
         if (received < 0)
         {
@@ -241,25 +256,7 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false; // 如果 socket 无效，无法设置超时
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpClient::setSendTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpClient::setSendTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_SNDTIMEO, timeout_ms);
     }
 
     bool UdpClient::setReceiveTimeout(int timeout_ms)
@@ -273,24 +270,6 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false; // 如果 socket 无效，无法设置超时
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpClient::setReceiveTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpClient::setReceiveTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_RCVTIMEO, timeout_ms);
     }
 } // namespace LSX_LIB

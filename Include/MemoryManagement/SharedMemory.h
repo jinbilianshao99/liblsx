@@ -190,6 +190,9 @@ namespace LSX_LIB {
         // 线程安全：使用 std::mutex
         class SharedMemory {
         private:
+            void DetachLocked();
+            bool IsAttachedLocked() const;
+            void* GetAddressLocked() const;
             // OS-specific identifiers and handles - opaque in header
             // 使用 void* 来避免在头文件中包含 Windows.h，保持跨平台兼容性
 #ifdef _WIN32
@@ -299,7 +302,7 @@ namespace LSX_LIB {
              * 根据指定的键/名称和大小附加到（映射）一个已存在的共享内存段。
              *
              * @param key_or_name 用于标识共享内存段的键或名称。
-             * @param size 共享内存段的大小（字节）。通常应与创建时的大小匹配。
+             * @param size 可访问窗口的字节数。POSIX 下取该值与段实际容量的较小者，传 0 使用整个段。Windows 下须指定正数。
              * @return 如果成功附加，返回 true；如果失败（例如，段不存在，权限问题，大小不匹配），返回 false。
              */
             // Attach to an existing shared memory segment

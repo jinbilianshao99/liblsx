@@ -51,6 +51,7 @@
 #include <stdexcept>
 #include <cstdint>
 #include <mutex>
+#include <limits>
 /**
  * @brief LSX 库的根命名空间。
  */
@@ -71,7 +72,9 @@ namespace LSX_LIB::Memory {
          */
         BRAMMapper(off_t physicalAddress, size_t mapSize)
                 : physicalAddress_(alignToPage(physicalAddress)),
-                  mapSize_(adjustSizeForAlignment(physicalAddress, mapSize)),
+                  baseOffset_(static_cast<size_t>(physicalAddress - physicalAddress_)),
+                  mapSize_(mapSize),
+                  mappingSize_(adjustSizeForAlignment(baseOffset_, mapSize)),
                   mappedBase_(nullptr),
                   fd_(-1) {
             mapMemory();
@@ -97,7 +100,7 @@ namespace LSX_LIB::Memory {
         T read(size_t offset) {
             std::lock_guard<std::mutex> lock(mutex_);
             validateOffset<T>(offset);
-            return *reinterpret_cast<volatile T *>(static_cast<uint8_t *>(mappedBase_) + offset);
+            return *reinterpret_cast<volatile T *>(static_cast<uint8_t *>(mappedBase_) + baseOffset_ + offset);
         }
 
         /**
@@ -113,12 +116,14 @@ namespace LSX_LIB::Memory {
         void write(size_t offset, T value) {
             std::lock_guard<std::mutex> lock(mutex_);
             validateOffset<T>(offset);
-            *reinterpret_cast<volatile T *>(static_cast<uint8_t *>(mappedBase_) + offset) = value;
+            *reinterpret_cast<volatile T *>(static_cast<uint8_t *>(mappedBase_) + baseOffset_ + offset) = value;
         }
 
     private:
         off_t physicalAddress_; // 物理地址
+        size_t baseOffset_;
         size_t mapSize_; // 映射大小
+        size_t mappingSize_;
         void *mappedBase_; // 映射的基地址
         int fd_; // 文件描述符
         std::mutex mutex_; // 线程安全互斥锁
@@ -134,7 +139,8 @@ namespace LSX_LIB::Memory {
             if (pageSize <= 0) {
                 throw std::runtime_error("Failed to get page size");
             }
-            return address & ~(pageSize - 1);
+            if (address < 0) throw std::invalid_argument("Negative physical address");
+            return address - address % pageSize;
         }
 
         /**
@@ -144,13 +150,10 @@ namespace LSX_LIB::Memory {
          * @param size 映射的原始大小。
          * @return 调整后的映射大小。
          */
-        static size_t adjustSizeForAlignment(off_t address, size_t size) {
-            long pageSize = sysconf(_SC_PAGESIZE);
-            if (pageSize <= 0) {
-                throw std::runtime_error("Failed to get page size");
-            }
-            size_t alignmentOffset = address & (pageSize - 1);
-            return size + alignmentOffset;
+        static size_t adjustSizeForAlignment(size_t offset, size_t size) {
+            if (!size || size > std::numeric_limits<size_t>::max() - offset)
+                throw std::invalid_argument("Invalid mapping size");
+            return size + offset;
         }
 
         /**
@@ -166,7 +169,7 @@ namespace LSX_LIB::Memory {
                 throw std::runtime_error("Failed to open /dev/mem");
             }
 
-            mappedBase_ = mmap(nullptr, mapSize_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, physicalAddress_);
+            mappedBase_ = mmap(nullptr, mappingSize_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, physicalAddress_);
             if (mappedBase_ == MAP_FAILED) {
                 close(fd_);
                 throw std::runtime_error("Memory mapping failed");
@@ -178,7 +181,7 @@ namespace LSX_LIB::Memory {
          */
         void unmapMemory() {
             if (mappedBase_ && mappedBase_ != MAP_FAILED) {
-                munmap(mappedBase_, mapSize_);
+                munmap(mappedBase_, mappingSize_);
             }
             if (fd_ >= 0) {
                 close(fd_);
@@ -195,7 +198,8 @@ namespace LSX_LIB::Memory {
          */
         template<typename T>
         void validateOffset(size_t offset) const {
-            if (offset + sizeof(T) > mapSize_) {
+            if (offset > mapSize_ || sizeof(T) > mapSize_ - offset ||
+                (baseOffset_ + offset) % alignof(T) != 0) {
                 throw std::out_of_range("Offset out of range");
             }
         }

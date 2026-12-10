@@ -1,5 +1,6 @@
 #include "CircularFixedSizeQueue.h"
 
+#include <limits>
 #include <cstring>
 #include <algorithm>
 #include <iostream>
@@ -33,7 +34,8 @@ CircularFixedSizeQueue::CircularFixedSizeQueue(size_t block_size, size_t block_c
     , tail_(0)
     , current_size_(0)
 {
-    if (block_size_ == 0 || block_count_ == 0) {
+    if (block_size_ == 0 || block_count_ == 0 ||
+        block_count_ > std::numeric_limits<std::size_t>::max() / block_size_) {
         throw std::invalid_argument("block_size and block_count must be > 0");
     }
     try {

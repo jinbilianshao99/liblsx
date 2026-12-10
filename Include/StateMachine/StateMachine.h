@@ -41,6 +41,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -480,7 +481,11 @@ private:
             if (equal(td.from, current_))
             {
                 ActiveTimeout at;
-                at.due_ms = time_ms_ + td.ms;
+                const auto max = std::numeric_limits<std::int64_t>::max();
+                const auto min = std::numeric_limits<std::int64_t>::min();
+                if (td.ms > 0 && time_ms_ > max - td.ms) at.due_ms = max;
+                else if (td.ms < 0 && time_ms_ < min - td.ms) at.due_ms = min;
+                else at.due_ms = time_ms_ + td.ms;
                 at.event = td.event;
                 active_timeouts_.push_back(at);
             }

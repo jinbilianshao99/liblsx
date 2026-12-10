@@ -43,7 +43,7 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
         std::cerr << "[LIBLSX] SharedMemory: Create failed. Size must be greater than 0." << std::endl;
         return false;
     }
-    if (IsAttached() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
+    if (IsAttachedLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
          std::cerr << "[LIBLSX] SharedMemory: Create failed. Already managing a segment ('" << key_name_ << "'). Detach first." << std::endl;
          return false;
     }
@@ -141,11 +141,13 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
 bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
      LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect instance state
 
+#ifdef _WIN32
      if (size == 0) {
          std::cerr << "[LIBLSX] SharedMemory: Open failed. Size must be greater than 0." << std::endl;
          return false;
      }
-      if (IsAttached() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
+#endif
+      if (IsAttachedLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
          std::cerr << "[LIBLSX] SharedMemory: Open failed. Already managing a segment ('" << key_name_ << "'). Detach first." << std::endl;
          return false;
       }
@@ -200,6 +202,13 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
           shm_key_ = -1; key_name_ = ""; size_ = 0; // Reset state
           return false;
      }
+     struct shmid_ds segment{};
+     if (shmctl(shm_id_, IPC_STAT, &segment) != 0) {
+         shm_id_ = -1; shm_key_ = -1; key_name_.clear(); size_ = 0;
+         return false;
+     }
+     const auto capacity = static_cast<std::size_t>(segment.shm_segsz);
+     size_ = size == 0 || size > capacity ? capacity : size;
      is_owner_ = false; // We are not the creator
      // std::cout << "SharedMemory [POSIX]: Opened segment with key " << shm_key_ << ", ID: " << shm_id_ << std::endl; // Use logging
 
@@ -216,9 +225,14 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
 }
 
 
-void SharedMemory::Detach() {// Protect instance state
+void SharedMemory::Detach() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    DetachLocked();
+}
 
-    if (!IsAttached()) { // Check locked by lock_guard
+void SharedMemory::DetachLocked() {
+
+    if (!IsAttachedLocked()) { // Check locked by lock_guard
         // std::cout << "SharedMemory: Not attached, nothing to detach." << std::endl; // Use logging
         return;
     }
@@ -269,11 +283,9 @@ bool SharedMemory::Destroy() {
     // If attached, detach first before trying to destroy (especially on POSIX)
     // Although POSIX allows destroying while attached, it's cleaner to detach first.
     // Windows destroy is implicit on detach.
-    if (IsAttached()) { // Check locked by lock_guard
+    if (IsAttachedLocked()) { // Check locked by lock_guard
         // std::cout << "SharedMemory: Detaching before destroying..." << std::endl; // Use logging
-        Detach(); // Detaching also helps with Windows implicit destroy
-        // Note: Detach releases the lock, but Acquire it again immediately after return
-        // via lock_guard if needed. Detach handles its own locking internally.
+        DetachLocked();
     }
 
 #ifdef _WIN32
@@ -312,7 +324,12 @@ bool SharedMemory::Destroy() {
 }
 
 void* SharedMemory::GetAddress() const {
-    if (!IsAttached()) { // Check locked by lock_guard
+    std::lock_guard<std::mutex> lock(mutex_);
+    return GetAddressLocked();
+}
+
+void* SharedMemory::GetAddressLocked() const {
+    if (!IsAttachedLocked()) {
         // std::cerr << "SharedMemory: Cannot get address, not attached." << std::endl; // Use logging
         return nullptr;
     }
@@ -329,7 +346,7 @@ size_t SharedMemory::Write(size_t offset, const uint8_t* data, size_t size) {
     }
     LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect access to shared memory pointer and size_
 
-    if (!IsAttached()) { // Check locked by lock_guard
+    if (!IsAttachedLocked()) { // Check locked by lock_guard
          // std::cerr << "SharedMemory: Write failed. Not attached." << std::endl; // Use logging
          return 0;
     }
@@ -341,7 +358,7 @@ size_t SharedMemory::Write(size_t offset, const uint8_t* data, size_t size) {
 
      size_t bytes_to_write = std::min(size, size_ - offset);
      if (bytes_to_write > 0) {
-         uint8_t* dest = static_cast<uint8_t*>(GetAddress()) + offset; // GetAddress is const and uses the same mutex
+         uint8_t* dest = static_cast<uint8_t*>(GetAddressLocked()) + offset;
          std::memcpy(dest, data, bytes_to_write);
         // std::cout << "SharedMemory: Wrote " << bytes_to_write << " bytes at offset " << offset << "." << std::endl; // Use logging
      }
@@ -359,7 +376,7 @@ size_t SharedMemory::Read(size_t offset, uint8_t* buffer, size_t size) const {
     }
     LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect access to shared memory pointer and size_
 
-    if (!IsAttached()) { // Check locked by lock_guard
+    if (!IsAttachedLocked()) { // Check locked by lock_guard
          // std::cerr << "SharedMemory: Read failed. Not attached." << std::endl; // Use logging
          return 0;
     }
@@ -371,7 +388,7 @@ size_t SharedMemory::Read(size_t offset, uint8_t* buffer, size_t size) const {
 
     size_t bytes_to_read = std::min(size, size_ - offset);
      if (bytes_to_read > 0) {
-        const uint8_t* src = static_cast<const uint8_t*>(GetAddress()) + offset; // GetAddress is const and uses the same mutex
+        const uint8_t* src = static_cast<const uint8_t*>(GetAddressLocked()) + offset;
         std::memcpy(buffer, src, bytes_to_read);
         // std::cout << "SharedMemory: Read " << bytes_to_read << " bytes from offset " << offset << "." << std::endl; // Use logging
      }
@@ -389,10 +406,14 @@ std::vector<uint8_t> SharedMemory::Read(size_t offset, size_t size) const {
 size_t SharedMemory::GetSize() const {
     LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect access to size_
     return size_; // Returns the size this instance was created/opened with
-    // A more robust POSIX implementation would use shmctl(IPC_STAT) to get the *actual* size.
 }
 
 bool SharedMemory::IsAttached() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return IsAttachedLocked();
+}
+
+bool SharedMemory::IsAttachedLocked() const {
 #ifdef _WIN32
     return lpBaseAddress_ != nullptr;
 #else // POSIX

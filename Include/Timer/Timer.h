@@ -113,7 +113,7 @@ public:
     std::size_t size() const;
 
     /// @brief 工作线程是否在运行
-    bool isRunning() const { return running_.load(); }
+    bool isRunning() const { return control_->running_.load(); }
 
 private:
     struct Entry
@@ -133,18 +133,23 @@ private:
         }
     };
 
-    void workerLoop();
+    struct Control;
+    static void workerLoop(Control& control);
     TimerId insert(Entry entry);
 
-    mutable std::mutex mtx_;
-    std::condition_variable cv_;
-    std::priority_queue<Entry, std::vector<Entry>, Later> queue_;
-    std::unordered_map<std::uint64_t, bool> alive_;  // id -> 是否待触发
-    std::uint64_t next_id_ = 1;
+    struct Control
+    {
+        mutable std::mutex mtx_;
+        std::condition_variable cv_;
+        std::priority_queue<Entry, std::vector<Entry>, Later> queue_;
+        std::unordered_map<std::uint64_t, bool> alive_;  // id -> 是否待触发
+        std::uint64_t next_id_ = 1;
+        std::atomic<bool> running_{false};
+        bool shutdown_requested_ = false; // 由 mtx_ 保护
+    };
+    std::shared_ptr<Control> control_ = std::make_shared<Control>();
     std::thread worker_;
-    std::atomic<bool> running_{false};
     std::mutex join_mutex_;
-    bool shutdown_requested_ = false; // 由 mtx_ 保护
     inline static thread_local TimerWheel* current_wheel_ = nullptr;
 };
 

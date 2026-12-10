@@ -2,6 +2,7 @@
  * @file Bus.cpp
  * @brief I2C / SPI Linux 用户态实现
  */
+#ifdef __linux__
 #include "Bus/Bus.h"
 
 #include <cerrno>
@@ -30,6 +31,7 @@ std::string errnoMsg(const char* what, int e = errno)
 
 OpResult I2cBus::open()
 {
+    std::lock_guard<std::mutex> lock(mtx_);
     if (injected_) return OpResult();
     if (fd_ >= 0) return OpResult();
     if (slave_addr_ == 0 || slave_addr_ > 0x7F)
@@ -170,7 +172,7 @@ OpResult I2cBus::writeRaw(const std::vector<std::uint8_t>& data)
 {
     std::lock_guard<std::mutex> lk(mtx_);
     if (fd_ < 0) return Result::Err(std::string("I2C bus not open"));
-    if (data.empty()) return Result::Err(std::string("empty write"));
+    if (data.empty() || data.size() > 65535) return Result::Err(std::string("invalid I2C write length"));
     std::vector<std::uint8_t> w = data;
     std::vector<std::uint8_t> r;
     if (!doRdwr(w, r, false)) return Result::Err(errnoMsg("writeRaw failed"));
@@ -193,13 +195,17 @@ bool I2cBus::probe()
     std::lock_guard<std::mutex> lk(mtx_);
     if (fd_ < 0) return false;
     if (injected_) return true;
-    return ::ioctl(fd_, I2C_SLAVE, slave_addr_) >= 0;
+    i2c_msg probe{};
+    probe.addr = slave_addr_;
+    i2c_rdwr_ioctl_data transaction{&probe, 1};
+    return ::ioctl(fd_, I2C_RDWR, &transaction) == 1;
 }
 
 // ==================== SpiBus ====================
 
 OpResult SpiBus::open()
 {
+    std::lock_guard<std::mutex> lock(mtx_);
     if (injected_) return OpResult();
     if (fd_ >= 0) return OpResult();
     int fd = ::open(device_.c_str(), O_RDWR | O_CLOEXEC);
@@ -342,3 +348,5 @@ Result::Result<std::vector<std::uint8_t>> SpiBus::read(std::size_t len)
 
 } // namespace Bus
 } // namespace LSX_LIB
+
+#endif

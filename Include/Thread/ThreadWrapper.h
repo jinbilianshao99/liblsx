@@ -6,7 +6,7 @@
  * 它提供了线程生命周期管理（启动、停止、暂停、恢复）和状态跟踪的功能。
  * 用户可以通过 `setTask` 方法绑定一个可调用对象作为线程的执行任务，
  * 并通过 `start` 方法启动线程。类内部使用原子标志和条件变量来实现线程的停止、暂停和恢复控制，
- * 并使用互斥锁保护共享资源。支持移动语义，但禁止拷贝，以确保线程资源的唯一性。
+ * 并使用互斥锁保护共享资源。禁止拷贝和移动，以确保线程资源的唯一性。
  * 包含了未来扩展的线程池和线程间通信接口的占位。
  * @author 连思鑫（liansixin）
  * @date 2025-5-7
@@ -26,87 +26,33 @@
  * ### 使用示例
  *
  * @code
- * #include "ThreadWrapper.h"
- * #include <iostream>
+ * #include "Thread/ThreadWrapper.h"
  * #include <chrono>
+ * #include <iostream>
  * #include <thread>
  *
- * // 示例任务函数
- * void my_task(int id, LSX_LIB::Thread::ThreadWrapper* self) {
- * std::cout << "任务 " << id << " 在线程 " << std::this_thread::get_id() << " 中启动。" << std::endl;
- *
- * // 任务主循环，检查停止和暂停标志
- * while (!self->stopFlag_.load()) {
- * if (self->pauseFlag_.load()) {
- * // 线程暂停，等待恢复通知
- * std::unique_lock<std::mutex> lk(self->mtx_);
- * self->cv_.wait(lk, [&]{ return !self->pauseFlag_.load() || self->stopFlag_.load(); });
- * if (self->stopFlag_.load()) break; // 如果在等待时收到停止信号，退出循环
- * std::cout << "任务 " << id << " 在线程 " << std::this_thread::get_id() << " 中恢复。" << std::endl;
- * }
- *
- * // 执行实际任务逻辑
- * std::cout << "任务 " << id << " 正在运行..." << std::endl;
- * std::this_thread::sleep_for(std::chrono::milliseconds(500)); // 模拟工作
- *
- * // 可以在这里添加任务完成条件，然后设置 stopFlag_ = true; break;
- * }
- *
- * std::cout << "任务 " << id << " 在线程 " << std::this_thread::get_id() << " 中停止。" << std::endl;
- * }
- *
  * int main() {
- * LSX_LIB::Thread::ThreadWrapper thread1;
- *
- * // 绑定任务
- * thread1.setTask(my_task, 1, &thread1); // 将 my_task 和参数绑定到线程
- *
- * // 启动线程
- * thread1.start();
- * std::cout << "线程 1 已启动。" << std::endl;
- *
- * std::this_thread::sleep_for(std::chrono::seconds(2)); // 等待线程运行一段时间
- *
- * std::cout << "请求暂停线程 1..." << std::endl;
- * thread1.pause();
- * std::this_thread::sleep_for(std::chrono::seconds(2)); // 观察暂停效果
- *
- * std::cout << "请求恢复线程 1..." << std::endl;
- * thread1.resume();
- * std::this_thread::sleep_for(std::chrono::seconds(2)); // 观察恢复效果
- *
- * std::cout << "请求停止线程 1..." << std::endl;
- * thread1.stop(); // 停止并等待线程结束
- * std::cout << "线程 1 已停止。" << std::endl;
- *
- * // 示例：使用移动语义
- * LSX_LIB::Thread::ThreadWrapper thread2;
- * thread2.setTask(my_task, 2, &thread2);
- * thread2.start();
- * std::cout << "线程 2 已启动。" << std::endl;
- *
- * LSX_LIB::Thread::ThreadWrapper thread3 = std::move(thread2); // 移动 thread2 到 thread3
- * std::cout << "线程 2 已移动到线程 3。" << std::endl;
- * // thread2 现在处于无效状态
- *
- * std::this_thread::sleep_for(std::chrono::seconds(2));
- *
- * std::cout << "请求停止线程 3..." << std::endl;
- * thread3.stop(); // 停止 thread3 (原 thread2)
- * std::cout << "线程 3 已停止。" << std::endl;
- *
- * std::cout << "主线程退出。" << std::endl;
- * return 0;
+ *     using namespace std::chrono_literals;
+ *     LSX_LIB::Thread::ThreadWrapper worker;
+ *     worker.setTask([&worker] {
+ *         while (!worker.isStopRequested()) {
+ *             std::cout << "处理一批数据\n";
+ *             std::this_thread::sleep_for(20ms);
+ *         }
+ *     });
+ *     worker.start();
+ *     std::this_thread::sleep_for(100ms);
+ *     worker.stop();
  * }
  * @endcode
  *
  * ### 注意事项
- * - **任务实现**: 绑定的任务函数内部需要包含一个循环，并在循环中检查 `stopFlag_` 来响应停止请求，以及检查 `pauseFlag_` 和使用条件变量 `cv_` 来实现暂停/恢复。直接执行一次就结束的任务不需要这些控制逻辑。
+ * - **任务实现**: 长时间运行的任务可定期检查 `isStopRequested()`。单次任务结束后会自动退出。暂停只会推迟尚未开始的任务，正在执行的用户代码会继续运行。
  * - **线程安全**: `ThreadWrapper` 类内部通过互斥锁和原子变量保证了自身的线程安全。但是，如果绑定的任务函数访问共享资源，任务函数本身需要自行处理同步问题。
- * - **拷贝/移动**: 线程对象是不可拷贝的，因为线程句柄是唯一的资源。支持移动语义，允许转移线程的所有权。
+ * - **拷贝/移动**: 线程对象不可拷贝或移动。需要转移所有权时可使用智能指针。
  * - 工作线程由 ThreadWrapper 管理。旧的 detached 参数仍可传入，stop 会等待线程退出。
  * - **占位接口**: `threadPool_` 和 `communicator_` 成员变量以及相关的 `set` 方法是占位符，当前 `ThreadWrapper` 的核心功能不依赖于它们。
- * - **异常处理**: 任务函数内部抛出的未捕获异常会导致程序终止。建议在任务函数内部捕获并处理异常。
+ * - **异常处理**: 未捕获的任务异常会被记录，线程随后退出。
  */
 
 //
@@ -161,7 +107,7 @@ namespace LSX_LIB
 
             /**
              * @brief 析构函数。
-             * 在对象销毁时自动调用 stop()，确保线程被停止并 join，释放资源。
+             * 在对象销毁时请求停止。从外部销毁会等待线程退出，从工作线程销毁则由工作线程完成退出。
              */
             ~ThreadWrapper();
 
@@ -175,15 +121,14 @@ namespace LSX_LIB
              */
             ThreadWrapper& operator=(const ThreadWrapper&) = delete;
 
-            // 允许移动构造函数和移动赋值运算符，支持线程资源的转移。
             /**
-             * @brief 默认移动构造函数。
+             * @brief 禁用移动构造函数。
              */
-            ThreadWrapper(ThreadWrapper&&) = default;
+            ThreadWrapper(ThreadWrapper&&) = delete;
             /**
-             * @brief 默认移动赋值运算符。
+             * @brief 禁用移动赋值运算符。
              */
-            ThreadWrapper& operator=(ThreadWrapper&&) = default;
+            ThreadWrapper& operator=(ThreadWrapper&&) = delete;
 
             /**
              * @brief 绑定要在此线程中执行的任务。
@@ -198,12 +143,12 @@ namespace LSX_LIB
             template <typename F, typename... Args>
             void setTask(F&& f, Args&&... args)
             {
-                std::lock_guard<std::mutex> lk(mtx_); // 保护 task_ 和 state_ 的访问
+                std::lock_guard<std::mutex> lk(control_->mtx_); // 保护 task_ 和 state_ 的访问
                 // 使用 std::bind 绑定函数和参数，std::forward 保持参数的左右值属性
                 task_ = std::make_shared<std::function<void()>>(
                     std::bind(std::forward<F>(f), std::forward<Args>(args)...));
                 // 设置状态为 INIT，表示任务已设置但线程未启动
-                if (state_ == ThreadState::STOPPED) state_.store(ThreadState::INIT);
+                if (control_->state_ == ThreadState::STOPPED) control_->state_.store(ThreadState::INIT);
             }
 
             /**
@@ -224,7 +169,7 @@ namespace LSX_LIB
 
             /**
              * @brief 暂停线程执行任务。
-             * 设置暂停标志，通知线程进入暂停状态。任务函数内部需要检查此标志并使用条件变量等待恢复。
+             * 暂停尚未开始执行的任务。已开始执行的任务可继续运行至完成。
              */
             void pause();
 
@@ -238,7 +183,7 @@ namespace LSX_LIB
              * @brief 停止当前线程（如果正在运行）并重新启动。
              * 调用 stop() 停止并等待当前线程，然后调用 start() 启动一个新的线程执行绑定的任务。
              *
-             * @param detached 如果为 true，新线程将分离；否则默认可 join。
+             * @param detached 保留旧参数以兼容调用。新线程由对象管理。
              */
             void restart(bool detached = false);
 
@@ -248,7 +193,7 @@ namespace LSX_LIB
              *
              * @return 线程状态枚举值。
              */
-            ThreadState getState() const { return state_.load(); }
+            ThreadState getState() const { return control_->state_.load(); }
 
             /**
              * @brief 查询是否已请求停止（stop/restart 请求后立即为 true）。
@@ -256,7 +201,7 @@ namespace LSX_LIB
              *          getState() == STOPPED——STOPPED 状态要等 stop() 内部 join
              *          完成后才写入，任务循环里检查它会造成互相等待的死锁。
              */
-            bool isStopRequested() const { return stopFlag_.load(); }
+            bool isStopRequested() const { return control_->stopFlag_.load(); }
 
             // --- 扩展接口 ---
 
@@ -285,7 +230,8 @@ namespace LSX_LIB
              * 并在任务执行过程中处理暂停/恢复和停止的逻辑（如果任务函数支持）。
              * 还会更新线程状态 (`state_`)。
              */
-            void threadFunc(const std::function<void()>& task);
+            struct Control;
+            static void threadFunc(Control& control, const std::function<void()>& task);
             void startLocked();
             void stopLocked();
             void requestStop();
@@ -310,31 +256,15 @@ namespace LSX_LIB
              * @brief 互斥锁。
              * 用于保护 task_ 的访问以及与条件变量 cv_ 配合使用。
              */
-            mutable std::mutex mtx_;
-
-            /**
-             * @brief 条件变量。
-             * 用于实现线程的暂停/恢复机制，以及在 task_ 未设置时等待任务绑定（如果需要）。
-             */
-            std::condition_variable cv_;
-
-            /**
-             * @brief 停止标志。
-             * 原子布尔变量，用于向线程发出停止请求。任务函数应定期检查此标志。
-             */
-            std::atomic<bool> stopFlag_;
-
-            /**
-             * @brief 暂停标志。
-             * 原子布尔变量，用于控制线程的暂停和恢复。任务函数应检查此标志并在暂停时等待条件变量。
-             */
-            std::atomic<bool> pauseFlag_;
-
-            /**
-             * @brief 线程状态。
-             * 原子枚举变量，用于跟踪线程的当前状态 (INIT, RUNNING, PAUSED, STOPPED)。
-             */
-            std::atomic<ThreadState> state_;
+            struct Control
+            {
+                std::mutex mtx_;
+                std::condition_variable cv_;
+                std::atomic<bool> stopFlag_{false};
+                std::atomic<bool> pauseFlag_{false};
+                std::atomic<ThreadState> state_{ThreadState::INIT};
+            };
+            std::shared_ptr<Control> control_ = std::make_shared<Control>();
 
             /**
              * @brief 线程池接口 (占位)。

@@ -1,7 +1,7 @@
 /**
  * @file LockGuard.h
  * @brief 锁守卫类 (模板)
- * @details 定义了 LIBLSX::LockManager 命名空间下的 LockGuard 类，
+ * @details 定义了 LSX_LIB::LockManager 命名空间下的 LockGuard 类，
  * 这是一个模板类，用于实现 RAII (Resource Acquisition Is Initialization) 风格的锁管理。
  * 它内部使用 std::unique_lock 封装了任意满足 BasicLockable 要求的互斥量类型，
  * 确保在 LockGuard 对象生命周期内持有锁，并在对象超出作用域时自动释放锁。
@@ -45,7 +45,7 @@
  * void increment_shared_resource(int id) {
  * std::cout << "[Thread " << id << "] Attempting to acquire mutex..." << std::endl;
  * // 使用 LockGuard 自动锁定 g_mutex
- * LIBLSX::LockManager::LockGuard<std::mutex> lock(g_mutex);
+ * LSX_LIB::LockManager::LockGuard<std::mutex> lock(g_mutex);
  * std::cout << "[Thread " << id << "] Mutex acquired." << std::endl;
  *
  * // 访问共享资源
@@ -62,7 +62,7 @@
  * std::cout << "[Timed Thread " << id << "] Attempting to acquire timed mutex with timeout..." << std::endl;
  *
  * // 使用 LockGuard 进行带超时的尝试锁定
- * LIBLSX::LockManager::LockGuard<std::timed_mutex> lock(g_timed_mutex, std::defer_lock); // 延迟锁定
+ * LSX_LIB::LockManager::LockGuard<std::timed_mutex> lock(g_timed_mutex, std::defer_lock); // 延迟锁定
  *
  * // 尝试锁定，最多等待 50 毫秒
  * if (lock.try_lock_for(std::chrono::milliseconds(50))) {
@@ -214,8 +214,7 @@
             template<typename Rep, typename Period>
             bool try_lock_for(const std::chrono::duration<Rep, Period> &timeout) {
                 // 使用 if constexpr 在编译时根据 MutexType 选择不同的行为
-                if constexpr (std::is_same_v<MutexType, std::timed_mutex> ||
-                              std::is_same_v<MutexType, std::recursive_timed_mutex>) {
+                if constexpr (SupportsTimedLock<MutexType, std::chrono::duration<Rep, Period>>::value) {
                     // 对于定时互斥量，调用其 try_lock_for 方法
                     return lock_.try_lock_for(timeout);
                 } else {
@@ -237,6 +236,14 @@
             // as its purpose is RAII. Use std::unique_lock directly for manual control.
 
         private:
+            template<typename Mutex, typename Duration, typename = void>
+            struct SupportsTimedLock : std::false_type {};
+
+            template<typename Mutex, typename Duration>
+            struct SupportsTimedLock<Mutex, Duration, std::void_t<decltype(
+                std::declval<Mutex&>().try_lock_for(std::declval<const Duration&>()))>>
+                : std::true_type {};
+
             /**
              * @brief 底层 std::unique_lock 对象。
              * 管理关联互斥量的锁定状态和所有权。

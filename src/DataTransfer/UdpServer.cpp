@@ -2,6 +2,8 @@
 #include <cstring>
 #include <limits>
 
+#include "SocketTimeout.h"
+
 namespace LSX_LIB::DataTransfer
 {
     UdpServer::UdpServer(uint16_t port)
@@ -15,6 +17,12 @@ namespace LSX_LIB::DataTransfer
     bool UdpServer::create()
     {
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
+
+#ifdef _WIN32
+        if (sockfd != INVALID_SOCKET) return true;
+#else
+        if (sockfd >= 0) return true;
+#endif
 
 #ifdef _WIN32
   sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -83,17 +91,32 @@ namespace LSX_LIB::DataTransfer
     {
         std::lock_guard<std::mutex> lock(mtx);
 #ifdef _WIN32
-        if (sockfd == INVALID_SOCKET) return false;
+        const bool valid_socket = sockfd != INVALID_SOCKET;
 #else
-        if (sockfd < 0) return false;
+        const bool valid_socket = sockfd >= 0;
 #endif
-        if (peer.sin_family != AF_INET || peer.sin_port == 0 || size > 65507 || (!data && size))
+        if (!valid_socket || peer.sin_family != AF_INET || peer.sin_port == 0 ||
+            size > 65507 || (!data && size))
+        {
+            std::lock_guard<std::mutex> error_lock(g_error_mutex);
+            std::cerr << "[LIBLSX] UdpServer::sendTo: "
+                      << (valid_socket ? "Invalid destination or datagram." : "Socket is closed.") << '\n';
             return false;
+        }
         const char empty = 0;
         const auto sent = ::sendto(sockfd, data ? reinterpret_cast<const char*>(data) : &empty,
                                    static_cast<int>(size), 0,
                                    reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
-        return sent >= 0 && static_cast<size_t>(sent) == size;
+        if (sent >= 0 && static_cast<size_t>(sent) == size) return true;
+        std::lock_guard<std::mutex> error_lock(g_error_mutex);
+        std::cerr << "[LIBLSX] UdpServer::sendTo failed: "
+#ifdef _WIN32
+                  << WSAGetLastError()
+#else
+                  << strerror(errno)
+#endif
+                  << std::endl;
+        return false;
     }
 
     int UdpServer::receive(uint8_t* buffer, size_t size)
@@ -131,9 +154,16 @@ namespace LSX_LIB::DataTransfer
             return -1;
         }
 
-        int received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
+        int received;
+        do {
+            received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
                                   intSize, 0,
                                   reinterpret_cast<struct sockaddr*>(&clientAddr), &addrLen);
+#ifdef _WIN32
+        } while (received < 0 && WSAGetLastError() == WSAEINTR);
+#else
+        } while (received < 0 && errno == EINTR);
+#endif
 
         if (received < 0)
         {
@@ -215,25 +245,7 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false;
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpServer::setSendTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpServer::setSendTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_SNDTIMEO, timeout_ms);
     }
 
     bool UdpServer::setReceiveTimeout(int timeout_ms)
@@ -247,24 +259,6 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false;
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpServer::setReceiveTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpServer::setReceiveTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_RCVTIMEO, timeout_ms);
     }
 } // namespace LSX_LIB

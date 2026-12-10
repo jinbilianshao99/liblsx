@@ -210,3 +210,24 @@ LSX_TEST(FrameParser, RetainsLongestOverlappingHeaderPrefix) {
     for (const std::uint8_t byte : std::string("AAABZ")) parser.feed(byte);
     LSX_EXPECT_EQ(frame, "AABZ");
 }
+
+LSX_TEST(FrameParser, EscapedDelimiterPrefixStaysInPayload) {
+    FrameParser parser;
+    parser.setHeader({0xA0});
+    parser.setEnder({0xE0, 0xE1, 0xE2});
+    parser.setEscapeByte(0xF0);
+
+    std::vector<std::vector<std::uint8_t>> frames;
+    parser.onFrame([&](const std::uint8_t* data, std::size_t size) {
+        frames.emplace_back(data, data + size);
+    });
+    const std::vector<std::uint8_t> prefix = {0xA0, 0xF0, 0xE0, 0xE1, 0xE2};
+    parser.feed(prefix.data(), prefix.size());
+    LSX_EXPECT_TRUE(frames.empty());
+
+    const std::vector<std::uint8_t> suffix = {0x55, 0xE0, 0xE1, 0xE2};
+    parser.feed(suffix.data(), suffix.size());
+    const std::vector<std::uint8_t> expected = {0xA0, 0xE0, 0xE1, 0xE2, 0x55, 0xE0, 0xE1, 0xE2};
+    LSX_EXPECT_EQ(frames.size(), 1u);
+    LSX_EXPECT_TRUE(frames.front() == expected);
+}

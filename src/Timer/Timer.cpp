@@ -15,28 +15,32 @@ namespace Timer {
 TimerWheel::~TimerWheel()
 {
     shutdown();
+    if (current_wheel_ == this && worker_.joinable()) worker_.detach();
 }
 
 void TimerWheel::start()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (running_.load() || shutdown_requested_)
+    std::lock_guard<std::mutex> lk(control_->mtx_);
+    if (control_->running_.load() || control_->shutdown_requested_)
         return;
-    worker_ = std::thread(&TimerWheel::workerLoop, this);
-    running_.store(true);
+    worker_ = std::thread([identity = this, control = control_] {
+        current_wheel_ = identity;
+        workerLoop(*control);
+    });
+    control_->running_.store(true);
 }
 
 void TimerWheel::shutdown()
 {
-    decltype(queue_) pending;
+    decltype(control_->queue_) pending;
     {
-        std::lock_guard<std::mutex> lock(mtx_);
-        shutdown_requested_ = true;
-        running_.store(false);
-        queue_.swap(pending);
-        alive_.clear();
+        std::lock_guard<std::mutex> lock(control_->mtx_);
+        control_->shutdown_requested_ = true;
+        control_->running_.store(false);
+        control_->queue_.swap(pending);
+        control_->alive_.clear();
     }
-    cv_.notify_all();
+    control_->cv_.notify_all();
     if (current_wheel_ == this)
         return;
     std::lock_guard<std::mutex> lock(join_mutex_);
@@ -46,16 +50,16 @@ void TimerWheel::shutdown()
 
 TimerId TimerWheel::insert(Entry entry)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (!running_.load())
+    std::lock_guard<std::mutex> lk(control_->mtx_);
+    if (!control_->running_.load())
     {
         return TimerId{};  // shutdown 后不再接受新定时器
     }
-    const TimerId id{next_id_++};
+    const TimerId id{control_->next_id_++};
     entry.id = id;
-    alive_[id.value] = true;
-    queue_.push(std::move(entry));
-    cv_.notify_one();  // 新任务可能比当前等待期限更早
+    control_->alive_[id.value] = true;
+    control_->queue_.push(std::move(entry));
+    control_->cv_.notify_one();  // 新任务可能比当前等待期限更早
     return id;
 }
 
@@ -91,15 +95,15 @@ bool TimerWheel::cancel(TimerId id)
     {
         return false;
     }
-    std::lock_guard<std::mutex> lk(mtx_);
-    auto it = alive_.find(id.value);
-    if (it == alive_.end() || !it->second)
+    std::lock_guard<std::mutex> lk(control_->mtx_);
+    auto it = control_->alive_.find(id.value);
+    if (it == control_->alive_.end() || !it->second)
     {
         return false;  // 已触发或不存在
     }
-    alive_.erase(it);
-    // 堆中对应 Entry 惰性清除：workerLoop 弹出时核对 alive_
-    cv_.notify_one();
+    control_->alive_.erase(it);
+    // 堆中对应 Entry 惰性清除：workerLoop 弹出时核对 control_->alive_
+    control_->cv_.notify_one();
     return true;
 }
 
@@ -109,51 +113,50 @@ bool TimerWheel::isActive(TimerId id) const
     {
         return false;
     }
-    std::lock_guard<std::mutex> lk(mtx_);
-    auto it = alive_.find(id.value);
-    return it != alive_.end() && it->second;
+    std::lock_guard<std::mutex> lk(control_->mtx_);
+    auto it = control_->alive_.find(id.value);
+    return it != control_->alive_.end() && it->second;
 }
 
 std::size_t TimerWheel::size() const
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return alive_.size();
+    std::lock_guard<std::mutex> lk(control_->mtx_);
+    return control_->alive_.size();
 }
 
-void TimerWheel::workerLoop()
+void TimerWheel::workerLoop(Control& control)
 {
-    current_wheel_ = this;
-    std::unique_lock<std::mutex> lk(mtx_);
-    while (running_.load())
+    std::unique_lock<std::mutex> lk(control.mtx_);
+    while (control.running_.load())
     {
-        if (queue_.empty())
+        if (control.queue_.empty())
         {
             // 无任务：挂起等待新任务或 shutdown
-            cv_.wait(lk, [this] { return !running_.load() || !queue_.empty(); });
+            control.cv_.wait(lk, [&control] { return !control.running_.load() || !control.queue_.empty(); });
             continue;
         }
 
-        const TimePoint next_deadline = queue_.top().deadline;
+        const TimePoint next_deadline = control.queue_.top().deadline;
         // 等到最近到期时间，或有新任务/取消/shutdown 打断
-        cv_.wait_until(lk, next_deadline, [this, next_deadline] {
-            return !running_.load() ||
-                   (!queue_.empty() && queue_.top().deadline < next_deadline);
+        control.cv_.wait_until(lk, next_deadline, [&control, next_deadline] {
+            return !control.running_.load() ||
+                   (!control.queue_.empty() && control.queue_.top().deadline < next_deadline);
         });
 
-        if (!running_.load())
+        if (!control.running_.load())
         {
             break;
         }
 
         const auto now = Clock::now();
         // 触发所有已到期且未被取消的定时器
-        while (!queue_.empty() && queue_.top().deadline <= now)
+        while (!control.queue_.empty() && control.queue_.top().deadline <= now)
         {
-            Entry e = const_cast<Entry&&>(queue_.top());
-            queue_.pop();
+            Entry e = const_cast<Entry&&>(control.queue_.top());
+            control.queue_.pop();
 
-            auto it = alive_.find(e.id.value);
-            if (it == alive_.end() || !it->second)
+            auto it = control.alive_.find(e.id.value);
+            if (it == control.alive_.end() || !it->second)
             {
                 continue;  // 已取消，惰性跳过
             }
@@ -164,11 +167,11 @@ void TimerWheel::workerLoop()
                 // 保证回调里 cancel 自己后不再重排）
                 Entry next = e;
                 next.deadline = now + std::chrono::milliseconds(e.interval_ms);
-                queue_.push(std::move(next));
+                control.queue_.push(std::move(next));
             }
             else
             {
-                alive_.erase(it);
+                control.alive_.erase(it);
             }
 
             // 解锁执行回调（回调中允许调用 cancel/schedule 等公开方法）

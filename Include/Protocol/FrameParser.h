@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include <stdexcept>
 
 #include "Checksum/Checksum.h"
 
@@ -86,10 +87,12 @@ public:
 
     /// 变长帧：长度字段从帧头之后第 len_offset 字节开始，占 len_bytes 字节（小端），
     /// 长度值表示"帧头+长度字段之后的剩余字节数"（含载荷与帧尾）。设置后不依赖帧尾。
+    /// @throws std::invalid_argument 字段宽度不是 1、2 或 4 字节。
     void setLengthField(std::size_t len_offset, std::size_t len_bytes)
     {
         // len_bytes 仅支持 1/2/4（小端整型字段），其它值会在 declaredLength() 里造成位移 UB
-        if (len_bytes != 1 && len_bytes != 2 && len_bytes != 4) return;
+        if (len_bytes != 1 && len_bytes != 2 && len_bytes != 4)
+            throw std::invalid_argument("Length field must use 1, 2, or 4 bytes");
         use_length_ = true;
         len_offset_ = len_offset;
         len_bytes_ = len_bytes;
@@ -108,7 +111,7 @@ public:
         for (std::size_t i = 0; i < len; ++i) feed(data[i]);
     }
 
-    void reset() { buf_len_ = 0; state_ = State::SeekHeader; matched_ = 0; expected_total_ = 0; }
+    void reset() { buf_len_ = 0; state_ = State::SeekHeader; matched_ = 0; expected_total_ = 0; ender_begin_ = 0; }
 
     /// 已缓存但尚未成帧的字节数（调试用）
     std::size_t pending() const { return buf_len_; }
@@ -154,6 +157,7 @@ private:
     std::size_t matched_ = 0;
     std::size_t accepted_ = 0;
     std::size_t rejected_ = 0;
+    std::size_t ender_begin_ = 0; // 首个可参与帧尾匹配的字节
     std::size_t expected_total_ = 0;   // 长度字段模式下的整帧长度
 };
 
@@ -164,7 +168,7 @@ private:
  * @param header 帧头
  * @param ender 帧尾
  * @param out 输出：每个元素为一帧（含帧头帧尾）
- * @return 剩余未成帧的尾部字节数（调用方可保留到下一批）
+ * @return 解析器当前缓存的字节数（含部分匹配的帧头）；跨批解析可使用 FrameParser
  */
 std::size_t extractFrames(const std::uint8_t* data, std::size_t len,
                           const std::vector<std::uint8_t>& header,

@@ -3,6 +3,8 @@
 #include <limits> // 包含 numeric_limits
 #include <algorithm> // 包含 std::min
 
+#include "TcpSend.h"
+
 namespace LSX_LIB::DataTransfer
 {
     TcpClient::TcpClient(const std::string& ip, uint16_t port)
@@ -29,6 +31,12 @@ namespace LSX_LIB::DataTransfer
     bool TcpClient::create()
     {
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
+
+#ifdef _WIN32
+        if (sockfd != INVALID_SOCKET) return true;
+#else
+        if (sockfd >= 0) return true;
+#endif
 
 #ifdef _WIN32
   sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -82,74 +90,7 @@ namespace LSX_LIB::DataTransfer
             return false;
         }
 
-        size_t totalSent = 0;
-        // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
-        // send 函数一次发送的最大字节数通常是 int 的最大值
-        if (size > static_cast<size_t>(std::numeric_limits<int>::max()))
-        {
-            std::lock_guard<std::mutex> lock_err_large(g_error_mutex);
-            std::cerr << "[LIBLSX] TcpClient::send: Total data size exceeds maximum send chunk size." << std::endl;
-            return false; // 数据过大，需要更高级的分块发送逻辑
-        }
-        // intSize 预留：当前分块发送逻辑按 size_t 循环处理
-
-
-        while (totalSent < size)
-        {
-            size_t remaining = size - totalSent;
-            int sendSize = static_cast<int>(std::min(remaining, static_cast<size_t>(std::numeric_limits<int>::max())));
-            // 确保不超过 int 最大值
-
-            int sent = ::send(sockfd, reinterpret_cast<const char*>(data + totalSent),
-                              sendSize, 0);
-
-            if (sent < 0)
-            {
-#ifdef _WIN32
-      int err = WSAGetLastError();
-      // 处理非阻塞/超时错误
-      if (err == WSAEWOULDBLOCK) {
-                 // 如果是非阻塞 socket 且发送缓冲区满，等待并重试
-                 // 在阻塞模式下，send 会一直阻塞直到发送完成或发生错误
-                 // 如果设置了发送超时，超时会返回 WSAETIMEDOUT
-                 // 如果这里是阻塞模式设置了超时并返回 WSAEWOULDBLOCK，可能有问题
-                 // 假设当前为阻塞模式或超时模式，WSAEWOULDBLOCK 不应频繁出现
-                 continue; // 理论上不应该发生，除非是非阻塞 socket
-            }
-      if (err == WSAETIMEDOUT) {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-        std::cerr << "[LIBLSX] TcpClient::send: Timed out." << std::endl;
-        return false; // 发送超时
-      }
-      {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-        std::cerr << "[LIBLSX] TcpClient::send: send failed. Error: " << err << std::endl;
-            }
-#else
-                // 处理非阻塞/超时错误
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                {
-                    // 如果是非阻塞 socket 且发送缓冲区满，等待并重试
-                    // 在阻塞模式或超时模式下，不应频繁出现
-                    continue; // 理论上不应该发生
-                }
-                {
-                    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                    std::cerr << "[LIBLSX] TcpClient::send: send failed. Error: " << strerror(errno) << std::endl;
-                }
-#endif
-                return false; // 发生错误
-            }
-            if (sent == 0)
-            {
-                // 发送时连接被对端关闭 (比接收时少见)
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] TcpClient::send: Connection closed by peer during send." << std::endl;
-                return false;
-            }
-            totalSent += sent;
-        }
-        return true; // 所有数据发送完毕
+        return detail::sendTcp(sockfd, data, size, "TcpClient::send");
     }
 
     int TcpClient::receive(uint8_t* buffer, size_t size)
@@ -182,8 +123,15 @@ namespace LSX_LIB::DataTransfer
         }
 
 
-        int received = ::recv(sockfd, reinterpret_cast<char*>(buffer),
+        int received;
+        do {
+            received = ::recv(sockfd, reinterpret_cast<char*>(buffer),
                               intSize, 0);
+#ifdef _WIN32
+        } while (received < 0 && WSAGetLastError() == WSAEINTR);
+#else
+        } while (received < 0 && errno == EINTR);
+#endif
 
         if (received < 0)
         {
@@ -267,25 +215,7 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false;
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] TcpClient::setSendTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpClient::setSendTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_SNDTIMEO, timeout_ms);
     }
 
     bool TcpClient::setReceiveTimeout(int timeout_ms)
@@ -299,24 +229,6 @@ namespace LSX_LIB::DataTransfer
 #endif
             return false;
 
-#ifdef _WIN32
-  DWORD timeout = timeout_ms;
-  if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] TcpClient::setReceiveTimeout failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
-#else
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpClient::setReceiveTimeout failed. Error: " << strerror(errno) << std::endl;
-            return false;
-        }
-#endif
-        return true;
+        return detail::setSocketTimeout(sockfd, SO_RCVTIMEO, timeout_ms);
     }
 } // namespace LSX_LIB

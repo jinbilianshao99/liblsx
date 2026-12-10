@@ -51,7 +51,11 @@ void FrameParser::feed(std::uint8_t b)
     {
         // 转义字节后的一个字节原样入帧，不参与帧尾/长度判断
         state_ = State::InFrame;
-        if (buf_len_ < max_frame_) buf_[buf_len_++] = b;
+        if (buf_len_ < max_frame_)
+        {
+            buf_[buf_len_++] = b;
+            ender_begin_ = buf_len_;
+        }
         else { ++rejected_; reset(); }
         return;
     }
@@ -95,7 +99,7 @@ void FrameParser::feed(std::uint8_t b)
         return;
     }
 
-    if (!ender_.empty() && ender_.size() <= buf_len_ - header_.size() && matchesEnder())
+    if (!ender_.empty() && ender_.size() <= buf_len_ - std::max(header_.size(), ender_begin_) && matchesEnder())
     {
         emit(runCheck());
     }

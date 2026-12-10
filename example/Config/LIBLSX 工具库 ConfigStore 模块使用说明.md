@@ -99,6 +99,8 @@ INIReader 保持原样不动（下游兼容）；新代码推荐用 ConfigStore�
 
 ## 变更回调（运行时重载）
 
+`load(path)` 和 `loadFromString(text)` 成功后会整体替换当前配置。新文件中省略的旧键会删除，新增、改值和删除事件会在提交完成后通知。删除事件的 `new_value` 为空字符串。仍存在的绑定键会同步到外部变量，已经删除的键保留变量最后一次同步的值。解析失败时保留旧配置。
+
     auto id = cfg.onChange([](const LSX_LIB::Config::ChangeEvent& e) {
         std::cout << e.section << "." << e.key << ": "
                   << e.old_value << " -> " << e.new_value << std::endl;

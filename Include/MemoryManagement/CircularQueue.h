@@ -113,7 +113,8 @@
 // 包含 LSX_LIB::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
 #include <vector> // For std::vector
-#include <optional> // For std::optional (C++17)
+#include <optional>
+#include <limits> // For std::optional (C++17)
 #include <stdexcept> // For exceptions (std::invalid_argument, std::out_of_range)
 #include <algorithm> // For std::min (not directly used in provided code, but common)
 #include <mutex>    // For thread safety (std::mutex, std::lock_guard)
@@ -193,7 +194,10 @@ namespace LSX_LIB {
              */
             // Constructor with fixed capacity
             // Note: The constructor argument is the usable capacity.
-            CircularQueue(size_t usable_capacity) : capacity_(usable_capacity + 1) { // Use capacity+1 to distinguish full/empty
+            CircularQueue(size_t usable_capacity) : capacity_(0) {
+                if (usable_capacity == std::numeric_limits<size_t>::max())
+                    throw std::length_error("CircularQueue capacity overflow");
+                capacity_ = usable_capacity + 1; // Use capacity+1 to distinguish full/empty
                 if (usable_capacity == 0) {
                     throw std::invalid_argument("CircularQueue usable capacity must be greater than 0");
                 }

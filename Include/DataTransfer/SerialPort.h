@@ -206,25 +206,19 @@ namespace LSX_LIB
 
             /**
              * @brief 设置发送操作的超时时间。
-             * 尝试将 ICommunication 接口的超时设置映射到平台特定的串口发送超时机制。
+             * 当前实现使用打开设备时配置的发送超时。
              *
              * @param timeout_ms 超时时间，单位为毫秒。
-             * - -1: 设置为阻塞模式。
-             * - 0: 设置为非阻塞模式。
-             * - > 0: 设置指定的超时时间。
-             * @return 如果成功设置超时，返回 true；如果该平台或实现不支持，返回 false。
+             * @return 当前实现返回 false。
              */
             bool setSendTimeout(int timeout_ms) override;
 
             /**
              * @brief 设置接收操作的超时时间。
-             * 尝试将 ICommunication 接口的超时设置映射到平台特定的串口接收超时机制。
+             * 当前实现使用打开设备时配置的接收超时。
              *
              * @param timeout_ms 超时时间，单位为毫秒。
-             * - -1: 设置为阻塞模式。
-             * - 0: 设置为非阻塞模式。
-             * - > 0: 设置指定的超时时间。
-             * @return 如果成功设置超时，返回 true；如果该平台或实现不支持，返回 false。
+             * @return 当前实现返回 false。
              */
             bool setReceiveTimeout(int timeout_ms) override;
 

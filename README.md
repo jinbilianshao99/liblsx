@@ -5,7 +5,7 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **298 个深度测试用例**。当前版本 **v0.8.1**。
+特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **304 个深度测试用例**。当前版本 **v0.8.2**。
 
 ## 功能特性
 
@@ -434,9 +434,9 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 
 ## 项目状态与贡献
 
-- **当前版本**：v0.8.1
+- **当前版本**：v0.8.2
 - **模块数**：18 个自研模块 + Config/INIReader 等既有组件
-- **测试用例**：298 个
+- **测试用例**：304 个
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
 
 ## 构建方式（v3.0 构建系统）
@@ -446,7 +446,7 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.1（带 SOVERSION 软链）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.2（带 SOVERSION 软链）
 ```
 
 ### 交叉编译（x86 / arm32 / arm64）
@@ -517,6 +517,13 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
 ## 更新日志
+
+### v0.8.2
+
+- 修复解压处理不完整数据、等值比较、线程与定时器的对象生命周期，以及 TCP 发送超时。
+- 修复共享内存边界和同步、帧尾转义、配置重载通知及 Scheduler 任务回收。同步更新相关模块的用法文档。
+- TCP 和 UDP 的超时值为零或负数时清除超时。ConfigStore 成功加载时整体替换旧配置并发送变更通知。FrameParser 的长度字段宽度仅支持 1、2 或 4 字节，其他值会抛出 `std::invalid_argument`。
+- 深度测试增至 304 项。发布包提供 Linux x86-64、ARMv7 hard-float、AArch64 和 Windows x86-64 的静态库、动态库和头文件。
 
 ### v0.8.1
 

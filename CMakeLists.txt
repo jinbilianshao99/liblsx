@@ -21,7 +21,7 @@ if (NOT DEFINED PROJECT_NAME OR NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOUR
     set(PROJECT_NAME "lsx")
 endif ()
 project(${PROJECT_NAME}
-        VERSION 0.8.1
+        VERSION 0.8.2
         DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library"
         LANGUAGES C CXX)
 
@@ -53,6 +53,12 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/bin")
 # 只收集库自身源码；Include/ 下的 vendored 头（httplib/json/sqlite）是给下游用的，不参与编译
 # v0.5.0 起 src/third_party/ 下的 vendor C 源码（AES/miniz）随库一起编译，自包含无外部 .so
 file(GLOB_RECURSE SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(FILTER SRC_FILES EXCLUDE REGEX "/Bus/Bus\.cpp$")
+endif ()
+if (WIN32)
+    list(FILTER SRC_FILES EXCLUDE REGEX "/IPC/IpcSocket\.cpp$")
+endif ()
 # vendor 的 AES/miniz 实现含 .c 文件，由 C 编译器编译
 file(GLOB_RECURSE SRC_C_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
 list(APPEND SRC_FILES ${SRC_C_FILES})
@@ -135,6 +141,10 @@ endif ()
 find_package(Threads REQUIRED)
 foreach (tgt ${LSX_TARGETS})
     target_link_libraries(${tgt} PUBLIC Threads::Threads)
+    if (WIN32)
+        target_link_libraries(${tgt} PUBLIC ws2_32)
+        set_target_properties(${tgt} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    endif ()
 endforeach ()
 
 # ===================== OpenMP 支持（可选） =====================

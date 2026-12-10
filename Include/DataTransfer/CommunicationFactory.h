@@ -134,7 +134,7 @@ namespace LSX_LIB
              * @param baudRate 波特率 (用于 SERIAL 类型)。例如 9600, 115200。
              * @param timeout_ms 可选参数，设置发送和接收超时 (毫秒)。
              * - -1 表示阻塞模式 (默认)。
-             * - 0 表示非阻塞模式。
+             * - 0 表示清除超时，恢复阻塞等待。
              * - > 0 表示指定毫秒数的超时。
              * @return 返回指向创建的通信对象的 unique_ptr。如果创建失败，返回 nullptr。
              */

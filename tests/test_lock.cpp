@@ -3,6 +3,7 @@
  * @brief LockManager 模块深度测试：各锁类型 RAII / MultiLockGuard / Condition
  */
 #include "test_framework.h"
+#include <future>
 
 #include <atomic>
 #include <chrono>
@@ -67,13 +68,16 @@ LSX_TEST(LockGuard, TimedMutexHoldAndRelease) {
 
 LSX_TEST(SharedLockGuard, TimedTryLockFailsWhileExclusiveHeld) {
     std::shared_timed_mutex m;
-    std::unique_lock<std::shared_timed_mutex> exclusive(m);  // 真正的独占持有（写锁）
-    LockManager::SharedLockGuard<std::shared_timed_mutex> contender(m, std::defer_lock);
-    bool got = contender.try_lock_shared_for(std::chrono::milliseconds(50));
-    LSX_EXPECT_TRUE(!got);  // 独占持有期间共享获取应失败
+    std::unique_lock<std::shared_timed_mutex> exclusive(m);
+    auto try_shared = std::async(std::launch::async, [&] {
+        LockManager::SharedLockGuard<std::shared_timed_mutex> lock(m, std::defer_lock);
+        return lock.try_lock_shared_for(50ms);
+    });
+    const bool got = try_shared.get();
     exclusive.unlock();
-    bool got2 = contender.try_lock_shared_for(std::chrono::milliseconds(50));
-    LSX_EXPECT_TRUE(got2);  // 释放后共享获取应成功
+    LSX_EXPECT_TRUE(!got);
+    LockManager::SharedLockGuard<std::shared_timed_mutex> lock(m, std::defer_lock);
+    LSX_EXPECT_TRUE(lock.try_lock_shared_for(50ms));
 }
 
 LSX_TEST(SharedLockGuard, ReadersParallelWriterExclusive) {

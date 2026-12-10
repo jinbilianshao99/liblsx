@@ -327,3 +327,33 @@ LSX_TEST(ThreadWrapper, LegacyDetachedFlagStillWaitsForTaskOnStop) {
     LSX_EXPECT_EQ(began, std::future_status::ready);
     LSX_EXPECT_EQ(pending, std::future_status::timeout);
 }
+
+LSX_TEST(Scheduler, FinishedOnceTaskReleasesCaptureWhileIdle) {
+    Thread::Scheduler scheduler;
+    auto resource = std::make_shared<int>(42);
+    std::weak_ptr<int> lifetime = resource;
+    auto done = std::make_shared<std::promise<int>>();
+    auto value = done->get_future();
+    scheduler.scheduleOnce(1, [resource, done] { done->set_value(*resource); });
+    resource.reset();
+
+    LSX_EXPECT_TRUE(value.wait_for(2s) == std::future_status::ready);
+    LSX_EXPECT_EQ(value.get(), 42);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!lifetime.expired() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    LSX_EXPECT_TRUE(lifetime.expired());
+}
+
+LSX_TEST(Scheduler, NonpositivePeriodicIntervalDoesNotRun) {
+    std::atomic<int> runs{0};
+    Thread::Scheduler scheduler;
+    scheduler.schedulePeriodic(0, [&] { ++runs; });
+    scheduler.schedulePeriodic(-10, [&] { ++runs; });
+    auto done = std::make_shared<std::promise<void>>();
+    auto finished = done->get_future();
+    scheduler.scheduleOnce(10, [done] { done->set_value(); });
+    LSX_EXPECT_TRUE(finished.wait_for(2s) == std::future_status::ready);
+    scheduler.shutdown();
+    LSX_EXPECT_EQ(runs.load(), 0);
+}

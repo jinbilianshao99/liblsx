@@ -56,10 +56,10 @@
  *
  * ### 注意事项
  * - **线程创建**: 每个调度的任务都会创建一个新的 ThreadWrapper 对象，并在其内部启动一个新线程。如果调度大量任务，可能会消耗较多系统资源。
- * - **任务生命周期**: 任务线程的生命周期由 Scheduler 管理。一旦 Scheduler 对象被销毁或调用 shutdown，所有关联的任务线程将被请求停止。
+ * - **任务生命周期**: 任务线程的生命周期由 Scheduler 管理，结束后自动回收。一旦 Scheduler 对象被销毁或调用 shutdown，所有关联的任务线程将被请求停止。
  * - **任务停止**: `shutdown` 方法会向所有任务线程发送停止请求，并等待它们完成。如果任务函数内部没有检查停止标志或没有适当的退出机制，任务线程可能不会立即停止。
  * - **异常处理**: 任务函数内部抛出的异常需要在任务函数自身或 ThreadWrapper 内部进行处理，否则可能导致程序崩溃。
- * - **移动语义**: 类支持移动构造和移动赋值，但不允许拷贝，以避免多个 Scheduler 对象管理同一组任务线程。
+ * - **所有权**: Scheduler 不可拷贝或移动。
  */
 
 //
@@ -121,15 +121,14 @@ namespace LSX_LIB
              */
             Scheduler& operator=(const Scheduler&) = delete;
 
-            // 允许移动构造和移动赋值，支持资源的转移
             /**
-             * @brief 默认移动构造函数。
+             * @brief 禁用移动构造函数。
              */
-            Scheduler(Scheduler&&) = default;
+            Scheduler(Scheduler&&) = delete;
             /**
-             * @brief 默认移动赋值运算符。
+             * @brief 禁用移动赋值运算符。
              */
-            Scheduler& operator=(Scheduler&&) = default;
+            Scheduler& operator=(Scheduler&&) = delete;
 
             /**
              * @brief 延迟指定时间后执行一次任务。
@@ -146,7 +145,7 @@ namespace LSX_LIB
              * 创建一个 ThreadWrapper 对象，用于每隔指定间隔周期性地执行给定的可调用对象。
              * 任务线程的生命周期由 Scheduler 管理。
              *
-             * @param intervalMs 周期性执行的时间间隔，单位为毫秒。
+             * @param intervalMs 周期性执行的时间间隔，单位为毫秒。非正数时不提交任务。
              * @param func 要执行的可调用对象，其签名必须是 `void()`。
              */
             void schedulePeriodic(int intervalMs, std::function<void()> func);
@@ -154,21 +153,18 @@ namespace LSX_LIB
             /**
              * @brief 停止所有由调度器创建和管理的任务线程。
              * 向所有活跃的任务线程发送停止请求，并等待它们完成执行后加入。
-             * 此方法是阻塞的，直到所有任务线程都已停止。
+             * 会等待其他任务线程结束。任务在自身回调内调用此方法时只请求自身停止。
              */
             void shutdown();
 
         private:
-            /**
-             * @brief 存储所有活跃的任务线程包装器。
-             * 使用 std::shared_ptr 管理 ThreadWrapper 对象的生命周期，允许多个地方（例如，如果需要取消特定任务）共享对 ThreadWrapper 的引用。
-             */
-            std::vector<std::shared_ptr<ThreadWrapper>> tasks_;
-            /**
-             * @brief 互斥锁。
-             * 用于保护 tasks_ 向量的并发访问，确保在多线程环境下添加、移除或遍历任务列表时的线程安全。
-             */
-            std::mutex tasks_mtx_; // 保护 tasks_ 向量的并发访问
+            struct Tasks
+            {
+                std::mutex mutex;
+                std::vector<std::shared_ptr<ThreadWrapper>> active;
+            };
+            void schedule(int delayMs, int intervalMs, std::function<void()> func);
+            std::shared_ptr<Tasks> tasks_ = std::make_shared<Tasks>();
         };
     } // namespace Thread
 } // namespace LSX_LIB
