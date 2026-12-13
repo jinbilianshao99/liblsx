@@ -14,14 +14,12 @@
 #   ./build_all.sh -p arm32 -t both     # 组合使用
 #   ./build_all.sh --tests              # 编完跑测试（x86）
 #   ./build_all.sh --examples           # 顺带编模块示例
-#   ./build_all.sh -p x86 --websocket    # 启用 WebSocket（Boost.Beast 头文件）
 #   ./build_all.sh -j8                  # 并行编译 8 线程
 #   ./build_all.sh -h                   # 查看帮助
 #
 # 环境变量（覆盖 toolchain 前缀，见 toolchains/*.cmake）：
 #   ARM32_TOOLCHAIN_PREFIX=/path/to/arm-linux-gnueabihf
 #   ARM64_TOOLCHAIN_PREFIX=/path/to/aarch64-linux-gnu
-#   LSX_WEBSOCKET_BOOST_INCLUDE_DIR=/path/to/boost-include  # 可选
 # =====================================================================
 
 set -euo pipefail
@@ -36,7 +34,6 @@ TARGET_TYPE="both"
 JOBS="${JOBS:-2}"
 RUN_TESTS=0
 BUILD_EXAMPLES=0
-ENABLE_WEBSOCKET=OFF
 BUILD_ROOT=build
 BUILD_TYPE="Release"
 
@@ -67,7 +64,6 @@ while [ $# -gt 0 ]; do
         -j*)             JOBS="${1#-j}"; shift ;;
         --tests)         RUN_TESTS=1; shift ;;
         --examples)      BUILD_EXAMPLES=1; shift ;;
-        --websocket)     ENABLE_WEBSOCKET=ON; BUILD_ROOT=build-websocket; shift ;;
         -d|--debug)      BUILD_TYPE="Debug"; shift ;;
         -h|--help)       usage ;;
         *) error "未知参数: $1（-h 查看帮助）"; exit 1 ;;
@@ -117,13 +113,9 @@ build_one() {
         "-DCOMPILER_TARGET=$plat"
         "-DTARGET_TYPE=$TARGET_TYPE"
         "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
-        "-DENABLE_WEBSOCKET=$ENABLE_WEBSOCKET"
         "-DENABLE_TESTS=OFF"
         "-DBUILD_EXAMPLES=OFF"
     )
-    if [ "$ENABLE_WEBSOCKET" = "ON" ] && [ -n "${LSX_WEBSOCKET_BOOST_INCLUDE_DIR:-}" ]; then
-        cmake_args+=("-DLSX_WEBSOCKET_BOOST_INCLUDE_DIR=$LSX_WEBSOCKET_BOOST_INCLUDE_DIR")
-    fi
     if [ -n "$tc" ]; then
         cmake_args+=("-DCMAKE_TOOLCHAIN_FILE=$tc");
     fi
@@ -152,7 +144,7 @@ build_one() {
     if grep -q '^CMAKE_CONFIGURATION_TYPES:' "$build_dir/CMakeCache.txt"; then
         extra="/$BUILD_TYPE"
     fi
-    for f in "$dir/static$extra"/*.a "$dir/shared$extra"/*.so*; do
+    for f in "$dir/static$extra"/liblsx.a "$dir/shared$extra"/liblsx.so*; do
         [[ -e "$f" ]] || continue
         [[ "$TARGET_TYPE" != "static" || "$f" == *.a ]] || continue
         [[ "$TARGET_TYPE" != "shared" || "$f" == *.so* ]] || continue
@@ -169,7 +161,6 @@ step "LIBLSX 一键跨平台编译"
 echo "  平台     : $PLATFORMS"
 echo "  产物类型 : $TARGET_TYPE"
 echo "  并行数   : $JOBS"
-echo "  WebSocket: $ENABLE_WEBSOCKET"
 echo "  构建类型 : $BUILD_TYPE"
 echo "  跑测试   : $([ "$RUN_TESTS" = "1" ] && echo 是 || echo 否)"
 echo "  编示例   : $([ "$BUILD_EXAMPLES" = "1" ] && echo 是 || echo 否)"
@@ -201,7 +192,7 @@ done
 # ---- 测试（仅 x86，交叉编译产物无法在本机执行）----
 if [ "$RUN_TESTS" = "1" ] && [[ " $OK " == *" x86 "* ]]; then
     step "运行测试套件（x86）"
-    # CTest includes the dedicated WebSocket runner and each named IPC / network test.
+    # CTest runs the unified test runner with module and case filters.
     (cd "$ROOT/$BUILD_ROOT/x86" && ctest -C "$BUILD_TYPE" --output-on-failure) ||
         { error "测试未全部通过"; FAILED="$FAILED tests"; }
 elif [ "$RUN_TESTS" = "1" ]; then

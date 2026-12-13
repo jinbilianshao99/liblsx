@@ -2,7 +2,7 @@
 
 ## 概述
 
-tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。覆盖 18 个模块；WebSocket 专项是单独构建的 DataTransfer 可选验证，编译与执行数量以本地目标为准。测试框架不依赖外部测试库；可选 WebSocket 模块本身需要 Boost.Beast 头文件。
+tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。覆盖 18 个模块；WebSocket 专项由同一 `lsx_tests` 可执行文件按名称筛选，编译与执行数量以本地目标为准。测试框架不依赖外部测试库；WebSocket 的实现和专项测试也不要求安装第三方库。
 
 | 文件 | 职责 |
 |------|------|
@@ -41,12 +41,12 @@ tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 
 ### WebSocket 专项
 
 ```sh
-cmake -S . -B build/ws -DENABLE_WEBSOCKET=ON -DENABLE_TESTS=ON
-cmake --build build/ws --target lsx_websocket_tests -j 2
+cmake -S . -B build/ws -DENABLE_TESTS=ON
+cmake --build build/ws --target lsx_tests -j 2
 (cd build/ws && ctest --output-on-failure -R '^lsx_websocket_tests$')
 ```
 
-专项仅在本机回环接口使用临时端口，不访问外网。全量套件另含广播、组播、Unix 域套接字等用例，需要相应网络与系统权限。
+`lsx_websocket_tests` 是 CTest 条目，直接执行 `lsx_tests test_websocket.cpp` 也可运行这组用例。专项仅在本机回环接口使用临时端口，不访问外网。全量套件另含广播、组播、Unix 域套接字等用例，需要相应网络与系统权限。
 
 ## 输出格式
 

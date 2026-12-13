@@ -237,3 +237,74 @@ LSX_TEST(WebSocket, HandshakeEofIsIo) {
     expectError(listener.accept(), ErrorCode::Io);
     LSX_EXPECT_TRUE(listener.port() != 0);
 }
+
+// Every length form must work in both directions (client masks, server does not).
+LSX_TEST(WebSocket, PayloadLengthTransitions) {
+    ServerOptions options;
+    options.session.timeout = 4s;
+    auto listener = take(Listener::listen(options));
+    auto route = clientFor(listener);
+    route.session.timeout = 4s;
+    constexpr std::size_t sizes[] = {0, 1, 125, 126, 127, 65535, 65536};
+    const auto payload = [](std::size_t size) {
+        std::string bytes(size, '\0');
+        for (std::size_t i = 0; i < size; ++i)
+            bytes[i] = static_cast<char>(i % 251);
+        return bytes;
+    };
+    auto server = std::async(std::launch::async, [&] {
+        auto session = take(listener.accept());
+        for (auto size : sizes) {
+            auto msg = take(session.receive());
+            LSX_EXPECT_EQ(msg.type, MessageType::Binary);
+            LSX_EXPECT_EQ(msg.payload, payload(size));
+            require(session.sendBinary(msg.payload));
+        }
+        LSX_EXPECT_EQ(take(session.receive()).type, MessageType::Closed);
+    });
+    auto client = take(Session::connect(route));
+    for (auto size : sizes) {
+        const auto bytes = payload(size);
+        require(client.sendBinary(bytes));
+        auto reply = take(client.receive());
+        LSX_EXPECT_EQ(reply.type, MessageType::Binary);
+        LSX_EXPECT_EQ(reply.payload, bytes);
+    }
+    require(client.close());
+    server.get();
+}
+
+// Stopping the listener must not invalidate an accepted, moved session.
+LSX_TEST(WebSocket, SessionOutlivesListenerAndServerInitiatesClose) {
+    ServerOptions options;
+    options.session.timeout = 3s;
+    auto listener = take(Listener::listen(options));
+    auto route = clientFor(listener);
+    route.session.timeout = 3s;
+    auto server = std::async(std::launch::async, [acceptor = std::move(listener)]() mutable {
+        auto session = take(acceptor.accept());
+        acceptor.close();
+        LSX_EXPECT_EQ(acceptor.port(), 0);
+        require(session.sendText(u8"ready \U0001f4e1"));
+        require(session.sendBinary(std::string("b\0c", 3)));
+        require(session.sendText("done"));
+        require(session.close());
+        LSX_EXPECT_TRUE(!session.isOpen());
+    });
+    auto client = take(Session::connect(route));
+    Session incoming(std::move(client));
+    auto hello = take(incoming.receive());
+    LSX_EXPECT_EQ(hello.type, MessageType::Text);
+    LSX_EXPECT_EQ(hello.payload, u8"ready \U0001f4e1");
+    auto bytes = take(incoming.receive());
+    LSX_EXPECT_EQ(bytes.type, MessageType::Binary);
+    LSX_EXPECT_EQ(bytes.payload, std::string("b\0c", 3));
+    auto end = take(incoming.receive());
+    LSX_EXPECT_EQ(end.type, MessageType::Text);
+    LSX_EXPECT_EQ(end.payload, "done");
+    auto close = take(incoming.receive());
+    LSX_EXPECT_EQ(close.type, MessageType::Closed);
+    LSX_EXPECT_EQ(close.closeCode, 1000);
+    LSX_EXPECT_TRUE(!incoming.isOpen());
+    server.get();
+}

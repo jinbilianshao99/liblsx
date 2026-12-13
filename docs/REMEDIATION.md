@@ -49,9 +49,9 @@
 | IPC-05 | 已修，其他 POSIX 平台待验证 | 检查 MSG_NOSIGNAL/SO_NOSIGPIPE；连接进行中仅按正超时进行有界等待和 SO_ERROR 复核，保留 Linux EAGAIN 快速失败。 |
 | IPC-06 | 文档与用例已修，Linux 放行需补测 | 指南改按 CTest 标签逐项核对跳过和失败，示例退出 77 表示跳过；应在允许 AF_UNIX 的 Linux 主机复跑。 |
 
-**验证记录**：Linux x86_64 / GCC 14.2 / C++17，核心静态库和独立 WebSocket 静态库，Boost 1.83。排除需主动发送广播及组播的两项，38 个 CTest 入口中 25 通过、0 失败、13 跳过。常规传输 19 项通过；WebSocket 单独执行 7/7；IPC 3 通过、12 因 AF_UNIX 权限限制跳过。普通传输和 WebSocket 示例通过，IPC 示例同样受限跳过。未验收 Windows、ARM、实体串口、真实局域网、其他 POSIX 平台。
+**原 v0.8.4 历史验证记录**（旧后端；非当前构建要求，当前结果见[验证记录](VALIDATION.md)）：Linux x86_64 / GCC 14.2 / C++17，核心静态库和独立 WebSocket 静态库，Boost 1.83。排除需主动发送广播及组播的两项，38 个 CTest 入口中 25 通过、0 失败、13 跳过。常规传输 19 项通过；WebSocket 单独执行 7/7；IPC 3 通过、12 因 AF_UNIX 权限限制跳过。普通传输和 WebSocket 示例通过，IPC 示例同样受限跳过。未验收 Windows、ARM、实体串口、真实局域网、其他 POSIX 平台。
 
-**兼容性**：保留旧的 send/receive/receiveFrom 入口及 WebSocket 独立目标；UDP 截断改返回 -1。IPC 新增非虚方法，已有会话时接入改为拒绝。TcpClient、TcpServer、UdpClient（含其派生 UdpBroadcast）、UdpServer、UdpMulticast 增加会话持有字段，Windows WinsockManager 增加启动状态。候选版二进制不能与本版头文件或库混用，必须同步更新、重新编译；WebSocket 与 IPC 对象布局未由本组改动。
+**兼容性**：保留旧的 send/receive/receiveFrom 入口；WebSocket 在本次 unified 修订中不再使用独立目标；UDP 截断改返回 -1。IPC 新增非虚方法，已有会话时接入改为拒绝。TcpClient、TcpServer、UdpClient（含其派生 UdpBroadcast）、UdpServer、UdpMulticast 增加会话持有字段，Windows WinsockManager 增加启动状态。候选版二进制不能与本版头文件或库混用，必须同步更新、重新编译；WebSocket 与 IPC 对象布局未由本组改动。
 
 ## Bus 和 MemoryManagement
 
@@ -225,4 +225,4 @@ Linux x86_64、GCC 14.2、C++17、-O2 -DNDEBUG -Wall -Wextra -Werror：32 项专
 - RES-06：两特化均标记 nodiscard；临时对象按值返回，保留具名对象引用接口；静态类型检查和示例通过。
 - RES-07：修正同型判断、异常及错支说明，不承诺任意类型操作无异常。
 
-**兼容说明**：Result 和 Result<void,E> 的存储布局相对候选版改变；跨动态库的调用必须同时升级头文件、核心库、可选 WebSocket 库和应用并完整重编。非 void 结果只有两个分支都能无异常移动构造且底层变体支持相应赋值时，才允许复制/移动赋值（同分支亦受限）。这是有意收紧，避免跨分支替换出现无值状态；移动构造可能抛出的自定义类型请直接构造新结果对象或以独占指针封装，不要强加不真实的 noexcept。原先借用临时结果内部引用的代码应改为按值接收，或先保存结果再取引用。本版没有将所有结果改为动态分配或增加第三种失值状态。
+**兼容说明**：Result 和 Result<void,E> 的存储布局相对候选版改变；跨动态库的调用必须同时升级头文件、统一库和应用并完整重编。非 void 结果只有两个分支都能无异常移动构造且底层变体支持相应赋值时，才允许复制/移动赋值（同分支亦受限）。这是有意收紧，避免跨分支替换出现无值状态；移动构造可能抛出的自定义类型请直接构造新结果对象或以独占指针封装，不要强加不真实的 noexcept。原先借用临时结果内部引用的代码应改为按值接收，或先保存结果再取引用。本版没有将所有结果改为动态分配或增加第三种失值状态。

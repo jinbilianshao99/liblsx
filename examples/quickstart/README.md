@@ -29,11 +29,11 @@ cmake --build build/quickstart-sdk --config Release --parallel 2
 要自行生成 SDK，在源码根目录执行下面三条命令，再用上方的 SDK 构建步骤，把前缀改成 `-DCMAKE_PREFIX_PATH="$PWD/build/sdk"`：
 
 ```sh
-cmake -S . -B build/sdk-build -DCMAKE_BUILD_TYPE=Release -DTARGET_TYPE=static -DENABLE_WEBSOCKET=OFF
+cmake -S . -B build/sdk-build -DCMAKE_BUILD_TYPE=Release -DTARGET_TYPE=static
 cmake --build build/sdk-build --config Release --parallel 2
 cmake --install build/sdk-build --config Release --prefix "$PWD/build/sdk"
 ```
 
-在自己的 CMake 工程中，安装模式只需 `find_package(lsx CONFIG REQUIRED COMPONENTS core)` 和 `target_link_libraries(你的目标 PRIVATE lsx::static)`。仅安装动态库时改用 `lsx::shared`，本示例会自动选择。无需手填头文件路径或链接 Boost。
+在自己的 CMake 工程中，安装模式只需 `find_package(lsx CONFIG REQUIRED)` 和 `target_link_libraries(你的目标 PRIVATE lsx::static)`。仅安装动态库时改用 `lsx::shared`，本示例会自动选择。无需手填头文件路径或链接 Boost。
 
 示例代码不依赖平台 API。以上步骤在 Linux x86_64 验证；Windows、ARM 请使用匹配目标平台的 SDK，交叉编译后在目标机运行程序。

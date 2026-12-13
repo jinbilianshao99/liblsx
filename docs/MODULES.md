@@ -4,7 +4,7 @@
 
 | 目的 | 起点 |
 |---|---|
-| 第一次编译并看看结果 | 安装工具后运行[最小 CMake 工程](../examples/quickstart/README.md)，不必先启用全套示例或 WebSocket。 |
+| 第一次编译并看看结果 | 安装工具后运行[最小 CMake 工程](../examples/quickstart/README.md)，不必先构建全套示例。 |
 | 把源码加到现有 CMake 项目 | 用 `add_subdirectory`；先链接核心目标，再按需加可选扩展。 |
 | 使用已安装的 SDK | 用 `find_package(lsx CONFIG REQUIRED)` 和 `lsx::static` 或 `lsx::shared`；找不到时把 **安装前缀**（不是 include 目录）交给 `CMAKE_PREFIX_PATH`。 |
 | 验证某个模块是否符合需求 | 先跑对应示例，再看[功能覆盖清单](coverage/README.md)里的专项断言与设备限制。 |
@@ -20,7 +20,7 @@ add_subdirectory(path/to/liblsx)
 target_link_libraries(your_app PRIVATE lsx_static)
 ```
 
-使用预编译包时，将包中 `include/lsx` 加到头文件路径，再链接 `liblsx.a` 或 `liblsx.so`。头文件能够被找到，不代表可选模块已包含在库中；使用 WebSocket 时，需另链接 `liblsx_websocket`（Unix 链接选项 `-llsx_websocket`）；不要只链接核心 `liblsx`。使用源代码可按如下方式运行单个示例：
+使用预编译包时，将包中 `include/lsx` 加到头文件路径，再链接 `liblsx.a` 或 `liblsx.so`。WebSocket 随 liblsx 提供；推荐通过 CMake 目标传递系统库依赖。使用源代码可按如下方式运行单个示例：
 
 ```sh
 cmake -S . -B build/guide -DTARGET_TYPE=static -DBUILD_EXAMPLES=ON
@@ -29,14 +29,14 @@ cmake --build build/guide --target example_timer lsx_tests -j 2
 ./build/guide/x86/bin/lsx_tests test_timer.cpp
 ```
 
-把 `timer` 换成下列示例文件去掉 `example_` 和 `.cpp` 后的名字。模块测试名称不总是相同（例如配置模块同时跑 `test_config.cpp` 与 `test_configstore.cpp`）；可在构建目录执行 `ctest -N` 查询当前配置。默认不构建 WebSocket；按其指南另启用 `ENABLE_WEBSOCKET`。
+把 `timer` 换成下列示例文件去掉 `example_` 和 `.cpp` 后的名字。模块测试名称不总是相同（例如配置模块同时跑 `test_config.cpp` 与 `test_configstore.cpp`）；可在构建目录执行 `ctest -N` 查询当前配置。运行 WebSocket 专项时可用 `lsx_tests test_websocket.cpp`。
 
 ## 18 个模块：入口、使用顺序和可运行示例
 
 | 模块 | 建议包含 | 使用顺序与容易忽略的约定 | 示例 |
 |---|---|---|---|
 | Thread | `Thread/ThreadWrapper.h`、`Thread/Scheduler.h`、`Thread/ThreadPool.h` | 封装单任务用 ThreadWrapper；一次或周期计划用 Scheduler；并行任务用线程池，通过 future 收结果。在所属工作线程之外完成对象的销毁。 | [代码](../examples/example_thread.cpp) |
-| DataTransfer | `DataTransfer/CommunicationFactory.h`、`DataTransfer/WebSocket.h` | 按协议选择 TCP、UDP、串口或可选 WebSocket；前者按字节流或数据报工作，WebSocket 按完整消息工作。 | [常规传输](../examples/example_datatransfer.cpp) · [WebSocket](../examples/example_websocket.cpp) · [详细指南](../example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
+| DataTransfer | `DataTransfer/CommunicationFactory.h`、`DataTransfer/WebSocket.h` | 按协议选择 TCP、UDP、串口或 WebSocket；前者按字节流或数据报工作，WebSocket 按完整消息工作。 | [常规传输](../examples/example_datatransfer.cpp) · [WebSocket](../examples/example_websocket.cpp) · [详细指南](../example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
 | Memory | `MemoryManagement/lsx_memory.h` | 先按字节流、固定块或可变长消息选择 Buffer、Pipe 或 Queue；设置容量并处理空、满和超时。共享内存需约定布局和同步；Linux 只有创建进程负责删除共享段，所有者 Detach 后应先 Destroy 再复用对象。 | [代码](../examples/example_memory.cpp) |
 | LockManager | `LockManager/LockGuard.h`、`LockManager/Condition.h` | 用作用域控制锁的生命周期；多锁用 MultiLockGuard，条件等待推荐使用谓词；否则需用循环反复检查条件。不要把耗时 I/O 或未知回调放在持锁区内。 | [代码](../examples/example_lock.cpp) |
 | Logger | `Logger/Logger.h` | 配置级别、控制台或文件输出；通过 `LSX_LOG_*` 宏记录；退出前按应用需要刷新。为轮转目录预留权限和空间。 | [代码](../examples/example_logger.cpp) |
@@ -72,4 +72,4 @@ cmake --build build/guide --target example_timer lsx_tests -j 2
 
 ## English quick reference
 
-Link `lsx_static` or `lsx_shared` from the library CMake build, then pick a runnable example from the table above. Default builds cover the 18 modules; WebSocket is an opt-in DataTransfer feature. For WebSocket configure with `-DENABLE_WEBSOCKET=ON`, use Boost 1.74+ headers, and start with [the echo example](../examples/example_websocket.cpp). For platform, ABI and packaging notes see [the release notes](../RELEASE.md).
+Link `lsx_static` or `lsx_shared` from the library CMake build, then pick a runnable example from the table above. Default builds cover the 18 modules; WebSocket is part of DataTransfer and built into liblsx. Start with [the echo example](../examples/example_websocket.cpp). WebSocket does not require any third-party headers or libraries. For platform, ABI and packaging notes see [the release notes](../RELEASE.md).

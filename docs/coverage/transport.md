@@ -1,14 +1,14 @@
 # DataTransfer 功能验证清单
 
-先看 [使用说明](../../example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)；这里记录每个功能在哪里使用、如何验证、哪些结果依赖环境。WebSocket 是同一模块的**可选消息接口**，不使用字节流工厂。
+先看 [使用说明](../../example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)；这里记录每个功能在哪里使用、如何验证、哪些结果依赖环境。WebSocket 是同一模块的**内置消息接口**，不使用字节流工厂。
 
 ## 运行入口
 
-以下命令用于 Linux 单配置构建。WebSocket 需要 Boost 1.74+ 头文件；不启用时，去掉对应选项、目标和测试名。
+以下命令用于 Linux 单配置构建。WebSocket 只需要 C++17 和操作系统原生接口，链接 liblsx 即可。
 
 ```sh
-cmake -S . -B build/transport -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON -DENABLE_WEBSOCKET=ON
-cmake --build build/transport --parallel 2 --target lsx_tests lsx_websocket_tests example_datatransfer example_websocket
+cmake -S . -B build/transport -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
+cmake --build build/transport --parallel 2 --target lsx_tests example_datatransfer example_websocket
 # 仅本地回环和伪终端：排除主动发送广播/组播的两项
 (cd build/transport && ctest --output-on-failure \
   -R '^(lsx_(Tcp|Udp|Factory)[.]|lsx_websocket_tests$|example_(datatransfer|websocket)$)' \
@@ -40,9 +40,9 @@ cmake --build build/transport --parallel 2 --target lsx_tests lsx_websocket_test
 ./example_datatransfer --group-send
 ```
 
-## 可选 WebSocket
+## WebSocket
 
-测试源：[test_websocket.cpp](../../tests/test_websocket.cpp)。CTest 项 `lsx_websocket_tests` 运行以下 `WebSocket.*` 用例；旧头文件与命名空间别名用编译期断言校验。
+测试源：[test_websocket.cpp](../../tests/test_websocket.cpp)。CTest 项 `lsx_websocket_tests` 调用 `lsx_tests test_websocket.cpp` 运行以下 `WebSocket.*` 用例；旧头文件与命名空间别名用编译期断言校验。
 
 | 功能 | 示例中的操作 | 自动断言 |
 |---|---|---|
@@ -51,5 +51,7 @@ cmake --build build/transport --parallel 2 --target lsx_tests lsx_websocket_test
 | 路径与来源策略 | 监听端和客户端指定目标、Origin | `PathAndOriginPolicy`：路径不匹配、来源不匹配、正常接受 |
 | 消息上限、UTF-8 与超时后行为 | 本地超长发送报错，连接仍可收发 | `EnforcesMessageLimitAndRejectsInvalidLocalText`、`ReceiveDeadlineClosesSession`：边界、对端超限、会话超时关闭 |
 | 握手时连接提前断开 | 正常路径见回显示例 | `HandshakeEofIsIo`：无 HTTP 字节的对端退出归类为 Io 而非 Protocol |
+| 消息长度编码变化 | 代码中直接比较原始字节 | `PayloadLengthTransitions`：两端回环检查 0、1、125、126、127、65535、65536 字节数据 |
+| 会话生命周期、连续消息、监听端主动关闭 | 已建立的会话可独立于监听端存在 | `SessionOutlivesListenerAndServerInitiatesClose`：关闭监听、移动会话、连续收取文本/二进制/文本、服务端发起关闭 |
 
 未由这些用例证明的项目：系统 DNS 的最坏耗时、生产网络丢包下的吞吐、跨平台实机表现及真实浏览器互通。原生接口仅明文 `ws://`，TLS 终止、认证和访问控制由部署环境负责。

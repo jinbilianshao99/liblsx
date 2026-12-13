@@ -5,7 +5,7 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.8.4**。WebSocket 是 DataTransfer 的可选功能，仍默认关闭。各平台注册的测试以构建目录中的 CTest 清单为准。
+特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.8.4（unified 单库版）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
 
 > **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.8.4 正式版与 v0.8.3 和两个候选包不兼容。见[升级说明](RELEASE.md)及[验证记录](docs/VALIDATION.md)。
 
@@ -47,7 +47,7 @@ cmake --build build/quickstart --config Release --parallel 2
 - **多协议支持**：
   - **网络协议**：UDP（客户端/服务器/广播/多播）、TCP（客户端/服务器）。
   - **串口通信**：跨平台串口读写（POSIX 下由 VTIME 提供读取等待，不承诺通用毫秒级超时）。
-  - **WebSocket（可选）**：客户端和监听端、文本／二进制消息、限长与超时。通过 `ENABLE_WEBSOCKET=ON` 启用，链接独立库 `liblsx_websocket`，支持 `ws://`，不实现原生 TLS。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
+  - **WebSocket**：客户端和监听端、文本／二进制消息、限长与超时。直接链接 `liblsx`，支持 `ws://`，不实现原生 TLS。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
 - **并发与收包**：TCP 与 UDP 分开协调收发。UDP 新代码可用 `receiveDatagram` 判断报文是否完整；WebSocket 每个对象同一时间只允许一个调用者。
 - **工厂模式创建实例**：通过 `CommunicationFactory` 快速创建各类通信实例。
 
@@ -164,7 +164,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 ./build/examples/x86/bin/lsx_tests test_channel.cpp
 ```
 
-其他模块的公共头文件、调用顺序、错误处理和完整示例见 [模块使用手册](docs/MODULES.md)。WebSocket 独立启用，不复用 TCP 字节流接口；见 [WebSocket 使用指南](docs/WebSocket.md)。
+其他模块的公共头文件、调用顺序、错误处理和完整示例见 [模块使用手册](docs/MODULES.md)。WebSocket 与 TCP 同库，按完整消息收发，不复用 TCP 字节流接口；见 [WebSocket 使用指南](docs/WebSocket.md)。
 
 ## 模块文档
 
@@ -174,7 +174,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 | 模块          | 功能说明                              | 详细文档链接                                                                       |
 |---------------|---------------------------------------|------------------------------------------------------------------------------|
 | **Thread** | 线程管理与任务调度 | [Thread 模块使用指南](example/Thread/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Thread%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
-| **DataTransfer** | TCP、UDP、串口、可选 WebSocket | [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
+| **DataTransfer** | TCP、UDP、串口、WebSocket | [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
 | **Memory** | 内存管理与数据结构 | [Memory 模块使用指南](example/MemoryManagement/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Memory%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **LockManager** | RAII 锁管理与并发原语 | [LockManager 模块使用指南](example/LockManager/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20LockManager%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **Logger** | 轻量级多功能日志系统 | [Logger 模块使用指南](example/Logger/LSX_LIB%E5%B7%A5%E5%85%B7%E5%BA%93Logger%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
@@ -196,7 +196,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 ## 项目状态与贡献
 
 - **当前版本**：v0.8.4
-- **模块数**：18 个；WebSocket 为 DataTransfer 可选功能，另附 HTTP／JSON／SQLite 等组件
+- **模块数**：18 个；WebSocket 为 DataTransfer 内置功能，另附 HTTP／JSON／SQLite 等组件
 - **测试覆盖**：功能入口与限制见 [示例功能验证说明](examples/README.md)，平台不可用项不计为通过。
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
 
@@ -210,16 +210,16 @@ make -j
 # 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.4（核心 SONAME 提升为 liblsx.so.2）
 ```
 
-### 启用 WebSocket（可选）
+### 验证内置 WebSocket
 
 ```bash
-cmake -S . -B build/ws -DENABLE_WEBSOCKET=ON -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
-cmake --build build/ws --target lsx_websocket_tests example_websocket -j 2
+cmake -S . -B build/ws -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
+cmake --build build/ws --target lsx_tests example_websocket -j 2
 (cd build/ws && ctest --output-on-failure -R '^(lsx_websocket_tests|example_websocket)$')
 ```
 
-需要 Boost 1.74+ 头文件；独立产出 `liblsx_websocket`，不额外链接 Boost 动态库。默认构建仍不需要 Boost。
-一键构建可用 `./build_all.sh -p x86 --websocket --examples -j2`。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
+示例和测试开关只生成验证程序，不影响库的功能。安装后只需链接 `lsx::static` 或 `lsx::shared`，两者都含 WebSocket；`lsx_websocket_tests` 是 CTest 测试名，不是独立的库或可执行目标。Windows 的系统库由 CMake 目标自动处理。
+一键构建可用 `./build_all.sh -p x86 --examples -j2`。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
 
 ### 交叉编译（x86 / arm32 / arm64）
 编译器选择已交给标准 toolchain 文件（`toolchains/*.cmake`），不再硬编码路径：
@@ -254,7 +254,7 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 ## 测试
 
-库根目录 tests/ 内置深度测试套件，覆盖 18 个模块；启用 WebSocket 后追加独立专项。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
+库根目录 tests/ 内置深度测试套件，覆盖 18 个模块；WebSocket 专项也由 `lsx_tests` 运行。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
 
     mkdir -p build && cd build
     cmake .. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both -DENABLE_TESTS=ON
@@ -285,7 +285,7 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 | [test_interfaces.cpp](tests/test_interfaces.cpp) / [test_gapfill.cpp](tests/test_gapfill.cpp) | 头文件自包含/接口回归/补盲 |
 | [test_review_fixes.cpp](tests/test_review_fixes.cpp) | 已修复问题的回归验证 |
 | [test_channel.cpp](tests/test_channel.cpp) | 容量/超时/关闭排空/多生产者多消费者 |
-| [test_websocket.cpp](tests/test_websocket.cpp)（可选） | 回环、消息上限、Origin/路径校验、关闭和超时 |
+| [test_websocket.cpp](tests/test_websocket.cpp) | 回环、消息上限、Origin/路径校验、关闭和超时 |
 
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
@@ -293,16 +293,18 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 ### v0.8.4（正式版）
 
-- 修订 UDP 截断、I²C 事务完成计数、gzip 多成员和日志轮转；同步资源所有权、订阅退订、定时状态与协议回调重入约定。
-- 核心动态库 SONAME 为 `liblsx.so.2`，WebSocket 扩展为 `liblsx_websocket.so.1`。沿用原说明目录，详见[整改对照](docs/REMEDIATION.md)。
+- unified 修订：沿用无 Boost 的 C++17 原生套接字实现，WebSocket 直接编入 liblsx；保留 DataTransfer 公开接口和兼容头，移除原扩展库及开关。请在新的构建目录中重新生成，避免误用原先的缓存和 SDK。
 
-- WebSocket 并入 DataTransfer，保留旧源码入口，并用独立扩展库避免动态库变体冲突。
+- 修订 UDP 截断、I²C 事务完成计数、gzip 多成员和日志轮转；同步资源所有权、订阅退订、定时状态与协议回调重入约定。
+- 统一动态库 SONAME 为 `liblsx.so.2`。沿用原说明目录，详见[整改对照](docs/REMEDIATION.md)。
+
+- WebSocket 并入 DataTransfer，保留旧源码入口，应用仅需链接 liblsx。
 - 修订 TCP／UDP 超时、连接和空报文处理；修订线程、定时器、EventBus、IPC 和共享内存的生命周期边界。
 - 加固打包隔离，拆分 WebSocket 专项，补充示例功能核对和平台验收说明。修复同型 `Result<T,T>` 和长度帧末尾转义的边界行为。
 
-### v0.8.3
+### v0.8.3（历史记录，不适用于当前构建）
 
-- 新增可选 WebSocket 客户端与监听端，提供独立消息接口和 Boost.Beast 后端，不改动原有 DataTransfer API。
+- 新增可选 WebSocket 客户端与监听端，提供独立消息接口和当时的 Boost.Beast 后端（已在 v0.8.4 noboost 中移除），不改动原有 DataTransfer API。
 - 新增完整模块导航、WebSocket 使用指南、回显示例、5 项专项测试和 Linux 发布打包入口。
 - 默认构建继续关闭 WebSocket；启用后支持明文 `ws://`，不包含原生 TLS。发布包、验证范围及旧系统兼容说明见 [RELEASE.md](RELEASE.md)。
 

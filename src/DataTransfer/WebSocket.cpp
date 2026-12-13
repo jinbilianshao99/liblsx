@@ -1,72 +1,53 @@
-#include "DataTransfer/WebSocket.h"
-
-#include <boost/asio.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/http.hpp>
-#include <boost/beast/websocket.hpp>
-#include <boost/version.hpp>
-
-#include <algorithm>
-#include <utility>
-
-#if BOOST_VERSION < 107400
-#error "liblsx WebSocket requires Boost 1.74 or newer"
-#endif
+#include "WebSocketUpgrade.h"
 
 namespace LSX_LIB::DataTransfer::WebSocket {
 namespace {
-namespace net = boost::asio;
-namespace beast = boost::beast;
-namespace http = beast::http;
-namespace ws = beast::websocket;
-using tcp = net::ip::tcp;
-using Ec = boost::system::error_code;
-using Clock = std::chrono::steady_clock;
-using LSX_LIB::Result::Err;
-using LSX_LIB::Result::Ok;
-
-constexpr std::size_t headerLimit = 8192;
 constexpr std::size_t hardMessageLimit = 64 * 1024 * 1024;
-
-auto failure(ErrorCode code, std::string detail) {
-    return Err(Error{code, std::move(detail)});
-}
-
-auto failure(const Ec& e, ErrorCode fallback = ErrorCode::Io) {
-    auto code = fallback;
-    if (e == net::error::timed_out) code = ErrorCode::Timeout;
-    else if (e == ws::error::upgrade_declined) code = ErrorCode::Rejected;
-    else if (e == ws::error::message_too_big) code = ErrorCode::MessageTooLarge;
-    else if (e == ws::condition::protocol_violation || e == ws::condition::handshake_failed)
-        code = ErrorCode::Protocol;
-    else if (e.category() == http::make_error_code(http::error::bad_method).category() &&
-             e != http::error::end_of_stream && e != http::error::partial_message)
-        code = ErrorCode::Protocol;
-    return failure(code, e.message());
-}
 
 bool validOptions(const Options& o) {
     return o.timeout.count() > 0 && o.timeout <= std::chrono::hours(24) &&
            o.maxMessageBytes > 0 && o.maxMessageBytes <= hardMessageLimit;
 }
 
-bool visibleAscii(std::string_view s) {
-    return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c > 32 && c < 127; });
+// Unbracketed addresses at the API boundary. Numeric IPv6 scope identifiers
+// are resolved by getaddrinfo, not appended to the socket address by hand.
+bool numericAddress(const std::string& address) {
+    if (address.empty() || address.size() > 253 || !visibleAscii(address)) return false;
+    in_addr v4{};
+    if (::inet_pton(AF_INET, address.c_str(), &v4) == 1) return true;
+    in6_addr v6{};
+    const auto scope = address.find('%');
+    return (scope == address.npos || scope + 1 < address.size()) &&
+           ::inet_pton(AF_INET6, address.substr(0, scope).c_str(), &v6) == 1;
 }
 
-bool validTarget(std::string_view s) {
-    return !s.empty() && s.size() <= 4096 && s.front() == '/' &&
-           s.find('#') == s.npos && visibleAscii(s);
+bool validHost(const std::string& host) {
+    if (host.empty() || host.size() > 253 || host.find_first_of("/?#@[]\\") != host.npos ||
+        !visibleAscii(host)) return false;
+    return host.find(':') == host.npos || numericAddress(host);
 }
 
-bool validHost(std::string_view s) {
-    if (s.empty() || s.size() > 253 || s.find_first_of("/?#@[]\\") != s.npos ||
-        !visibleAscii(s)) return false;
-    if (s.find(':') == s.npos) return true;
-    Ec ec;
-    net::ip::make_address_v6(std::string(s), ec);
-    return !ec;
-}
+struct AddressList {
+    addrinfo* first = nullptr;
+    AddressList() = default;
+    AddressList(const AddressList&) = delete;
+    AddressList& operator=(const AddressList&) = delete;
+    ~AddressList() { if (first) ::freeaddrinfo(first); }
+
+    Result<void> resolve(const std::string& host, std::uint16_t port, bool numeric) {
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        hints.ai_flags = AI_NUMERICSERV | (numeric ? AI_NUMERICHOST : 0);
+        const auto service = std::to_string(port);
+        const auto rc = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &first);
+        if (rc != 0 || !first)
+            return failure(numeric ? ErrorCode::InvalidArgument : ErrorCode::Io,
+                           "address resolution failed (" + std::to_string(rc) + ")");
+        return {};
+    }
+};
 
 bool validUtf8(std::string_view s) {
     unsigned pending = 0;
@@ -97,53 +78,201 @@ bool validUtf8(std::string_view s) {
     return pending == 0;
 }
 
-// Run exactly one operation locally. Drain both completions before returning so
-// captured buffers remain alive even when the deadline cancels the operation.
-template<class Start, class Cancel>
-Ec run(net::io_context& io, Clock::time_point deadline, Start start, Cancel cancel) {
-    if (Clock::now() >= deadline) return net::error::timed_out;
-    net::steady_timer timer(io);
-    timer.expires_at(deadline);
-    Ec result;
-    bool complete = false;
-    bool expired = false;
-    io.restart();
-    start([&](Ec e, auto&&...) {
-        result = e;
-        complete = true;
-        timer.cancel();
-    });
-    timer.async_wait([&](Ec e) {
-        if (!e && !complete) {
-            expired = true;
-            cancel();
-        }
-    });
-    io.run();
-    return expired ? Ec(net::error::timed_out) : result;
+enum Opcode : Byte { Continuation = 0, Text = 1, Binary = 2, Close = 8, Ping = 9, Pong = 10 };
+
+bool validCloseStatus(std::uint16_t code) {
+    return (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) ||
+           (code >= 3000 && code <= 4999);
 }
 
-void closeSocket(tcp::socket& socket) noexcept {
-    Ec ignored;
-    socket.close(ignored);
+struct Frame {
+    Byte opcode = 0;
+    bool final = true;
+    std::uint64_t size = 0;
+    std::array<Byte, 4> mask{};
+};
+
+// Only data frames may use extended lengths or be fragmented. Keep lengths
+// in 64 bits until after the per-message limit check, including on ARM32.
+Result<Frame> readFrameHeader(Wire& wire, bool client, Deadline end) {
+    Byte first[2];
+    auto r = wire.readExact(first, sizeof(first), end);
+    if (r.isErr()) return Err(std::move(r).error());
+
+    Frame frame;
+    frame.opcode = first[0] & 0x0f;
+    frame.final = (first[0] & 0x80) != 0;
+    frame.size = first[1] & 0x7f;
+    const bool masked = (first[1] & 0x80) != 0;
+    if (masked == client || (first[0] & 0x70) ||
+        (frame.opcode > Binary && frame.opcode < Close) || frame.opcode > Pong ||
+        (frame.opcode >= Close && (!frame.final || frame.size > 125)))
+        return failure(ErrorCode::Protocol, "invalid WebSocket frame header");
+    if (frame.size >= 126) {
+        const unsigned count = frame.size == 126 ? 2 : 8;
+        Byte bytes[8];
+        r = wire.readExact(bytes, count, end);
+        if (r.isErr()) return Err(std::move(r).error());
+        frame.size = 0;
+        for (unsigned i = 0; i < count; ++i) frame.size = (frame.size << 8) | bytes[i];
+        if ((count == 2 && frame.size < 126) ||
+            (count == 8 && (frame.size <= 65535 || (bytes[0] & 0x80))))
+            return failure(ErrorCode::Protocol, "invalid WebSocket payload length");
+    }
+    if (masked) {
+        r = wire.readExact(frame.mask.data(), frame.mask.size(), end);
+        if (r.isErr()) return Err(std::move(r).error());
+    }
+    return Ok(frame);
 }
+
+Result<void> appendFrame(Wire& wire, bool client, const Frame& frame, std::string& out, Deadline end) {
+    // Only grow storage as bytes arrive. A short read need not reserve the
+    // entire configured maximum for a frame that has not been received yet.
+    const auto size = static_cast<std::size_t>(frame.size);
+    for (std::size_t pos = 0; pos < size; ) {
+        const auto count = std::min<std::size_t>(size - pos, 16384);
+        const auto start = out.size();
+        out.resize(start + count);
+        auto* dst = reinterpret_cast<Byte*>(out.data() + start);
+        auto r = wire.readExact(dst, count, end);
+        if (r.isErr()) return r;
+        if (!client) {
+            for (std::size_t i = 0; i < count; ++i)
+                dst[i] ^= frame.mask[(pos + i) % 4];
+        }
+        pos += count;
+    }
+    return {};
+}
+
+Result<void> writeFrame(Socket& socket, bool client, Byte opcode, std::string_view data, Deadline end) {
+    // The public API sends a single complete message. Large client writes
+    // mask bounded slices; don't duplicate the caller's entire buffer.
+    std::array<Byte, 4096> packet;
+    packet[0] = 0x80 | opcode;
+    packet[1] = client ? 0x80 : 0;
+    std::size_t n = 2;
+    const auto size = static_cast<std::uint64_t>(data.size());
+    if (size < 126) {
+        packet[1] |= static_cast<Byte>(size);
+    } else {
+        const unsigned count = size <= 65535 ? 2 : 8;
+        packet[1] |= count == 2 ? 126 : 127;
+        for (unsigned k = count; k > 0; --k)
+            packet[n++] = static_cast<Byte>(size >> (8 * (k - 1)));
+    }
+    if (!client) {
+        if (data.size() <= packet.size() - n) {
+            if (!data.empty()) std::memcpy(packet.data() + n, data.data(), data.size());
+            return socket.writeAll(packet.data(), n + data.size(), end);
+        }
+        auto r = socket.writeAll(packet.data(), n, end);
+        if (r.isErr()) return r;
+        return socket.writeAll(data.data(), data.size(), end);
+    }
+    std::array<Byte, 4> mask;
+    if (!randomBytes(mask.data(), mask.size()))
+        return failure(ErrorCode::Io, "OS random source unavailable");
+    std::memcpy(packet.data() + n, mask.data(), mask.size());
+    n += mask.size();
+    std::size_t offset = 0;
+    do {
+        const auto count = std::min(packet.size() - n, data.size() - offset);
+        for (std::size_t i = 0; i < count; ++i)
+            packet[n + i] = static_cast<Byte>(data[offset + i]) ^ mask[(offset + i) % 4];
+        auto r = socket.writeAll(packet.data(), n + count, end);
+        if (r.isErr()) return r;
+        n = 0;
+        offset += count;
+    } while (offset < data.size());
+    return {};
+}
+
+// Discard a partially processed stream on any failed I/O, including an
+// exception while assembling the message. Local precondition errors are
+// checked before constructing this guard and leave the session usable.
+struct AbortUnlessComplete {
+    Socket& socket;
+    bool complete = false;
+    ~AbortUnlessComplete() { if (!complete) socket.reset(); }
+};
 } // namespace
 
 struct Session::Impl {
-    net::io_context io;
-    ws::stream<tcp::socket, false> stream{io};
+    Wire wire;
     Options options;
+    bool client;
+    explicit Impl(Options o, bool isClient) : options(o), client(isClient) {}
 
-    explicit Impl(Options o) : options(o) { stream.read_message_max(o.maxMessageBytes); }
-    void abort() noexcept { closeSocket(stream.next_layer()); }
+    Result<Message> readMessage(Deadline end, bool closing) {
+        const auto fail = [&](std::uint16_t code, Error error) -> Result<Message> {
+            if (!closing) {
+                const char status[] = {static_cast<char>(code >> 8), static_cast<char>(code & 255)};
+                // A failed close must not obscure the original diagnostic.
+                (void)writeFrame(wire.socket, client, Close, {status, 2}, end);
+            }
+            return Err(std::move(error));
+        };
 
-    template<class Start>
-    Ec perform(Clock::time_point deadline, Start start) {
-        return run(io, deadline, std::move(start), [this] { abort(); });
-    }
-    template<class Start>
-    Ec perform(Start start) {
-        return perform(Clock::now() + options.timeout, std::move(start));
+        Message message{MessageType::Binary, {}, 0};
+        bool fragmented = false;
+        for (;;) {
+            auto header = readFrameHeader(wire, client, end);
+            if (header.isErr()) {
+                if (header.error().code == ErrorCode::Protocol)
+                    return fail(1002, std::move(header).error());
+                return Err(std::move(header).error());
+            }
+            const auto& frame = header.value();
+            if (frame.opcode >= Close) {
+                std::string control;
+                auto r = appendFrame(wire, client, frame, control, end);
+                if (r.isErr()) return Err(std::move(r).error());
+                if (frame.opcode == Ping) {
+                    r = writeFrame(wire.socket, client, Pong, control, end);
+                    if (r.isErr()) return Err(std::move(r).error());
+                    continue;
+                }
+                if (frame.opcode == Pong) continue;
+
+                std::uint16_t code = 0;
+                if (!control.empty()) {
+                    if (control.size() == 1)
+                        return fail(1002, {ErrorCode::Protocol, "incomplete close status"});
+                    code = static_cast<std::uint16_t>((static_cast<Byte>(control[0]) << 8) |
+                                                     static_cast<Byte>(control[1]));
+                    if (!validCloseStatus(code))
+                        return fail(1002, {ErrorCode::Protocol, "invalid close status"});
+                    if (!validUtf8(std::string_view(control).substr(2)))
+                        return fail(1007, {ErrorCode::Protocol, "invalid UTF-8 close reason"});
+                }
+                if (!closing) {
+                    r = writeFrame(wire.socket, client, Close, control, end);
+                    if (r.isErr()) return Err(std::move(r).error());
+                }
+                if (code) control.erase(0, 2);
+                return Ok(Message{MessageType::Closed, std::move(control), code});
+            }
+
+            if ((frame.opcode == Continuation) != fragmented)
+                return fail(1002, {ErrorCode::Protocol, "unexpected WebSocket fragment"});
+            if (frame.size > options.maxMessageBytes - message.payload.size())
+                return fail(1009, {ErrorCode::MessageTooLarge, "incoming message exceeds limit"});
+            if (!fragmented)
+                message.type = frame.opcode == Text ? MessageType::Text : MessageType::Binary;
+            auto r = appendFrame(wire, client, frame, message.payload, end);
+            if (r.isErr()) return Err(std::move(r).error());
+            fragmented = !frame.final;
+            if (fragmented) continue;
+            // A valid UTF-8 sequence may straddle multiple fragments.
+            if (message.type == MessageType::Text && !validUtf8(message.payload))
+                return fail(1007, {ErrorCode::Protocol, "invalid UTF-8 text"});
+            if (Clock::now() >= end) return timedOut();
+            if (!closing) return Ok(std::move(message));
+            // Ignore messages already in flight while waiting for the peer's close.
+            message.payload.clear();
+        }
     }
 };
 
@@ -153,57 +282,33 @@ Session& Session::operator=(Session&&) noexcept = default;
 Session::~Session() = default;
 
 Result<Session> Session::connect(const ClientOptions& o) {
+    if (!networkReady()) return failure(ErrorCode::Io, "socket subsystem unavailable");
     if (!validOptions(o.session) || !validHost(o.host) || !o.port || !validTarget(o.target) ||
         o.origin.size() > 4096 || !visibleAscii(o.origin) ||
-        (!o.connectAddress.empty() && !validHost(o.connectAddress)))
+        (!o.connectAddress.empty() && !numericAddress(o.connectAddress)))
         return failure(ErrorCode::InvalidArgument, "invalid WebSocket client options");
 
-    auto impl = std::make_unique<Impl>(o.session);
-    const auto deadline = Clock::now() + o.session.timeout;
-    const auto service = std::to_string(o.port);
-    // async_resolve starts a worker owned by the io_context. Never start one
-    // per Session, including on the common numeric-address path.
-    Ec ec;
-    auto& socket = impl->stream.next_layer();
-    const auto route = net::ip::make_address(o.connectAddress.empty() ? o.host : o.connectAddress, ec);
-    if (!ec) {
-        const tcp::endpoint endpoint(route, o.port);
-        ec = impl->perform(deadline, [&](auto done) {
-            socket.async_connect(endpoint, std::move(done));
-        });
-    } else {
-        if (!o.connectAddress.empty())
-            return failure(ErrorCode::InvalidArgument, "connectAddress must be a numeric IP");
-        // getaddrinfo is synchronous: a slow system resolver can exceed the
-        // deadline. A pre-resolved connectAddress avoids that platform limit.
-        tcp::resolver resolver(impl->io);
-        const auto addresses = resolver.resolve(o.host, service, ec);
-        if (Clock::now() >= deadline) return failure(net::error::timed_out);
-        if (ec) return failure(ec);
-        ec = impl->perform(deadline, [&](auto done) {
-            net::async_connect(socket, addresses, std::move(done));
-        });
-    }
-    if (ec) return failure(ec);
+    const auto end = Clock::now() + o.session.timeout;
+    AddressList addresses;
+    const auto& route = o.connectAddress.empty() ? o.host : o.connectAddress;
+    // The synchronous system resolver cannot be interrupted. A numeric route
+    // selects AI_NUMERICHOST (no DNS) while preserving the HTTP Host header.
+    auto r = addresses.resolve(route, o.port, numericAddress(route));
+    if (Clock::now() >= end) return timedOut();
+    if (r.isErr()) return Err(std::move(r).error());
 
-    const auto host = (o.host.find(':') == std::string::npos ? o.host : "[" + o.host + "]") +
-                      ":" + service;
-    if (!o.origin.empty()) {
-        impl->stream.set_option(ws::stream_base::decorator(
-            [origin = o.origin](ws::request_type& request) {
-                request.set(http::field::origin, origin);
-            }));
+    auto impl = std::make_unique<Impl>(o.session, true);
+    for (auto* addr = addresses.first; addr; addr = addr->ai_next) {
+        r = impl->wire.socket.connectTo(*addr, end);
+        if (r.isOk() || Clock::now() >= end) break;
     }
-    ec = impl->perform(deadline, [&](auto done) {
-        impl->stream.async_handshake(host, o.target, std::move(done));
-    });
-    if (ec) return failure(ec);
+    if (r.isErr()) return Err(std::move(r).error());
+    r = clientUpgrade(impl->wire, o, end);
+    if (r.isErr()) return Err(std::move(r).error());
     return Ok(Session(std::move(impl)));
 }
 
-bool Session::isOpen() const noexcept {
-    return impl_ && impl_->stream.next_layer().is_open() && impl_->stream.is_open();
-}
+bool Session::isOpen() const noexcept { return impl_ && impl_->wire.socket.open(); }
 
 Result<void> Session::send(std::string_view bytes, bool text) {
     if (!isOpen()) return failure(ErrorCode::NotOpen, "WebSocket session is closed");
@@ -211,15 +316,12 @@ Result<void> Session::send(std::string_view bytes, bool text) {
         return failure(ErrorCode::MessageTooLarge, "outgoing message exceeds the configured limit");
     if (text && !validUtf8(bytes))
         return failure(ErrorCode::InvalidArgument, "text must be valid UTF-8");
-    impl_->stream.text(text);
-    auto ec = impl_->perform([&](auto done) {
-        impl_->stream.async_write(net::buffer(bytes.data(), bytes.size()), std::move(done));
-    });
-    if (ec) {
-        impl_->abort();
-        return failure(ec);
-    }
-    return {};
+    auto& socket = impl_->wire.socket;
+    AbortUnlessComplete guard{socket};
+    auto r = writeFrame(socket, impl_->client, text ? Text : Binary, bytes,
+                        Clock::now() + impl_->options.timeout);
+    guard.complete = r.isOk();
+    return r;
 }
 
 Result<void> Session::sendText(std::string_view text) { return send(text, true); }
@@ -227,43 +329,28 @@ Result<void> Session::sendBinary(std::string_view bytes) { return send(bytes, fa
 
 Result<Message> Session::receive() {
     if (!isOpen()) return failure(ErrorCode::NotOpen, "WebSocket session is closed");
-    beast::flat_buffer buffer;
-    auto ec = impl_->perform([&](auto done) {
-        impl_->stream.async_read(buffer, std::move(done));
-    });
-    if (ec == ws::error::closed) {
-        const auto reason = impl_->stream.reason();
-        impl_->abort();
-        return Ok(Message{MessageType::Closed, std::string(reason.reason.data(), reason.reason.size()),
-                          static_cast<std::uint16_t>(reason.code)});
-    }
-    if (ec) {
-        impl_->abort();
-        return failure(ec);
-    }
-    return Ok(Message{impl_->stream.got_text() ? MessageType::Text : MessageType::Binary,
-                      beast::buffers_to_string(buffer.data()), 0});
+    AbortUnlessComplete guard{impl_->wire.socket};
+    auto r = impl_->readMessage(Clock::now() + impl_->options.timeout, false);
+    guard.complete = r.isOk() && r.value().type != MessageType::Closed;
+    return r;
 }
 
 Result<void> Session::close() {
-    if (!isOpen()) {
-        if (impl_) impl_->abort();
-        return {};
-    }
-    auto ec = impl_->perform([&](auto done) {
-        impl_->stream.async_close(ws::close_code::normal, std::move(done));
-    });
-    impl_->abort();
-    if (ec && ec != ws::error::closed) return failure(ec);
+    if (!isOpen()) return {};
+    auto& socket = impl_->wire.socket;
+    AbortUnlessComplete guard{socket};
+    const auto end = Clock::now() + impl_->options.timeout;
+    auto r = writeFrame(socket, impl_->client, Close, {"\x03\xe8", 2}, end); // normal, 1000
+    if (r.isErr()) return r;
+    auto peer = impl_->readMessage(end, true);
+    if (peer.isErr()) return Err(std::move(peer).error());
     return {};
 }
 
 struct Listener::Impl {
-    net::io_context io;
-    tcp::acceptor acceptor{io};
+    Socket socket;
     ServerOptions options;
     std::uint16_t port = 0;
-
     explicit Impl(ServerOptions o) : options(std::move(o)) {}
 };
 
@@ -273,82 +360,35 @@ Listener& Listener::operator=(Listener&&) noexcept = default;
 Listener::~Listener() = default;
 
 Result<Listener> Listener::listen(const ServerOptions& o) {
-    if (!validOptions(o.session) || !validTarget(o.target) ||
+    if (!networkReady()) return failure(ErrorCode::Io, "socket subsystem unavailable");
+    if (!validOptions(o.session) || !validTarget(o.target) || !numericAddress(o.address) ||
         o.allowedOrigin.size() > 4096 || !visibleAscii(o.allowedOrigin))
         return failure(ErrorCode::InvalidArgument, "invalid WebSocket server options");
-    Ec ec;
-    const auto address = net::ip::make_address(o.address, ec);
-    if (ec) return failure(ec, ErrorCode::InvalidArgument);
+    AddressList addresses;
+    auto r = addresses.resolve(o.address, o.port, true);
+    if (r.isErr()) return Err(std::move(r).error());
     auto impl = std::make_unique<Impl>(o);
-    const tcp::endpoint endpoint(address, o.port);
-    impl->acceptor.open(endpoint.protocol(), ec);
-    if (!ec) impl->acceptor.bind(endpoint, ec);
-    if (!ec) impl->acceptor.listen(net::socket_base::max_listen_connections, ec);
-    if (!ec) impl->port = impl->acceptor.local_endpoint(ec).port();
-    if (ec) return failure(ec);
+    r = impl->socket.listenOn(*addresses.first, impl->port);
+    if (r.isErr()) return Err(std::move(r).error());
     return Ok(Listener(std::move(impl)));
 }
 
 std::uint16_t Listener::port() const noexcept {
-    return impl_ && impl_->acceptor.is_open() ? impl_->port : 0;
+    return impl_ && impl_->socket.open() ? impl_->port : 0;
 }
 
 Result<Session> Listener::accept() {
     if (!port()) return failure(ErrorCode::NotOpen, "WebSocket listener is closed");
     const auto& options = impl_->options;
-    auto peer = std::make_unique<Session::Impl>(options.session);
-    const auto deadline = Clock::now() + options.session.timeout;
-    auto ec = run(impl_->io, deadline, [&](auto done) {
-        impl_->acceptor.async_accept(peer->stream.next_layer(), std::move(done));
-    }, [&] {
-        Ec ignored;
-        impl_->acceptor.cancel(ignored);
-    });
-    if (ec) return failure(ec);
-
-    beast::flat_buffer buffer(headerLimit);
-    http::request_parser<http::empty_body> parser;
-    parser.header_limit(headerLimit);
-    parser.body_limit(0);
-    ec = peer->perform(deadline, [&](auto done) {
-        http::async_read_header(peer->stream.next_layer(), buffer, parser, std::move(done));
-    });
-    if (ec) return failure(ec);
-
-    const auto& request = parser.get();
-    auto status = http::status::switching_protocols;
-    if (buffer.size() || !parser.is_done() || !ws::is_upgrade(request))
-        status = http::status::bad_request;
-    else if (request.target() != options.target)
-        status = http::status::not_found;
-    else if (!options.allowedOrigin.empty() &&
-             (request.count(http::field::origin) != 1 ||
-              request[http::field::origin] != options.allowedOrigin))
-        status = http::status::forbidden;
-
-    if (status != http::status::switching_protocols) {
-        http::response<http::empty_body> response{status, request.version()};
-        response.keep_alive(false);
-        response.content_length(0);
-        ec = peer->perform(deadline, [&](auto done) {
-            http::async_write(peer->stream.next_layer(), response, std::move(done));
-        });
-        if (ec) return failure(ec);
-        return failure(ErrorCode::Rejected, "HTTP " + std::to_string(response.result_int()));
-    }
-
-    ec = peer->perform(deadline, [&](auto done) {
-        peer->stream.async_accept(request, std::move(done));
-    });
-    if (ec) return failure(ec);
+    const auto end = Clock::now() + options.session.timeout;
+    auto peer = std::make_unique<Session::Impl>(options.session, false);
+    auto r = impl_->socket.acceptInto(peer->wire.socket, end);
+    if (r.isErr()) return Err(std::move(r).error());
+    r = serverUpgrade(peer->wire, options, end);
+    if (r.isErr()) return Err(std::move(r).error());
     return Ok(Session(std::move(peer)));
 }
 
-void Listener::close() noexcept {
-    if (impl_) {
-        Ec ignored;
-        impl_->acceptor.close(ignored);
-    }
-}
+void Listener::close() noexcept { if (impl_) impl_->socket.reset(); }
 
 } // namespace LSX_LIB::DataTransfer::WebSocket

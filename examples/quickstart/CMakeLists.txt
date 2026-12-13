@@ -3,7 +3,7 @@ project(lsx_quickstart LANGUAGES CXX)
 
 option(LSX_USE_INSTALLED "Use an installed liblsx SDK instead of local sources" OFF)
 if(LSX_USE_INSTALLED)
-    find_package(lsx CONFIG REQUIRED COMPONENTS core)
+    find_package(lsx CONFIG REQUIRED)
 else()
     set(LOCAL_LIBLSX_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../.." CACHE PATH "Path to the liblsx source root")
     if(NOT EXISTS "${LOCAL_LIBLSX_SOURCE}/src/Config/ConfigStore.cpp")

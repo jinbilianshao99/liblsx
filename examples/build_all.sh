@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Standalone Linux examples for the default (no WebSocket) build.
-# Use -DENABLE_WEBSOCKET=ON -DBUILD_EXAMPLES=ON with CMake for the extension.
+# Build the Linux examples against one static liblsx archive.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bin="$root/examples/bin"
@@ -15,7 +14,7 @@ objects=()
 # Null-delimited paths support spaces. Keep the .c vendor sources as C.
 while IFS= read -r -d '' src; do
     case "$src" in
-        */miniz_zip.c|*/DataTransfer/WebSocket.cpp) continue ;;
+        */miniz_zip.c) continue ;;
         *.c) compiler=("${CC:-gcc}" -std=c11) ;;
         *.cpp) compiler=("${CXX:-g++}" -std=c++17) ;;
     esac
@@ -28,7 +27,6 @@ ar rcs "$tmp/liblsx.a" "${objects[@]}"
 mv -- "$tmp/liblsx.a" "$root/examples/liblsx.a"
 for src in "$root"/examples/example_*.cpp; do
     name="$(basename "$src" .cpp)"
-    [[ "$name" != example_websocket ]] || continue
     "${CXX:-g++}" -std=c++17 "${flags[@]}" "${includes[@]}" "$src" "$root/examples/liblsx.a" -o "$bin/$name"
     echo "Built: bin/$name"
 done

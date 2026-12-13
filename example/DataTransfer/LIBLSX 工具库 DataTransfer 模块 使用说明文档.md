@@ -21,7 +21,7 @@ cmake --build build/examples --target example_datatransfer lsx_tests
 | TCP | 服务端 `create()`，客户端连接，服务端 `acceptConnection()` | TCP 是字节流。用固定长度、长度前缀或帧解析器确认消息读完整 |
 | 广播、多播 | 选择地址和网络接口，分别创建对象，必要时加入组 | 专项用例验证加入组和发送。跨机器还需在目标接口实测 |
 | 串口 | 选择设备路径和波特率，`create()` 后收发 | Linux 示例用伪终端双向收发，实板需要匹配线序和设备配置 |
-| WebSocket（可选） | 服务端 `listen()/accept()`，客户端 `connect()`，双方收发后 `close()` | 消息类型、完整载荷与关闭状态符合预期 |
+| WebSocket | 服务端 `listen()/accept()`，客户端 `connect()`，双方收发后 `close()` | 消息类型、完整载荷与关闭状态符合预期 |
 
 `ICommunication` 让调用方共享 `create/send/receive/close` 流程。超时设置需检查返回值。TCP 和 UDP 的正数设置按毫秒计，传 0 或负数可清除超时。TCP 发送用同一份预算计算发送排队和分段写入；它不是连接超时，也不是硬实时保证。如果返回 `false`，对端仍可能已收到一部分数据。Linux 串口使用固定的 100 ms 读取等待，通用超时设置会返回 `false`。UDP 服务端用 `receiveFrom()` 取得本次报文来源，再将其传给 `sendTo()` 回包。旧的 `send()` 无目标地址，仍返回 `false`。当前回环示例使用系统分配的临时端口。TCP／UDP 的收发超时可以在 `create()` 前设置，也会在重建时重新应用。
 
@@ -44,7 +44,7 @@ cmake --build build/examples --target example_datatransfer lsx_tests
     * [TCP 客户端（TcpClient）](#tcp-客户端tcpclient)
     * [TCP 服务器（TcpServer）](#tcp-服务器tcpserver)
     * [串口通信（SerialPort）](#串口通信serialport)
-    * [WebSocket（可选）](#websocket可选)
+    * [WebSocket](#websocket)
 7. [线程安全与日志](#线程安全与日志)
 8. [用通信工厂创建客户端](#用通信工厂创建客户端)
 9. [FAQ](#faq)
@@ -56,7 +56,7 @@ cmake --build build/examples --target example_datatransfer lsx_tests
 **DataTransfer 模块** 是 **LIBLSX** 工具库中负责网络与串口通信的跨平台组件，目标：
 
 * **统一接口**：`ICommunication` 抽象 TCP、UDP 和串口；WebSocket 使用独立的消息接口
-* **多协议支持**：UDP（客户端/服务器/广播/多播）、TCP（客户端/服务器）、串口、可选 WebSocket
+* **多协议支持**：UDP（客户端/服务器/广播/多播）、TCP（客户端/服务器）、串口、WebSocket
 * **跨平台**：Windows + POSIX（Linux/macOS）
 * **线程安全**：普通传输类用互斥量保护内部资源；跨线程使用须遵守各类的阻塞与关闭约定。WebSocket 单对象不并发调用
 * **资源管理**：RAII 管理 socket/串口句柄，自动清理
@@ -132,7 +132,7 @@ LSX_LIB/DataTransfer
 ├─ TcpClient.h/.cpp
 ├─ TcpServer.h/.cpp
 ├─ SerialPort.h/.cpp
-├─ WebSocket.h/.cpp       // 可选消息接口，独立链接 liblsx_websocket
+├─ WebSocket.h/.cpp       // 消息接口，已编入 liblsx
 ├─ GlobalErrorMutex.h/.cpp // extern std::mutex
 └─ …
 ```
@@ -336,22 +336,29 @@ auto sp = CommunicationFactory::create(
 
 ---
 
-### WebSocket（可选）
+### WebSocket
 
 WebSocket 属于 DataTransfer，但它收发的是**完整消息**，不经 `CommunicationFactory` 创建，也不继承 `ICommunication`。TCP、UDP、串口继续按上面的方式使用。
 
-#### 1. 启用与链接
+#### 1. 构建与链接
 
-默认关闭。构建机需提供 Boost.Beast 1.74+ 头文件，使用程序不需要安装 Boost 动态库。
+**WebSocket 已编入 liblsx，与 TCP、UDP 和串口使用同一个库，不依赖 Boost，也没有单独的功能开关。** 下列命令中两个选项只控制是否构建测试和示例：即便都关掉，库中仍有 WebSocket。新手可以直接在本机运行；不必启动远程服务器，也不用指定任何第三方头文件路径。若用过旧包，请从空构建目录开始。
 
 ```bash
-cmake -S . -B build/ws -DENABLE_WEBSOCKET=ON -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
-cmake --build build/ws --target lsx_websocket_tests example_websocket -j 2
+cmake -S . -B build/ws -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
+cmake --build build/ws --target lsx_tests example_websocket -j 2
 (cd build/ws && ctest --output-on-failure -R '^(lsx_websocket_tests|example_websocket)$')
 ```
 
-- 源码项目链接 `lsx_websocket_static` 或 `lsx_websocket_shared`；它们独立产出 `liblsx_websocket`。
-- 已安装 SDK 可用 `find_package(lsx CONFIG REQUIRED COMPONENTS websocket)`，然后链接 `lsx::websocket_static` 或 `lsx::websocket_shared`。如果同时使用普通 TCP、UDP 或串口，再链接对应的核心库目标。
+- 直接集成源码时用 `add_subdirectory(path/to/liblsx)`，按需链接 `lsx_static` 或 `lsx_shared`。无需同时链接两个目标。`lsx_websocket_tests` 是 CTest 的筛选名称，实际测试程序是 `lsx_tests`。
+- Linux 使用系统套接字与系统随机源。Windows 使用系统自带的 Winsock 和 BCrypt；CMake 会自动传递依赖，手动链接 Windows 静态库时添加 `ws2_32` 与 `bcrypt`。
+- 使用已安装 SDK，以下两行放在已有 `my_app` 目标的 CMake 工程里。仅有动态库时把 `lsx::static` 换成 `lsx::shared`；同时使用其他模块也只链接这一个目标。
+
+  ```cmake
+  find_package(lsx CONFIG REQUIRED)
+  target_link_libraries(my_app PRIVATE lsx::static)
+  ```
+
 - 新代码包含 `DataTransfer/WebSocket.h`，使用 `LSX_LIB::DataTransfer::WebSocket`。旧头 `WebSocket/WebSocket.h` 与旧命名空间仍可用于源代码。由 v0.8.3 升级时须重新编译并链接。
 
 #### 2. 客户端与监听端
@@ -384,8 +391,9 @@ int main() {
 #### 3. 消息、超时与关闭
 
 - `sendText()` 发送 UTF-8 文本；`sendBinary()` 可发送含 NUL 的数据。接收会重组分片，`Text` 或 `Binary` 的空消息不等于 `Closed`。收到 `Closed` 后检查需要记录的 `closeCode` 和关闭原因，并停止复用该会话。
-- 默认 I/O 等待 5 秒、每条消息上限 1 MiB，可通过 `Options` 调整。一次 `accept()` 的等待连接和 HTTP 升级握手共用一份预算；超时后可再次 `accept()`；会话 I/O 超时会关闭会话。出站超长消息被拒绝但会话可继续，入站超长消息则关闭会话。
+- 默认 I/O 等待 5 秒、每条消息上限 1 MiB，可通过 `Options` 调整。超时应为正值且不超过 24 小时；消息上限可设为 1 字节至 64 MiB。升级握手的请求头和响应头各限 8192 字节。一次 `accept()` 的等待连接和 HTTP 升级握手共用一份预算；超时后可再次 `accept()`；会话 I/O 超时会关闭会话。出站超长消息被拒绝但会话可继续，入站超长消息则关闭会话。
 - 数字 IP 直接连接。若已在应用层解析，可通过 `connectAddress` 传数字地址，并继续以原 `host` 握手。系统 DNS 调用不能由本库硬中断。
+- 客户端握手和发送帧需要系统安全随机数。若板卡刚启动、系统随机源尚未就绪，操作可能报告 `ErrorCode::Io`；请检查错误详情并等系统随机源就绪，不要用固定值代替。握手摘要不提供身份验证或加密。
 - 同一个对象不要同时调用收、发、关或析构；不同会话可分配到不同线程。接收期间会自动处理 Ping/Pong；没有后台收包线程。正常退出用 `close()`，析构只释放资源。
 - 原生模块仅支持明文 `ws://`，不提供原生 `wss://`、自动重连、压缩或子协议协商。HTTPS 页面需要加密 WebSocket 时，可通过配置好的 TLS 反向代理对外提供 `wss://`，并在代理或业务侧实现鉴权。
 

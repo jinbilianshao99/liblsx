@@ -8,7 +8,7 @@
 
 ```sh
 cmake -S . -B build/data -DCOMPILER_TARGET=x86 -DTARGET_TYPE=static \
-  -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON -DENABLE_WEBSOCKET=OFF
+  -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
 cmake --build build/data --target example_all lsx_tests -j 2
 cd build/data
 ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|protocol|serialize)$'

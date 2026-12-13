@@ -6,11 +6,11 @@
 
 ```sh
 cmake -S . -B build/coverage -DTARGET_TYPE=static -DBUILD_EXAMPLES=ON \
-  -DENABLE_TESTS=ON -DENABLE_WEBSOCKET=ON
+  -DENABLE_TESTS=ON
 cmake --build build/coverage --target example_check -j 2
 ```
 
-只关注默认模块时去掉 `ENABLE_WEBSOCKET=ON`。使用 `ctest -N` 查验当前平台注册的项目。`example_check` 先核对示例与测试文件的对应关系，再执行测试；映射存在不是运行通过。独立的 WebSocket 测试不依赖 POSIX IPC 或板级总线测试。保留网络和硬件分类：
+WebSocket 始终编入 liblsx。使用 `ctest -N` 查验当前平台注册的项目。`example_check` 先核对示例与测试文件的对应关系，再执行测试；映射存在不是运行通过。WebSocket 回环用例不依赖 POSIX IPC 或板级总线测试。保留网络和硬件分类：
 
 - **软件离线：**使用本地数据、假时钟或有界等待，按每项实际断言计。
 - **回环或模拟：**TCP、UDP 与 WebSocket 回环；串口伪终端；IPC 域套接字；总线注入 fd；GPIO 临时文件。模拟通过不代表实机验收。
@@ -22,7 +22,7 @@ cmake --build build/coverage --target example_check -j 2
 | 模块 | 示例目标 | 模块用例源文件 |
 |---|---|---|
 | Thread | `example_thread` | `test_thread.cpp` |
-| DataTransfer | `example_datatransfer`；可选 `example_websocket` | `test_datatransfer.cpp`；可选 `test_websocket.cpp` |
+| DataTransfer | `example_datatransfer`；`example_websocket` | `test_datatransfer.cpp`；`test_websocket.cpp` |
 | Memory | `example_memory` | `test_memory.cpp`、`test_gapfill.cpp` |
 | LockManager | `example_lock` | `test_lock.cpp` |
 | Logger | `example_logger` | `test_logger.cpp` |
