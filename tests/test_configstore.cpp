@@ -3,11 +3,15 @@
  * @brief ConfigStore 深度测试：INI 读写/类型/绑定/回调/线程安全/边界
  */
 #include "test_framework.h"
+#include "../examples/example_temp_file.h"
 #ifndef _WIN32
 #include <unistd.h>
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <future>
+#include <limits>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -18,16 +22,17 @@
 
 using namespace LSX_LIB::Config;
 
-static const char* kPath = "/tmp/lsx_test_configstore.ini";
-
-static void writeFile(const std::string& content)
+static void writeFile(const std::string& path, const std::string& content)
 {
-    std::ofstream f(kPath);
+    std::ofstream f(path);
     f << content;
+    f.close();
+    LSX_EXPECT_TRUE(f.good());
 }
 
 LSX_TEST(ConfigStore, LoadParseAndTypedGet) {
-    writeFile(
+    example::TemporaryFile file;
+    writeFile(file.path,
         "[server]\n"
         "port = 8080\n"
         "host = 127.0.0.1\n"
@@ -37,7 +42,7 @@ LSX_TEST(ConfigStore, LoadParseAndTypedGet) {
         "enabled = yes\n"
         "ratio = 0.75\n");
     ConfigStore cfg;
-    LSX_EXPECT_TRUE(cfg.load(kPath).isOk());
+    LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
     LSX_EXPECT_EQ(cfg.getInt("server", "port", 0), std::int64_t(8080));
     LSX_EXPECT_EQ(cfg.getString("server", "host"), std::string("127.0.0.1"));
     LSX_EXPECT_EQ(cfg.getBool("debug", "enabled", false), true);
@@ -46,9 +51,10 @@ LSX_TEST(ConfigStore, LoadParseAndTypedGet) {
 }
 
 LSX_TEST(ConfigStore, CaseInsensitiveSectionAndKey) {
-    writeFile("[Server]\nPort = 9090\n");
+    example::TemporaryFile file;
+    writeFile(file.path, "[Server]\nPort = 9090\n");
     ConfigStore cfg;
-    cfg.load(kPath);
+    LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
     LSX_EXPECT_EQ(cfg.getInt("server", "port", 0), std::int64_t(9090));
     LSX_EXPECT_EQ(cfg.getInt("SERVER", "PORT", 0), std::int64_t(9090));
 }
@@ -94,10 +100,11 @@ LSX_TEST(ConfigStore, SaveRoundtrip) {
     cfg.set("server", "host", std::string("localhost"));
     cfg.set("debug", "enabled", false);
     cfg.set("debug", "ratio", 1.25);
-    LSX_EXPECT_TRUE(cfg.save(kPath).isOk());
+    example::TemporaryFile file;
+    LSX_EXPECT_TRUE(cfg.save(file.path).isOk());
 
     ConfigStore cfg2;
-    LSX_EXPECT_TRUE(cfg2.load(kPath).isOk());
+    LSX_EXPECT_TRUE(cfg2.load(file.path).isOk());
     LSX_EXPECT_EQ(cfg2.getInt("server", "port"), std::int64_t(8080));
     LSX_EXPECT_EQ(cfg2.getString("server", "host"), std::string("localhost"));
     LSX_EXPECT_EQ(cfg2.getBool("debug", "enabled", true), false);
@@ -125,8 +132,9 @@ LSX_TEST(ConfigStore, BindSyncsOnLoadAndSet) {
     LSX_EXPECT_EQ(g_debug, false);
     cfg.bind("server", "host", &g_host, std::string("default"));
 
-    writeFile("[server]\nport = 9000\nhost = 10.0.0.1\n[debug]\nenabled = on\n");
-    cfg.load(kPath);
+    example::TemporaryFile file;
+    writeFile(file.path, "[server]\nport = 9000\nhost = 10.0.0.1\n[debug]\nenabled = on\n");
+    LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
     LSX_EXPECT_EQ(g_port, 9000);
     LSX_EXPECT_EQ(g_debug, true);
     LSX_EXPECT_EQ(g_host, std::string("10.0.0.1"));
@@ -186,9 +194,10 @@ LSX_TEST(ConfigStore, RemoveFiresCallbackAndFailsOnMissing) {
 }
 
 LSX_TEST(ConfigStore, QueryHelpers) {
-    writeFile("[a]\nx = 1\ny = 2\n[b]\nz = 3\n");
+    example::TemporaryFile file;
+    writeFile(file.path, "[a]\nx = 1\ny = 2\n[b]\nz = 3\n");
     ConfigStore cfg;
-    cfg.load(kPath);
+    LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
     LSX_EXPECT_TRUE(cfg.has("a", "x"));
     LSX_EXPECT_TRUE(!cfg.has("a", "nope"));
     LSX_EXPECT_TRUE(cfg.hasSection("a"));
@@ -202,24 +211,27 @@ LSX_TEST(ConfigStore, QueryHelpers) {
 
 LSX_TEST(ConfigStore, LoadErrorsAreReported) {
     ConfigStore cfg;
-    LSX_EXPECT_TRUE(cfg.load("/tmp/definitely_no_such_config_file.ini").isErr());
+    example::TemporaryFile file;
+    LSX_EXPECT_TRUE(cfg.load(file.path + "/none.ini").isErr());
     LSX_EXPECT_TRUE(cfg.loadFromString("orphan_key = 1\n").isErr());
     LSX_EXPECT_TRUE(cfg.loadFromString("[]\nk = 1\n").isErr());
     LSX_EXPECT_TRUE(cfg.loadFromString("[s]\nno_equals_sign\n").isErr());
 }
 
 LSX_TEST(ConfigStore, InlineCommentsStripped) {
-    writeFile("[s]\nport = 8080 ; 服务端口\nname = abc # 备注\n");
+    example::TemporaryFile file;
+    writeFile(file.path, "[s]\nport = 8080 ; 服务端口\nname = abc # 备注\n");
     ConfigStore cfg;
-    cfg.load(kPath);
+    LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
     LSX_EXPECT_EQ(cfg.getInt("s", "port"), std::int64_t(8080));
     LSX_EXPECT_EQ(cfg.getString("s", "name"), std::string("abc"));
 }
 
 LSX_TEST(ConfigStore, HexAndNegativeIntegers) {
-    writeFile("[s]\nhex = 0x4d2\nneg = -256\n");
+    example::TemporaryFile file;
+    writeFile(file.path, "[s]\nhex = 0x4d2\nneg = -256\n");
     ConfigStore cfg;
-    cfg.load(kPath);
+    LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
     LSX_EXPECT_EQ(cfg.getInt("s", "hex"), std::int64_t(1234));
     LSX_EXPECT_EQ(cfg.getInt("s", "neg"), std::int64_t(-256));
 }
@@ -248,16 +260,16 @@ LSX_TEST(ConfigStore, INIReaderCompatibleGet) {
 
 #ifndef _WIN32
 LSX_TEST(ConfigStore, RefusesToReplaceNonRegularTarget) {
-    const std::string link = std::string(kPath) + ".save-link";
-    writeFile("[server]\nport=1234\n");
-    LSX_EXPECT_EQ(::symlink(kPath, link.c_str()), 0);
+    example::TemporaryFile file;
+    const std::string link = file.path + ".save-link";
+    writeFile(file.path, "[server]\nport=1234\n");
+    LSX_EXPECT_EQ(::symlink(file.path.c_str(), link.c_str()), 0);
     ConfigStore replacement;
     replacement.set("server", "port", 9876);
     const auto saved = replacement.save(link);
     ConfigStore original;
-    const auto loaded = original.load(kPath);
+    const auto loaded = original.load(file.path);
     ::unlink(link.c_str());
-    std::remove(kPath);
     LSX_EXPECT_TRUE(saved.isErr() && loaded.isOk());
     LSX_EXPECT_EQ(original.getInt("server", "port"), 1234);
 }
@@ -290,4 +302,154 @@ LSX_TEST(ConfigStore, LoadReplacesKeysAndNotifiesAfterCommit) {
     LSX_EXPECT_EQ(changes.at(0).old_value, std::string("old"));
     LSX_EXPECT_EQ(changes.at(1).key, std::string("obsolete"));
     LSX_EXPECT_TRUE(changes.at(1).new_value.empty());
+}
+
+LSX_TEST(ConfigStore, UnbindAllDetachesValuesButKeepsCallbacks) {
+    int port = 0;
+    std::string name;
+    ConfigStore cfg;
+    cfg.bind("net", "port", &port, 8080);
+    cfg.bind("net", "name", &name, std::string("eth0"));
+    LSX_EXPECT_EQ(port, 8080);
+    LSX_EXPECT_EQ(name, "eth0");
+    int count = 0;
+    const auto id = cfg.onChange([&](const ChangeEvent&) { ++count; });
+    cfg.unbindAll();
+    cfg.set("net", "port", 9000);
+    cfg.set("net", "name", "wlan0");
+    LSX_EXPECT_EQ(port, 8080);
+    LSX_EXPECT_EQ(name, "eth0");
+    LSX_EXPECT_EQ(cfg.get<int>("net", "port"), 9000);
+    LSX_EXPECT_EQ(cfg.Get("net", "name", ""), "wlan0");
+    LSX_EXPECT_EQ(count, 2);
+    cfg.removeOnChange(id);
+    cfg.set("net", "port", 9001);
+    LSX_EXPECT_EQ(count, 2);
+}
+
+LSX_TEST(ConfigStore, FailedReloadPreservesBindingsAndSilencesCallbacks) {
+    bool enabled = false;
+    ConfigStore cfg;
+    cfg.bind("log", "enabled", &enabled, true);
+    int count = 0;
+    cfg.onChange([&](const ChangeEvent&) { ++count; });
+    LSX_EXPECT_TRUE(cfg.loadFromString("[log]\nenabled=false\ninvalid line\n").isErr());
+    LSX_EXPECT_TRUE(enabled && cfg.getBool("log", "enabled"));
+    LSX_EXPECT_EQ(count, 0);
+    LSX_EXPECT_TRUE(cfg.loadFromString("[log]\nenabled=false\n").isOk());
+    LSX_EXPECT_TRUE(!enabled && !cfg.getBool("log", "enabled"));
+    LSX_EXPECT_EQ(count, 1);
+}
+
+LSX_TEST(ConfigStore, CancelSkipsSnapshotAndRejectsInCallbackWait) {
+    ConfigStore cfg;
+    int first = 0, later = 0;
+    std::size_t self = 0, next = 0;
+    self = cfg.onChange([&](const ChangeEvent&) {
+        ++first;
+        LSX_EXPECT_TRUE(!cfg.removeOnChangeAndWait(next));
+        cfg.removeOnChange(next);
+        cfg.removeOnChange(self);
+    });
+    next = cfg.onChange([&](const ChangeEvent&) { ++later; });
+    LSX_EXPECT_TRUE(cfg.loadFromString("[s]\na=1\nb=2\n").isOk());
+    LSX_EXPECT_EQ(first, 1);
+    LSX_EXPECT_EQ(later, 0);
+    LSX_EXPECT_TRUE(!cfg.removeOnChangeAndWait(next));
+}
+
+LSX_TEST(ConfigStore, WaitForCallbacksAndDetachBindingDuringNotification) {
+    using namespace std::chrono_literals;
+    int external = 0;
+    ConfigStore cfg;
+    cfg.bind("net", "port", &external, 8080);
+    std::promise<void> entered, release;
+    auto signal = entered.get_future();
+    auto gate = release.get_future();
+    const auto id = cfg.onChange([&](const ChangeEvent&) {
+        entered.set_value();
+        gate.wait_for(3s);
+    });
+    auto writer = std::async(std::launch::async, [&] { cfg.set("net", "port", 9000); });
+    const auto state = signal.wait_for(2s);
+    cfg.unbind("net", "port");
+    auto remove = std::async(std::launch::async, [&] { return cfg.removeOnChangeAndWait(id); });
+    const auto pending = remove.wait_for(20ms);
+    release.set_value();
+    writer.get();
+    LSX_EXPECT_TRUE(remove.get());
+    LSX_EXPECT_EQ(state,std::future_status::ready);
+    LSX_EXPECT_EQ(pending,std::future_status::timeout);
+    cfg.set("net", "port", 1234);
+    LSX_EXPECT_EQ(external,9000);
+}
+
+LSX_TEST(ConfigStore, CallbackFailureDoesNotDropSubsequentNotifications) {
+    ConfigStore cfg;
+    int delivered = 0;
+    const auto bad = cfg.onChange([](const ChangeEvent&){ throw 9; });
+    cfg.onChange([&](const ChangeEvent&){ ++delivered; });
+    bool caught = false;
+    try { (void)cfg.loadFromString("[x]\na=1\nb=2\n"); } catch(int e) { caught = e == 9; }
+    LSX_EXPECT_TRUE(caught);
+    LSX_EXPECT_EQ(delivered,2);
+    LSX_EXPECT_EQ(cfg.size(),2u);
+    LSX_EXPECT_TRUE(cfg.removeOnChangeAndWait(bad));
+    cfg.set("x","b",3);
+    LSX_EXPECT_EQ(delivered,3);
+}
+
+LSX_TEST(ConfigStore, QuotedValuesAndSectionCaseRoundtrip) {
+    ConfigStore cfg, restored;
+    const std::vector<std::string> values{"", "Room #1", "a ; b", " a ", "\"abc\"",
+        " line 1\r\nline 2\\\" ", "@lsx:\"literal\"", "C:\\new\\home"};
+    for (std::size_t i=0; i<values.size(); ++i)
+        cfg.set(i % 2 == 0 ? "UI" : "ui",std::to_string(i),values[i]);
+    LSX_EXPECT_EQ(cfg.sections(), (std::vector<std::string>{"UI"}));
+    LSX_EXPECT_TRUE(restored.loadFromString(cfg.toString()).isOk());
+    LSX_EXPECT_EQ(restored.sections(), cfg.sections());
+    LSX_EXPECT_EQ(restored.keys("uI").size(),values.size());
+    for (std::size_t i=0; i<values.size(); ++i)
+        LSX_EXPECT_EQ(restored.getString("UI",std::to_string(i), "missing"),values[i]);
+    LSX_EXPECT_TRUE(restored.loadFromString("[Ui]\na=1\n[UI]\nb=2\n").isOk());
+    LSX_EXPECT_EQ(restored.sections(),(std::vector<std::string>{"Ui"}));
+    LSX_EXPECT_EQ(restored.keys("ui").size(),2u);
+}
+
+LSX_TEST(ConfigStore, StrictNumericConversionAndConsistentBindDefault) {
+    int port = 0;
+    ConfigStore cfg;
+    cfg.set("s","port","auto");
+    cfg.bind("s","port",&port,8080);
+    cfg.set("s","port","auto");
+    LSX_EXPECT_EQ(port,8080);
+    LSX_EXPECT_TRUE(cfg.loadFromString("[s]\nport=8000ms\ncount=09\nf=1.25s\n").isOk());
+    LSX_EXPECT_EQ(port,8080);
+    LSX_EXPECT_EQ(cfg.getInt("s","port",7),7);
+    LSX_EXPECT_EQ(cfg.getInt("s","count",7),9);
+    LSX_EXPECT_EQ(cfg.getDouble("s","f",2.0),2.0);
+    cfg.set("s","count",300);
+    LSX_EXPECT_EQ(cfg.get<std::uint8_t>("s","count",5),5);
+    cfg.set("s","count",-2);
+    LSX_EXPECT_EQ(cfg.get<unsigned>("s","count",8u),8u);
+    cfg.set("s","count",(std::numeric_limits<std::uint64_t>::max)());
+    LSX_EXPECT_EQ(cfg.get<std::uint64_t>("s","count"),(std::numeric_limits<std::uint64_t>::max)());
+    cfg.set("s","f","1e60");
+    LSX_EXPECT_EQ(cfg.get<float>("s","f",2.0f),2.0f);
+}
+
+LSX_TEST(ConfigStore, EmptyValueAndClearNotificationSemantics) {
+    ConfigStore cfg;
+    using Kind = ChangeEvent::Kind;
+    std::vector<Kind> kinds;
+    cfg.onChange([&](const ChangeEvent& ev) { kinds.push_back(ev.kind); });
+    cfg.set("s","a","");
+    cfg.set("s","a","");
+    cfg.set("s","a","x");
+    cfg.set("s","a","");
+    cfg.remove("s","a");
+    LSX_EXPECT_TRUE(cfg.loadFromString("[s]\na=\n").isOk());
+    cfg.clear();
+    LSX_EXPECT_EQ(kinds,(std::vector<Kind>{Kind::Added, Kind::Updated, Kind::Updated,
+                                           Kind::Removed, Kind::Added}));
 }

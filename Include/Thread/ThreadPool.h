@@ -10,7 +10,7 @@
  * - ThreadPool(size_t numThreads = std::thread::hardware_concurrency()) : stop(false): 构造函数，创建指定数量的工作线程
  * - void enqueue(std::function<void()> task) override: 实现 IThreadPool 接口，将无返回值无参数的任务添加到任务队列中
  * - template<class F, class... Args>
- * auto enqueue(F&& f, Args&&... args) -> std::future<std::invoke_result_t<F, Args...>>: 将任意可调用对象作为任务添加到任务队列中，并返回对应的 std::future 对象
+ * auto enqueue(F&& f, Args&&... args) -> std::future<std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>>: 将任意可调用对象作为任务添加到任务队列中，并返回对应的 std::future 对象
  * - void shutdown() override: 实现 IThreadPool 接口，关闭线程池，并等待所有工作线程退出
  * - ~ThreadPool(): 析构函数，调用 shutdown() 方法
  *
@@ -89,6 +89,7 @@
 #include <functional>
 #include <vector>
 #include <future>
+#include <tuple>
 #include <utility> // For std::forward, std::move
 #include <type_traits> // For std::invoke_result_t (C++17)
 
@@ -113,6 +114,11 @@ namespace LSX_LIB
          */
         class ThreadPool : public Thread::IThreadPool // 继承 IThreadPool 接口
         {
+            // 正常实参按值保存：左值传副本，右值在唯一一次调用时移动；
+            // 需要引用原对象时由调用者显式传入 std::ref / std::cref。
+            template<class T>
+            using StoredArg = std::conditional_t<std::is_lvalue_reference_v<T>,
+                                                 std::decay_t<T>&, std::decay_t<T>&&>;
         public:
             /**
              * @brief 构造函数，创建指定数量的工作线程。
@@ -149,6 +155,11 @@ namespace LSX_LIB
              */
             void enqueue(std::function<void()> task) override // 实现 IThreadPool::enqueue
             {
+                if (!task)
+                {
+                    std::cerr << "[LIBLSX] ThreadPool: ignored empty task.\n";
+                    return;
+                }
                 {
                     // 锁定任务队列，添加任务
                     std::lock_guard<std::mutex> lock(queue_mutex);
@@ -179,19 +190,22 @@ namespace LSX_LIB
              * @tparam Args 任务函数参数类型。
              * @param f 要执行的任务函数。
              * @param args 任务函数的参数。
-             * @return std::future<std::invoke_result_t<F, Args...>> 返回任务的 future 对象，用于获取任务执行结果。
+             * @return std::future<std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>> 返回任务的 future 对象，用于获取任务执行结果。
              */
             template <class F, class... Args>
-            auto enqueue(F&& f, Args&&... args) -> std::future<std::invoke_result_t<F, Args...>>
+            auto enqueue(F&& f, Args&&... args) -> std::future<std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>>
             {
                 // 推导任务的返回类型（库要求 C++17，统一走 invoke_result_t）
-                using return_type = std::invoke_result_t<F, Args...>;
-
-
-                // 将可调用对象及其参数绑定，并包装到 std::packaged_task 中
+                using return_type = std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>;
                 auto task = std::make_shared<std::packaged_task<return_type()>>(
-                    std::bind(std::forward<F>(f), std::forward<Args>(args)...)
-                );
+                    [fn = std::forward<F>(f),
+                     params = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]()
+                    mutable -> return_type {
+                        return std::apply([&](auto&... values) -> return_type {
+                            return std::invoke(static_cast<StoredArg<F>>(fn),
+                                               static_cast<StoredArg<Args>>(values)...);
+                        }, params);
+                    });
 
                 // 获取与 packaged_task 关联的 future
                 std::future<return_type> res = task->get_future();
@@ -268,7 +282,20 @@ namespace LSX_LIB
                         task = std::move(tasks.front());
                         tasks.pop();
                     }
-                    task();
+                    // packaged_task 将异常交给 future；纯 void 接口没有 future，
+                    // 故在工作线程边界处理，不能让单个任务终止整个进程。
+                    try
+                    {
+                        task();
+                    }
+                    catch (const std::exception& error)
+                    {
+                        std::cerr << "[LIBLSX] ThreadPool task failed: " << error.what() << '\n';
+                    }
+                    catch (...)
+                    {
+                        std::cerr << "[LIBLSX] ThreadPool task failed.\n";
+                    }
                 }
             }
 

@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_serialize lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_serialize|verify_example_serialize)$')
+(cd build/examples && ctest --output-on-failure -R '^example_serialize$')
+./build/examples/x86/bin/lsx_tests test_serialize.cpp
 ```
 
 [可运行源码](../../examples/example_serialize.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -45,21 +46,20 @@ Serialize 提供轻量二进制编解码工具，面向嵌入式设备间通信�
 * **varint（LEB128）**：小数值只占 1 字节；zigzag 变体让小负数同样紧凑
 * **字符串/字节数组**：varint 长度前缀，二进制安全（允许内嵌 0x00）
 * **TLV 字段**：对齐 protobuf wire format，天然支持未知字段跳过（协议演化）
-* **无异常错误处理**：读取失败置 fail 标志，适合解析不可信网络输入
+* **格式错误处理**：越界或无效编码置 fail 标志；分配内存失败仍可能抛出标准异常
 
 ## 编码约定
 
 | 数据 | 编码 |
 |------|------|
-| 多字节整数 | 小端（与 x86/ARM 内存布局一致） |
+| 多字节整数 | 小端，与主机内存顺序无关 |
 | varint | LEB128，每字节低 7 位数据 + 最高位续传标志 |
 | 有符号 varint | zigzag 变换后按无符号 varint 编码 |
 | 字符串/字节串 | varint 长度前缀 + 原始字节（无 NUL 结尾） |
 | TLV 字段 | varint(tag<<3 \| wire_type) + 载荷 |
 | TLV 载荷 | Varint=变长；Fixed32/Fixed64=定长无前缀；LengthDelimited=长度前缀 |
 
-跨平台注意：编解码双方必须统一字节序约定。本模块固定输出小端；
-大端平台（部分旧网络设备）读取时需自行转换。
+跨平台注意：`readU32`、`writeU32` 等数值接口已经处理小端线序，即使在大端平台也不要再次交换。浮点编解码要求 IEEE-754 的 32 位 float 和 64 位 double，且整数和浮点的宿主字节序一致。原始字节接口不转换端序。
 
 ---
 
@@ -105,19 +105,23 @@ w.writeField(1, std::uint64_t(123));
 w.writeField(2, std::string("value"));
 
 // 取出结果
-const auto& bytes = w.data();
-w.clear();                   // 复用缓冲区
+const auto bytes = w.data();  // 拷贝后可独立保存
+w.clear();                   // 如果改用 const auto&，务必使用完毕再 clear
 ```
 
 ---
 
 ## BinaryReader 使用说明
 
-与 BinaryWriter 完全对称。**读取失败不抛异常**：置 fail 标志，后续读取
-一律返回零值/空值——适合解析不可信网络输入，最后统一检查。
+与 BinaryWriter 对称。**格式错误置 fail 标志**，后续读取返回零值或空值；使用结果前检查状态。读取字符串、字节串和完整 TLV 的变长载荷时，容器分配失败等异常仍会传播。禁止直接从临时向量构造 Reader；从指针借用时也须自行保证缓冲区未被释放、清空或改写。
 
 ```cpp
-LSX_LIB::Serialize::BinaryReader r(w.data().data(), w.size());
+// 单独演示 id、name、value 三个字段，不能与上节不同布局混读。
+LSX_LIB::Serialize::BinaryWriter record;
+record.writeU32(42);
+record.writeString("sensor");
+record.writeVarintZZ(-5);
+LSX_LIB::Serialize::BinaryReader r(record.data());
 
 std::uint32_t id = r.readU32();
 std::string name = r.readString();
@@ -141,59 +145,110 @@ r.skip(n);      // 跳过 n 字节（越界置 fail）
 
 ## TLV 字段与协议演化
 
-TLV（Tag-Length-Value，对齐 protobuf wire format）是二进制协议向前兼容的
-关键：**旧代码遇到新字段能自动跳过**。
+私有 TLV 按 `varint(tag << 3 | wire_type)` 编码键，保留 `0..UINT32_MAX` 全部编号；编号过大时读取报告 `TagOverflow`。这不是完整的 protobuf 实现。若要对接，应按对方 schema 使用编号 1 到 536870911，避开 19000 到 19999 及对端的保留编号，确认类型、符号编码也相同。
+
+**简单方式**：`readField()` 一次读取整个字段，包括复制变长载荷；`readFieldLimited(4096)` 在复制前限制变长载荷为 4096 字节。超出调用者设置的上限时读端报告 `FieldTooLarge`。固定宽度及 varint 不受此限。
+
+**低分配方式**：先读取字段头，对每个字段头只调用一次读取载荷或跳过载荷的操作。不认识的标签就地跳过，不分配该字节串。
 
 ```cpp
-// v1 写入方
-w.writeField(1, std::uint64_t(device_id));
-w.writeField(2, std::string(unit));
+#include "Serialize/Serialize.h"
 
-// v2 写入方新增字段 tag=3
-w.writeField(1, std::uint64_t(device_id));
-w.writeField(2, std::string(unit));
-w.writeField(3, std::uint64_t(firmware_version));   // 新增
-
-// v1 读取方：读到 tag=3 时按 TLV 语义跳过，后续字段不受影响
-while (r.remaining() > 0 && !r.fail()) {
-    auto f = r.readField();
-    switch (f.tag) {
-    case 1: device_id = static_cast<std::uint32_t>(f.varint); break;
-    case 2: unit.assign(f.bytes.begin(), f.bytes.end()); break;
-    default: break;   // 未知字段：忽略即可
+bool parseRecord(const std::uint8_t* data, std::size_t n,
+                 std::uint32_t& device_id, std::string& unit) {
+    using namespace LSX_LIB::Serialize;
+    BinaryReader r(data, n);
+    std::uint32_t id = 0;
+    std::string name;
+    bool gotId = false, gotUnit = false;
+    while (r.remaining() > 0) {
+        const auto h = r.readFieldHeader();
+        if (r.fail()) return false;
+        if (h.tag != 1 && h.tag != 2) {
+            if (!r.skipFieldPayload(h, 4096)) return false;
+            continue;
+        }
+        if ((h.tag == 1 && h.type != WireType::Varint) ||
+            (h.tag == 2 && h.type != WireType::LengthDelimited)) return false;
+        const auto f = r.readFieldPayload(h, 128);
+        if (r.fail()) return false;
+        if (h.tag == 1) {
+            if (f.varint > UINT32_MAX) return false;
+            id = static_cast<std::uint32_t>(f.varint);
+            gotId = true;
+        } else {
+            name.assign(f.bytes.begin(), f.bytes.end());
+            gotUnit = true;
+        }
     }
+    if (!gotId || !gotUnit) return false;
+    device_id = id;
+    unit = std::move(name);
+    return true;
 }
 ```
+
+以上读取方兼容写入 `w.writeField(1, std::uint64_t{42}); w.writeField(2, std::string("degC"));` 的旧消息，也兼容末尾新增 `w.writeField(3, std::uint64_t{7});` 的新消息。对于大量未知字段，应在帧层另设总字节数和字段数量预算。
 
 字段类型对应：
 
 | 写入重载 | wire_type | 读取侧 |
 |----------|-----------|--------|
 | `writeField(tag, uint64)` | Varint | `f.varint` |
-| `writeField(tag, int64)` | Varint（zigzag） | `readVarintZZ()` 还原语义 |
+| `writeField(tag, int64)` | Varint（zigzag） | `BinaryReader::decodeZigZag(f.varint)`，不再推进游标 |
 | `writeField(tag, string)` | LengthDelimited | `f.bytes` |
 | `writeField(tag, WireType::Fixed32, ptr, 4)` | Fixed32 | `f.varint` 低 32 位 |
 | `writeField(tag, WireType::Fixed64, ptr, 8)` | Fixed64 | `f.varint` |
+
+以上 `f` 均来自 `readField()` 或 `readFieldPayload()`。只有直接读取独立的 `writeVarintZZ` 数据时才用 `readVarintZZ()`。直接发送定宽数值可用 `writeFixed32Field(tag, value)`、`writeFixed64Field(tag, value)`。原始 `writeField` 要求 Fixed32、Fixed64 分别提供 4、8 个小端字节，Varint 传一整个预编码整数，LengthDelimited 传不含长度前缀的字节。原始参数不合约定时在写键前抛出 `std::invalid_argument`。非零长度须保证源区间有效；Writer 从自身已写内容再次追加时会先复制源区间。
 
 ---
 
 ## 与 DataTransfer 的组合模式
 
-```cpp
-// 序列化消息 → TCP 发送
-SensorMsg msg{42, 25.5f, "degC"};
-BinaryWriter w;
-w.writeVarint(0x1001);                 // 消息类型
-w.writeField(1, std::uint64_t(msg.device_id));
-w.writeField(2, msg.unit);
-tcpClient.send(w.data().data(), w.size());
+TCP 不保证一条消息一次接收。以下以两字节小端长度 + 消息体为例（长度值不含长度字段，整帧至多 512 字节）。代码放在上面的 `parseRecord` 后；使用 `Protocol` 时须链接库。为每条连接保留一个解析器，在接收循环外配置一次。连接结束或协议拒收后不要把旧解析器复用到新连接。
 
-// 接收 → 反序列化
-std::uint8_t buf[512];
-int n = tcpClient.receive(buf, sizeof(buf));
-BinaryReader r(buf, static_cast<std::size_t>(n));
-if (r.fail()) { /* 丢弃坏包 */ }
+```cpp
+#include "Protocol/FrameParser.h"
+#include "DataTransfer/TcpClient.h"
+
+bool sendRecord(LSX_LIB::DataTransfer::TcpClient& tcp) {
+    LSX_LIB::Serialize::BinaryWriter msg;
+    msg.writeField(1, std::uint64_t{42});
+    msg.writeField(2, std::string("degC"));
+    if (msg.size() > 510) return false;
+    LSX_LIB::Serialize::BinaryWriter packet;
+    packet.writeU16(static_cast<std::uint16_t>(msg.size()));
+    for (auto b : msg.data()) packet.writeU8(b);
+    return tcp.send(packet.data().data(), packet.size());
+}
+
+void configureRecords(LSX_LIB::Protocol::FrameParser& parser) {
+    parser.setLengthField(0, 2);
+    parser.onFrame([](const std::uint8_t* frame, std::size_t n) {
+        if (n < 2 || n > 512) return;
+        std::uint32_t id; std::string unit;
+        if (!parseRecord(frame + 2, n - 2, id, unit)) return;
+        // 完整记录，使用 id 和 unit
+    });
+}
+
+// 调用前建立连接，创建 FrameParser parser(512)，调用 configureRecords(parser)。
+bool receiveOnce(LSX_LIB::DataTransfer::TcpClient& tcp,
+                 LSX_LIB::Protocol::FrameParser& parser) {
+    std::uint8_t buf[512];
+    const int n = tcp.receive(buf, sizeof(buf));
+    if (n < 0) return false;   // 接收错误
+    if (n == 0) return false;  // 旧接口超时/EOF 不区分；示例选择停止该连接
+    for (int i = 0; i < n; ++i) {
+        parser.feed(buf[i]);
+        if (parser.framesRejected()) return false;  // 超长后停止该连接
+    }
+    return true;              // 可能刚收了半帧，也可能已分发多帧
+}
 ```
+
+发送或接收返回 false 时停止使用本连接，按业务策略关闭并处理失败；不要假设发送失败意味着对端什么都没收到。连接结束时 `pending() != 0` 表示还有半帧，不应将它提交给业务。
 
 与 PacketHeader 组合建议：先写消息类型 varint，再写 TLV 字段——
 接收方先读类型再决定如何解析后续字段。
@@ -216,8 +271,7 @@ w.writeBytes(v);   →  r.readBytes();
 
 ### 2. 大端平台直接解释字节
 
-固定宽度整数固定小端输出。在大端平台上收到数据后需要自行字节序转换，
-或统一使用 varint（varint 无字节序问题，只有位序约定）。
+定宽整数由数值接口处理小端线序。在大端平台上也不要对 `readU32()` 等的返回值再做转换。原始 TLV 字节仍需由调用者按线上顺序提供。
 
 ### 3. 对不可信输入信任长度前缀
 

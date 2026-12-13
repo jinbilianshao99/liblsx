@@ -4,6 +4,7 @@
  */
 #include "test_framework.h"
 #include <future>
+#include <queue>
 
 #include <atomic>
 #include <chrono>
@@ -66,38 +67,56 @@ LSX_TEST(LockGuard, TimedMutexHoldAndRelease) {
     LSX_EXPECT_TRUE(acquired_after.load());
 }
 
+LSX_TEST(LockGuard, DeferredTimedAndFallbackOwnership) {
+    std::timed_mutex timed;
+    std::unique_lock<std::timed_mutex> exclusive(timed);
+    auto conflict = std::async(std::launch::async, [&] {
+        LockManager::LockGuard<std::timed_mutex> lock(timed, std::defer_lock);
+        return !lock.owns_lock() && !lock.try_lock() && !lock.try_lock_for(10ms) && !lock.owns_lock();
+    });
+    LSX_EXPECT_TRUE(conflict.get());
+    exclusive.unlock();
+    LockManager::LockGuard<std::timed_mutex> retry(timed, std::defer_lock);
+    LSX_EXPECT_TRUE(retry.try_lock_for(100ms) && retry.owns_lock());
+
+    // 非定时互斥量的 try_lock_for 退化为一次 try_lock。
+    std::mutex plain;
+    LockManager::LockGuard<std::mutex> fallback(plain, std::defer_lock);
+    LSX_EXPECT_TRUE(!fallback.owns_lock() && fallback.try_lock_for(1ms) && fallback.owns_lock());
+}
+
 LSX_TEST(SharedLockGuard, TimedTryLockFailsWhileExclusiveHeld) {
     std::shared_timed_mutex m;
     std::unique_lock<std::shared_timed_mutex> exclusive(m);
     auto try_shared = std::async(std::launch::async, [&] {
         LockManager::SharedLockGuard<std::shared_timed_mutex> lock(m, std::defer_lock);
-        return lock.try_lock_shared_for(50ms);
+        return lock.owns_lock() || lock.try_lock_shared() || lock.try_lock_shared_for(50ms) || lock.owns_lock();
     });
     const bool got = try_shared.get();
     exclusive.unlock();
     LSX_EXPECT_TRUE(!got);
     LockManager::SharedLockGuard<std::shared_timed_mutex> lock(m, std::defer_lock);
-    LSX_EXPECT_TRUE(lock.try_lock_shared_for(50ms));
+    LSX_EXPECT_TRUE(lock.try_lock_shared_for(50ms) && lock.owns_lock());
 }
 
 LSX_TEST(SharedLockGuard, ReadersParallelWriterExclusive) {
     std::shared_mutex m;
-    std::atomic<int> concurrent_readers{0}, max_readers{0};
-    std::vector<std::thread> readers;
-    for (int t = 0; t < 4; ++t) {
-        readers.emplace_back([&]() {
-            for (int i = 0; i < 50; ++i) {
-                LockManager::SharedLockGuard<std::shared_mutex> g(m);  // shared/read
-                int now = ++concurrent_readers;
-                int prev = max_readers.load();
-                while (now > prev && !max_readers.compare_exchange_weak(prev, now)) {}
-                std::this_thread::sleep_for(2ms);
-                --concurrent_readers;
-            }
+    {
+        LockManager::SharedLockGuard<std::shared_mutex> reader(m);
+        LSX_EXPECT_TRUE(reader.owns_lock());
+        auto second = std::async(std::launch::async, [&] {
+            LockManager::SharedLockGuard<std::shared_mutex> shared(m, std::defer_lock);
+            return !shared.owns_lock() && shared.try_lock_shared_for(10ms) && shared.owns_lock();
         });
+        LSX_EXPECT_TRUE(second.get());
+        auto writer = std::async(std::launch::async, [&] {
+            LockManager::LockGuard<std::shared_mutex> lock(m, std::defer_lock);
+            return lock.try_lock();
+        });
+        LSX_EXPECT_TRUE(!writer.get());
     }
-    for (auto& th : readers) th.join();
-    LSX_EXPECT_TRUE(max_readers.load() >= 2);  // 读锁应允许并行
+    LockManager::LockGuard<std::shared_mutex> writer(m, std::defer_lock);
+    LSX_EXPECT_TRUE(writer.try_lock() && writer.owns_lock());
 }
 
 LSX_TEST(MultiLockGuard, DeadlockAvoidanceDualOrder) {
@@ -123,10 +142,39 @@ LSX_TEST(MultiLockGuard, DeadlockAvoidanceDualOrder) {
 
 LSX_TEST(MultiLockGuard, TripleLockGuard) {
     std::mutex a, b, c;
-    {
+    struct EarlyExit {};
+    auto available = [](std::mutex& mutex) {
+        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        return lock.owns_lock();
+    };
+    try {
         LockManager::MultiLockGuard<std::mutex, std::mutex, std::mutex> g(a, b, c);
+        auto blocked = std::async(std::launch::async, [&] {
+            return !available(a) && !available(b) && !available(c);
+        });
+        LSX_EXPECT_TRUE(blocked.get());
+        throw EarlyExit{};
+    } catch (const EarlyExit&) {
+        LSX_EXPECT_TRUE(available(a) && available(b) && available(c));
     }
-    LSX_EXPECT_TRUE(true);  // 能构造能析构即通过
+}
+
+LSX_TEST(Condition, ManualPredicateLoopReacquiresLock) {
+    std::mutex m;
+    LockManager::Condition cond;
+    bool ready = false;
+    // 先持锁再起线程：对端只有在 wait 释放 m 后才能写入和通知。
+    std::unique_lock<std::mutex> lock(m);
+    std::thread producer([&] {
+        {
+            std::lock_guard<std::mutex> guard(m);
+            ready = true;
+        }
+        cond.notify_one();
+    });
+    while (!ready) cond.wait(lock);
+    producer.join();
+    LSX_EXPECT_TRUE(lock.owns_lock());
 }
 
 LSX_TEST(Condition, PredicateWaitAvoidsSpuriousWakeup) {
@@ -134,42 +182,112 @@ LSX_TEST(Condition, PredicateWaitAvoidsSpuriousWakeup) {
     std::mutex m;
     bool ready = false;
     LockManager::Condition cond;
-    std::atomic<bool> predicate_seen{false};
-    std::thread waiter([&]() {
+    std::promise<void> waiting, checked_again;
+    auto started = waiting.get_future();
+    auto rechecked = checked_again.get_future();
+    auto waiter = std::async(std::launch::async, [&]() {
         std::unique_lock<std::mutex> lock(m);
-        cond.wait(lock, [&]() { return ready; });  // 强制谓词
-        predicate_seen = true;
+        int checks = 0;
+        cond.wait(lock, [&]() {
+            if (++checks == 1) waiting.set_value();
+            if (checks == 2) checked_again.set_value();
+            return ready;
+        });
+        return lock.owns_lock() && ready;
     });
-    std::this_thread::sleep_for(50ms);
-    LSX_EXPECT_TRUE(!predicate_seen.load());  // 谓词未满足前不醒
+    started.wait();
+    {
+        std::lock_guard<std::mutex> lock(m);
+        cond.notify_one(); // 唤醒时 ready 仍为 false，等待方须再次检查。
+    }
+    const auto recheck = rechecked.wait_for(1s);
+    const auto before = waiter.wait_for(0ms);
     {
         std::lock_guard<std::mutex> lock(m);
         ready = true;
     }
     cond.notify_one();
-    waiter.join();
-    LSX_EXPECT_TRUE(predicate_seen.load());
+    LSX_EXPECT_TRUE(waiter.get());
+    LSX_EXPECT_EQ(recheck, std::future_status::ready);
+    LSX_EXPECT_EQ(before, std::future_status::timeout);
 }
 
 LSX_TEST(Condition, NotifyAllWakesEveryone) {
     std::mutex m;
     bool go = false;
+    std::condition_variable registered;
+    int count = 0;
     LockManager::Condition cond;
     std::atomic<int> finished{0};
     std::vector<std::thread> waiters;
     for (int i = 0; i < 4; ++i) {
         waiters.emplace_back([&]() {
             std::unique_lock<std::mutex> lock(m);
+            ++count;
+            registered.notify_one();
             cond.wait(lock, [&]() { return go; });
             ++finished;
         });
     }
-    std::this_thread::sleep_for(50ms);
+    bool ready = false;
     {
-        std::lock_guard<std::mutex> lock(m);
+        std::unique_lock<std::mutex> lock(m);
+        ready = registered.wait_for(lock, 2s, [&] { return count == 4; });
         go = true;
     }
     cond.notify_all();
     for (auto& th : waiters) th.join();
+    LSX_EXPECT_TRUE(ready);
     LSX_EXPECT_EQ(finished.load(), 4);
+}
+
+LSX_TEST(Condition, WaitAcceptsCopyOnlyAndMoveOnlyPredicates) {
+    struct CopyOnly {
+        CopyOnly() = default;
+        CopyOnly(const CopyOnly&) = default;
+        CopyOnly(CopyOnly&&) = delete;
+        bool operator()() const { return true; }
+    } pred;
+    LockManager::Condition cond;
+    std::mutex mutex;
+    std::unique_lock<std::mutex> lock(mutex);
+    cond.wait(lock, pred);
+    cond.wait(lock, [p = std::make_unique<bool>(true)] { return *p; });
+    LSX_EXPECT_TRUE(lock.owns_lock());
+}
+
+LSX_TEST(SharedLockGuard, TimedCustomMutexDispatch) {
+    struct Counted {
+        int immediate = 0, timed = 0;
+        bool try_lock_shared() { ++immediate; return false; }
+        bool try_lock_shared_for(std::chrono::milliseconds) { ++timed; return true; }
+        void unlock_shared() {}
+    } mutex;
+    LockManager::SharedLockGuard<Counted> lock(mutex, std::defer_lock);
+    LSX_EXPECT_TRUE(lock.try_lock_shared_for(10ms));
+    LSX_EXPECT_EQ(mutex.immediate, 0);
+    LSX_EXPECT_EQ(mutex.timed, 1);
+}
+
+LSX_TEST(Condition, TwoValuesAlreadyPublishedAreConsumedOnceEach) {
+    std::mutex mutex;
+    std::queue<int> items;
+    LockManager::Condition cond;
+    std::vector<int> seen;
+    items.push(100);
+    items.push(200);
+    const bool done = true;
+    auto consume = [&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            cond.wait(lock, [&] { return done || !items.empty(); });
+            if (items.empty()) return;
+            seen.push_back(items.front());
+            items.pop();
+        }
+    };
+    std::thread a(consume), b(consume);
+    a.join();
+    b.join();
+    LSX_EXPECT_TRUE(seen == std::vector<int>({100, 200}));
 }

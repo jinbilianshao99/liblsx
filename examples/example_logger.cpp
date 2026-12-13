@@ -61,6 +61,7 @@ int main() try
     file_logger.SetLogLevel(lg::LogLevel::WARNING);
     LSX_LOG_DEBUG(file_logger, "被过滤的消息");
     file_logger.Flush();              // 读取文件验证前先刷新
+    example::check(file_logger.FileErrorCount() == 0, "文件已成功写入并关闭");
     std::ifstream input(file.path);
     std::vector<std::string> lines;
     for (std::string line; std::getline(input, line); )
@@ -69,6 +70,25 @@ int main() try
                    file_logger.GetLogLevel() == lg::LogLevel::WARNING, "切换输出方式和级别");
     example::check(lines.size() == 3 && lines.front().find("第 3 条") != std::string::npos &&
                    lines.back().find("第 5 条") != std::string::npos, "保留最近三条日志并过滤 DEBUG");
+    // 独立使用格式化器和输出器，验证源位置与实际写入的内容。
+    file_logger.SetOutputMode(lg::OutputMode::Console);
+    example::check(file_logger.GetOutputMode() == lg::OutputMode::Console, "切回控制台");
+    lg::LogFormatter formatter;
+    const auto text = formatter.Format(lg::LogLevel::INFO, "ready", "src/app.cpp", 42, "init");
+    example::check(text.find("app.cpp:42") != std::string::npos &&
+                   text.find("init") != std::string::npos, "格式化代码位置");
+    lg::ConsoleWriter console;
+    console.Write(text);
+    console.Flush();
+    example::TemporaryFile raw;
+    lg::FileWriter writer(raw.path, 1);
+    writer.Write("old");
+    writer.Write(text);
+    writer.Flush();
+    std::ifstream fileInput(raw.path);
+    std::string first;
+    example::check(std::getline(fileInput, first) && first == text && !std::getline(fileInput, first),
+                   "独立输出器只保留最后一行");
     std::cout << "文件轮转与级别过滤验证通过\n";
     return 0;
 }

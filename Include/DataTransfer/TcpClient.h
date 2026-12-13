@@ -89,7 +89,7 @@
  * ### 注意事项
  * - **平台依赖**: 底层实现依赖于具体的操作系统 API (Windows Winsock2 或 POSIX socket)。
  * - **服务器可用性**: 在调用 `create()` 之前，确保目标服务器正在监听指定的 IP 地址和端口。
- * - **连接状态**: `receive()` 返回 0 表示连接已被对端关闭（TCP 特有）。
+ * - **连接状态**: receive() 返回 0 可能是正常关闭或接收超时，旧接口不区分两者。
  * - **错误处理**: 错误信息通常会打印到 `std::cerr`，并可能通过 `receive` 方法的负返回值指示。
  * - **线程安全**: `TcpClient` 类内部通过互斥锁保证了成员变量和 socket 操作的线程安全，可以在多线程环境中使用同一个 `TcpClient` 对象进行发送和接收（但需要注意同步逻辑）。
  */
@@ -101,6 +101,8 @@
 #define LSX_TCP_CLIENT_H
 #pragma once
 // 包含全局错误锁头文件
+#include <memory>
+namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
@@ -247,11 +249,15 @@ namespace LSX_LIB
              * 存储要连接的服务器的 IP 地址和端口信息。
              */
             struct sockaddr_in serverAddr;
+            bool addrValid_ = false;
 
             /**
              * @brief 互斥锁。
              * 用于保护 TcpClient 对象的成员变量和对底层 socket 句柄的访问，确保线程安全。
              */
+            std::shared_ptr<detail::SocketSession> session_; // 单次连接独立持有句柄
+            int sendTimeoutMs_ = -1;
+            int receiveTimeoutMs_ = -1;
             std::mutex mtx; // 用于保护成员变量和socket操作的互斥锁
         };
     } // namespace DataTransfer

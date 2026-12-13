@@ -6,12 +6,12 @@
  *   1. LockGuard        —— 任意可加锁类型的 RAII 独占锁（比 std::lock_guard 更泛化）
  *   2. SharedLockGuard  —— 读写锁的共享（读）锁 RAII 封装
  *   3. MultiLockGuard   —— 原子锁定多把锁，内置死锁避免（std::scoped_lock 封装）
- *   4. Condition        —— 条件变量（强制谓词，规避虚假唤醒）
+ *   4. Condition        —— 条件变量（推荐使用谓词，规避虚假唤醒）
  *
  * 关键点：
  *   - 全部 RAII：作用域结束或抛异常时自动解锁，无需手写 unlock。
  *   - MultiLockGuard 用 std::scoped_lock 一次性拿多把锁，避免「锁顺序不同导致死锁」。
- *   - Condition 的 wait 带谓词，返回前自动重新检查条件，天然免疫虚假唤醒。
+ *   - Condition 的 wait(lock, pred) 返回前自动重新检查条件。
  */
 
 #include "example_check.h"
@@ -54,6 +54,15 @@ static void demo_lock_guard()
     t2.join();
     example::check(counter == 2000, "独占锁保护计数");
     std::cout << "  两个线程各加 1000 次，结果 " << counter << "（应为 2000）\n";
+
+    // 只有延迟加锁且尚未持锁时才调用 try_lock / try_lock_for。
+    lm::LockGuard<std::mutex> deferred(m, std::defer_lock);
+    example::check(!deferred.owns_lock() && deferred.try_lock() && deferred.owns_lock(),
+                   "延迟获取独占锁");
+    std::timed_mutex timed;
+    lm::LockGuard<std::timed_mutex> limited(timed, std::defer_lock);
+    example::check(limited.try_lock_for(std::chrono::milliseconds(100)) && limited.owns_lock(),
+                   "限时获取独占锁");
 }
 
 // ---------------------------------------------------------------------------
@@ -83,6 +92,13 @@ static void demo_shared_lock()
     r1.join();
     r2.join();
     example::check(data == 100, "共享锁与独占写锁");
+    lm::SharedLockGuard<std::shared_mutex> snapshot(rw, std::defer_lock);
+    example::check(!snapshot.owns_lock() && snapshot.try_lock_shared() && snapshot.owns_lock(),
+                   "延迟获取共享锁");
+    std::shared_timed_mutex timed;
+    lm::SharedLockGuard<std::shared_timed_mutex> limited(timed, std::defer_lock);
+    example::check(limited.try_lock_shared_for(std::chrono::milliseconds(100)) && limited.owns_lock(),
+                   "限时获取共享锁");
 }
 
 // ---------------------------------------------------------------------------
@@ -129,7 +145,7 @@ static void demo_condition()
     // 消费者：等待 ready 为真
     std::thread consumer([&]() {
         std::unique_lock<std::mutex> lock(m);
-        // 带谓词的 wait：内部循环检查 pred，免疫虚假唤醒
+        // 不带谓词的重载须写成 while (!ready) cv.wait(lock)，不能用 if。
         cv.wait(lock, [&] { return ready; });
         received = value;
         std::cout << "  [consumer] 收到 value = " << received << "\n";
@@ -137,7 +153,6 @@ static void demo_condition()
 
     // 生产者：写入数据后置 ready 并通知
     std::thread producer([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
         {
             std::lock_guard<std::mutex> lock(m);
             value = 99;

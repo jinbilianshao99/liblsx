@@ -5,8 +5,8 @@
  *  ECB / CBC / CTR 模式。密钥长度运行时选择（内部三套实例按密钥长度分发）。
  *  CBC 模式内置 PKCS#7 填充，输入可为任意长度。
  *
- * @warning ECB 模式不具备语义安全性，仅用于兼容旧协议；新设计请用 CBC/CTR。
- *          CBC/CTR 的 IV 对同一密钥绝不可重复使用。
+ * @warning ECB 仅用于兼容；新协议优先采用经过审查的认证加密实现。
+ *          CBC 要使用不可预测的新 IV；CTR 同密钥计数块不得重叠。单独使用均不提供认证。
  *
  * @author 连思鑫（jinbilianshao）
  * @date 2026-11-11
@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,8 @@ enum class AesMode : std::uint8_t
  * @code
  * #include "Crypto/Aes.h"
  *
+ * // 以下仅演示接口，固定测试密钥和 IV 不用于生产。
+ * std::vector<std::uint8_t> plaintext{1, 2, 3};
  * std::vector<std::uint8_t> key(16, 0x2B);  // AES-128
  * std::vector<std::uint8_t> iv(16, 0x00);
  *
@@ -55,7 +58,17 @@ public:
     explicit Aes(const std::vector<std::uint8_t>& key);
     explicit Aes(const std::string& key);
 
-    bool valid() const { return key_bits_ != 0; }
+    Aes(const Aes&) = default;
+    Aes& operator=(const Aes&) = default;
+    /// 移动后源对象无效，可重新赋值。
+    Aes(Aes&& other) noexcept;
+    Aes& operator=(Aes&& other) noexcept;
+
+    bool valid() const noexcept
+    {
+        return (key_bits_ == 128 || key_bits_ == 192 || key_bits_ == 256)
+            && key_.size() == static_cast<std::size_t>(key_bits_ / 8);
+    }
 
     /// ECB：data 长度必须是 16 的倍数（不做填充）
     std::vector<std::uint8_t> ecbEncrypt(const std::vector<std::uint8_t>& data) const;
@@ -71,7 +84,15 @@ public:
     std::vector<std::uint8_t> ctrXcrypt(const std::vector<std::uint8_t>& data,
                                        const std::vector<std::uint8_t>& iv) const;
 
-    /// 统一入口
+    /// 有状态入口：无值表示校验失败；合法的空结果有值。分配异常仍会抛出。
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>>
+    encryptChecked(const std::vector<std::uint8_t>& data, AesMode mode,
+                   const std::vector<std::uint8_t>& iv = {}) const;
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>>
+    decryptChecked(const std::vector<std::uint8_t>& data, AesMode mode,
+                   const std::vector<std::uint8_t>& iv = {}) const;
+
+    /// 兼容入口：空向量无法区分空结果与失败。
     std::vector<std::uint8_t> encrypt(const std::vector<std::uint8_t>& data, AesMode mode,
                                       const std::vector<std::uint8_t>& iv = {}) const;
     std::vector<std::uint8_t> decrypt(const std::vector<std::uint8_t>& data, AesMode mode,

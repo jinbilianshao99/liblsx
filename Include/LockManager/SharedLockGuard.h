@@ -26,6 +26,7 @@
  * #include "LockManager/SharedLockGuard.h" // 包含 SharedLockGuard 类定义
  * #include <iostream>
  * #include <thread>
+ * #include <mutex>
  * #include <shared_mutex> // For std::shared_mutex, std::shared_timed_mutex
  * #include <vector>
  * #include <chrono>
@@ -181,7 +182,7 @@ namespace LSX_LIB {
             /**
              * @brief 构造函数（延迟锁定）。
              * 构造一个 SharedLockGuard 对象，但不立即获取指定互斥量 `m` 的共享锁。
-             * 互斥量 `m` 必须在构造时处于未锁定状态。
+             * 构造时不改变互斥量的锁定状态。
              *
              * @param m 要管理的互斥量。
              * @param tag `std::defer_lock` 标签，指示延迟锁定。
@@ -220,7 +221,7 @@ namespace LSX_LIB {
             /**
              * @brief 尝试获取互斥量的共享锁，最多等待指定的时间。
              * 尝试获取关联互斥量的共享锁，最多等待 `timeout` 指定的时间。
-             * 此方法仅对定时共享互斥量类型 (std::shared_timed_mutex) 有效。
+             * 底层互斥量支持所给时长的 try_lock_shared_for 时使用限时尝试。
              * 对于其他共享互斥量类型，它会回退到调用 `try_lock_shared`。
              *
              * @tparam Rep 表示时间间隔的算术类型。
@@ -231,7 +232,7 @@ namespace LSX_LIB {
             template <typename Rep, typename Period>
             bool try_lock_shared_for(const std::chrono::duration<Rep, Period>& timeout) {
                 // 使用 if constexpr 在编译时根据 SharedMutexType 选择不同的行为
-                if constexpr (std::is_same_v<SharedMutexType, std::shared_timed_mutex>) {
+                if constexpr (HasTimedRead<SharedMutexType, std::chrono::duration<Rep, Period>>::value) {
                     // 对于定时共享互斥量，调用其 try_lock_shared_for 方法
                     return lock_.try_lock_for(timeout); // std::shared_lock::try_lock_for() attempts shared lock
                 } else {
@@ -253,6 +254,13 @@ namespace LSX_LIB {
             // as its purpose is RAII for shared locking. Use std::shared_lock directly for manual control.
 
         private:
+            template<class Mutex, class Duration, class = void>
+            struct HasTimedRead : std::false_type {};
+            template<class Mutex, class Duration>
+            struct HasTimedRead<Mutex, Duration,
+                std::void_t<decltype(std::declval<Mutex&>().try_lock_shared_for(
+                    std::declval<const Duration&>()))>> : std::true_type {};
+
             /**
              * @brief 底层 std::shared_lock 对象。
              * 管理关联共享互斥量的共享锁定状态和所有权。

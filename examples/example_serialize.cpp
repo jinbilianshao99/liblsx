@@ -7,7 +7,7 @@
  *   2. varint（LEB128）与 zigzag 有符号编码
  *   3. 长度前缀字符串与字节数组
  *   4. TLV 字段（对齐 protobuf wire format，未知字段可跳过）
- *   5. 读取失败置 fail 标志、不抛异常（解析不可信输入）
+ *   5. 格式错误置 fail；复制载荷时资源分配异常仍可传播
  *
  * 关键点：
  *   - 多字节整数一律小端；字符串/字节数组是「varint 长度 + 原始字节」。
@@ -81,7 +81,36 @@ int main() try
     example::check(f1.tag == 1 && f1.varint == 7 && f2.tag == 2 &&
                    std::string(f2.bytes.begin(), f2.bytes.end()) == "device-01" &&
                    !r.fail() && r.remaining() == 0, "TLV 标签、数据与结束位置");
-    example::check(v == 0 && br.fail(), "截断的 varint 置失败状态");
+    example::check(v == 0 && br.fail() && br.error() == se::ReadError::OutOfBounds,
+                   "截断的 varint 置失败状态");
+
+    // ---- 4) 固定宽度 TLV 的字节序由调用者给定。以下显式提供小端字节。----
+    se::BinaryWriter packet;
+    packet.writeU8(1); // 版本号
+    const std::uint8_t id[] = {0x78, 0x56, 0x34, 0x12};
+    packet.writeField(3, se::WireType::Fixed32, id, sizeof(id));
+    packet.writeField(99, std::string("future")); // 旧协议不处理此 tag
+    packet.writeField(4, se::WireType::Fixed64, std::vector<std::uint8_t>{1, 0, 0, 0, 0, 0, 0, 1});
+    packet.writeField(5, std::int64_t(-3)); // 读取时返回 ZigZag 编码值 5
+    {
+        se::BinaryReader fields(packet.data());
+        fields.skip(1);
+        example::check(fields.pos() == 1, "跳过固定前缀");
+        const auto idField = fields.readField();
+        const auto ignored = fields.readFieldHeader();
+        example::check(fields.skipFieldPayload(ignored, 1024), "按长度限制跳过未知字段");
+        const auto wide = fields.readField();
+        const auto signedField = fields.readField();
+        example::check(idField.tag == 3 && idField.type == se::WireType::Fixed32 &&
+                       idField.varint == 0x12345678 && ignored.tag == 99 &&
+                       wide.tag == 4 && wide.type == se::WireType::Fixed64 &&
+                       wide.varint == 0x0100000000000001ULL && signedField.tag == 5 &&
+                       se::BinaryReader::decodeZigZag(signedField.varint) == -3 && !fields.fail() && fields.remaining() == 0,
+                       "读取固定宽度、忽略未知标签、读取有符号 TLV");
+    }
+    packet.clear(); // Reader 不再引用数据后方可复用 Writer
+    packet.writeBytes(id, sizeof(id));
+    example::check(packet.size() == 1 + sizeof(id), "复用缓冲区及字节串长度前缀");
     return 0;
 }
 catch (const std::exception& error)

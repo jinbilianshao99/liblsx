@@ -6,7 +6,7 @@
  *   deflate/inflate（原始 DEFLATE）、zlib、gzip（带 CRC32 校验）、RLE、crc32/adler32。
  *
  * 关键点：
- *   - 全部返回 vector<uint8_t>，失败返回空 vector（不抛异常）。
+ *   - 旧向量接口不能区分空原文和失败；建议新代码用 encode/decode。
  *   - gzip 自带 CRC32 + ISIZE 完整性校验，解压失败（校验不过）返回空。
  *   - RLE 适合重复度高的数据（如 ADC 采样），对不重复数据会膨胀，选型注意。
  */
@@ -25,6 +25,11 @@ namespace cp = LSX_LIB::Compress;
 int main() try
 {
     std::cout << "===== Compress 压缩模块示例 =====\n";
+
+    const auto emptyFile = cp::encode(cp::Format::Gzip, {}, 1024);
+    example::check(emptyFile.ok(), "空原文生成标准 gzip 成员");
+    const auto emptyResult = cp::decode(cp::Format::Gzip, emptyFile.data, 1024);
+    example::check(emptyResult.ok() && emptyResult.data.empty(), "成功解码 0 字节原文");
 
     // 构造一段可压缩的数据（重复度高）
     std::string raw = "LIBLSX is a lightweight C++ utility library. ";
@@ -66,6 +71,22 @@ int main() try
     const std::vector<std::uint8_t> expected(raw.begin(), raw.end());
     example::check(d_back == expected && z_back == expected && g_back == expected && r_back == runs,
                    "四种压缩格式均能还原原始数据");
+    // 已知原文长度时可给 inflate 提示；实际长度仍要由调用方核对。
+    for (auto level : {cp::Level::NoCompression, cp::Level::Fastest,
+                       cp::Level::Default, cp::Level::Best}) {
+        const auto packed = cp::deflate(expected.data(), expected.size(), level);
+        example::check(cp::inflate(packed.data(), packed.size(), expected.size()) == expected,
+                       "指定级别及原文长度的 DEFLATE 回环");
+        example::check(cp::zlibDecompress(cp::zlibCompress(expected, level)) == expected &&
+                       cp::gzipDecompress(cp::gzipCompress(expected, level)) == expected,
+                       "指定级别的 zlib/gzip 回环");
+    }
+    example::check(r == std::vector<std::uint8_t>{0xAA, 4, 0xBB, 2} &&
+                   cp::rleDecode({0xAA, 0}).empty() && cp::rleDecode({0xAA}).empty(),
+                   "RLE 的值/次数布局及非法计数");
+    example::check(z.size() >= 6 && g.size() >= 18, "封装头尾长度");
+    z.back() ^= 1;
+    example::check(cp::zlibDecompress(z).empty(), "拒绝 Adler-32 损坏的 zlib 数据");
     const std::uint8_t abc[] = {'a', 'b', 'c'};
     example::check(cp::crc32(abc, sizeof(abc)) == 0x352441C2 &&
                    cp::adler32(abc, sizeof(abc)) == 0x024D0127, "完整性校验标准向量");

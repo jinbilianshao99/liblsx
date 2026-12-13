@@ -5,6 +5,8 @@
 #include "test_framework.h"
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -99,7 +101,8 @@ LSX_TEST(EventBus, SubscribeInsideHandler) {
     });
     bus.publish(EvClick{0, 0});
     bus.publish(EvKey{9});
-    LSX_EXPECT_TRUE(true);
+    LSX_EXPECT_TRUE(!new_sub_called.load());
+    LSX_EXPECT_EQ(bus.subscriberCount<EvKey>(), 0u);
 }
 
 LSX_TEST(EventBus, UnsubscribeInsideHandler) {
@@ -151,7 +154,7 @@ LSX_TEST(EventBus, MovedSubscriptionStillWorks) {
     LSX_EXPECT_EQ(bus.subscriberCount<EvData>(), std::size_t(0));
 }
 
-LSX_TEST(EventBus, ConcurrentPublishSerialize) {
+LSX_TEST(EventBus, ConcurrentPublishDeliversAllEvents) {
     EventBus::EventBus bus;
     std::atomic<int> total{0};
     auto sub = bus.subscribe<EvData>([&](const EvData& e) {
@@ -179,7 +182,7 @@ LSX_TEST(EventBus, BusDestroyInvalidatesSubscriptions) {
     bus.reset();  // 总线销毁
     LSX_EXPECT_TRUE(!sub.isValid());
     sub.unsubscribe();  // 对已销毁总线退订不崩溃
-    LSX_EXPECT_TRUE(true);
+    LSX_EXPECT_TRUE(!sub.isValid() && n == 0);
 }
 
 LSX_TEST(EventBus, MutableSubscriberKeepsStateBetweenPublications) {
@@ -191,4 +194,91 @@ LSX_TEST(EventBus, MutableSubscriberKeepsStateBetweenPublications) {
     bus.publish(0);
     bus.publish(0);
     LSX_EXPECT_EQ(observations, (std::vector<int>{1, 2}));
+}
+
+LSX_TEST(EventBus, UnsubscribeReleasesNestedSubscriptionOutsideLock) {
+    EventBus::EventBus bus;
+    auto inner = std::make_shared<EventBus::Subscription>(
+        bus.subscribe<EvClick>([](const EvClick&) {}));
+    auto outer = bus.subscribe<EvKey>([inner](const EvKey&) {});
+    inner.reset();
+    LSX_EXPECT_EQ(bus.subscriberCount<EvClick>(), 1u);
+    outer.unsubscribe();
+    LSX_EXPECT_EQ(bus.subscriberCount<EvClick>(), 0u);
+    LSX_EXPECT_EQ(bus.subscriberCount<EvKey>(), 0u);
+}
+
+LSX_TEST(EventBus, SameHandleConcurrentCancellationAndCheck) {
+    EventBus::EventBus bus;
+    std::atomic<int> calls{0};
+    EventBus::Subscription handle;
+    handle = bus.subscribe<EvKey>([&](const EvKey&) {
+        ++calls;
+        handle.unsubscribe();
+    });
+    std::vector<std::thread> workers;
+    for (int i=0; i<6; ++i) workers.emplace_back([&] {
+        for (int j=0; j<50; ++j) {
+            if (handle.isValid()) bus.publish(EvKey{1});
+            handle.unsubscribe();
+        }
+    });
+    for (auto& worker : workers) worker.join();
+    LSX_EXPECT_TRUE(!handle.isValid());
+    LSX_EXPECT_EQ(bus.subscriberCount<EvKey>(), 0u);
+    LSX_EXPECT_TRUE(calls >= 1 && calls <= 6);
+}
+
+LSX_TEST(EventBus, SnapshotChecksCancellationAndDefersNewMembers) {
+    EventBus::EventBus bus;
+    EventBus::Subscription second, later;
+    int oldCount = 0, newCount = 0;
+    auto first = bus.subscribe<int>([&](int) {
+        second.unsubscribe();
+        if (!later.isValid()) later = bus.subscribe<int>([&](int) { ++newCount; });
+    });
+    second = bus.subscribe<int>([&](int) { ++oldCount; });
+    bus.publish(1);
+    LSX_EXPECT_EQ(oldCount, 0);
+    LSX_EXPECT_EQ(newCount, 0);
+    bus.publish(2);
+    LSX_EXPECT_EQ(newCount, 1);
+}
+
+LSX_TEST(EventBus, EmptyRejectedAndThrowStopsOnlyCurrentPublication) {
+    EventBus::EventBus bus;
+    auto invalid = bus.subscribe<int>({});
+    LSX_EXPECT_TRUE(!invalid.isValid());
+    LSX_EXPECT_EQ(bus.subscriberCount<int>(), 0u);
+    auto one = bus.subscribe<int>([](int v) { if (v == 1) throw 42; });
+    int received = 0;
+    auto two = bus.subscribe<int>([&](int v) { received += v; });
+    bool thrown = false;
+    try { bus.publish(1); } catch (int e) { thrown = e == 42; }
+    LSX_EXPECT_TRUE(thrown);
+    LSX_EXPECT_EQ(received, 0);
+    bus.publish(2);
+    LSX_EXPECT_EQ(received, 2);
+}
+
+LSX_TEST(EventBus, UnsubscribeDoesNotAwaitAlreadyEnteredHandler) {
+    EventBus::EventBus bus;
+    std::promise<void> entered, release;
+    auto ready = entered.get_future();
+    auto gate = release.get_future();
+    auto owner = std::make_shared<int>(0);
+    auto handle = bus.subscribe<int>([owner, &entered, &gate](int) {
+        entered.set_value();
+        gate.wait_for(std::chrono::seconds(3));
+        ++*owner;
+    });
+    auto pending = std::async(std::launch::async, [&] { bus.publish(1); });
+    const auto state = ready.wait_for(std::chrono::seconds(2));
+    handle.unsubscribe();
+    const auto in_progress = pending.wait_for(std::chrono::seconds(0));
+    release.set_value();
+    pending.get();
+    LSX_EXPECT_EQ(state, std::future_status::ready);
+    LSX_EXPECT_EQ(in_progress, std::future_status::timeout);
+    LSX_EXPECT_EQ(*owner, 1);
 }

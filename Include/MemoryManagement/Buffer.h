@@ -5,7 +5,7 @@
  * 用于实现一个通用的、基于 std::vector<uint8_t> 的内存缓冲区。
  * 提供缓冲区的大小管理、数据填充、以及在指定偏移量进行读写操作的功能。
  * 类内部使用 std::mutex 来保证在多线程环境下的线程安全访问。
- * 支持移动语义，允许拷贝和赋值（std::vector 会处理深拷贝）。
+ * 对象含互斥锁，禁止拷贝、移动和赋值。
  * @author 连思鑫（liansixin）
  * @date 2025-5-7
  * @version 1.0
@@ -162,22 +162,8 @@
             // 内部含 std::mutex：拷贝/移动无意义（此前 = default 声明实际已被编译器拒绝），显式删除以明示契约
             Buffer(const Buffer&) = delete;
             Buffer& operator=(const Buffer&) = delete;
-            /**
-             * @brief 移动构造函数。
-             * 从源 Buffer 移动资源到当前缓冲区。
-             *
-             * @param other 源 Buffer 对象。
-             */
-            Buffer(Buffer&&) = default;
-            /**
-             * @brief 移动赋值运算符。
-             * 从源 Buffer 移动资源到当前缓冲区。
-             *
-             * @param other 源 Buffer 对象。
-             * @return 对当前 Buffer 对象的引用。
-             */
-            Buffer& operator=(Buffer&&) = default;
-
+            Buffer(Buffer&&) = delete;
+            Buffer& operator=(Buffer&&) = delete;
 
             // --- Management Functions ---
             /**

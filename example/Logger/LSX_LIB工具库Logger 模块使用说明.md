@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_logger lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_logger|verify_example_logger)$')
+(cd build/examples && ctest --output-on-failure -R '^example_logger$')
+./build/examples/x86/bin/lsx_tests test_logger.cpp
 ```
 
 [可运行源码](../../examples/example_logger.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -202,8 +203,10 @@ LSX_LIB::Logger::OutputMode currentMode = logger.GetOutputMode();
 当输出模式为 `File` 时：
 
 * **`filepath`**: 日志将写入 `LoggerConfig` 中或通过 `Logger` 构造函数设置的 `filepath` 指定的文件。如果文件不存在，会被创建。
-* **`maxLines`**: `FileWriter` 内部维护一个行缓冲区（`std::deque`）。当记录的日志行数即将超过 `maxLines` 时，最旧的一行日志会从缓冲区头部移除，新的日志从尾部加入。然后，整个缓冲区的内容会被覆写到日志文件中。这确保日志文件始终只包含最新的 `maxLines` 行日志。
-* **`Flush()`**: 您可以调用 `logger.Flush()` 方法来确保所有缓冲的日志（尤其是文件日志）立即写入到目标存储。`FileWriter` 在每次写入（并可能发生轮转）后以及析构时会自动刷新。
+* **`maxLines`**：按物理行而不是按调用次数计数。LF、CRLF 换行均可，一条消息末尾已有换行时不会再补一行空白。打开时顺序读取旧文件，仅在内存保留末尾 N 行，文件超限或末行缺换行时先整理。
+* **轮转与性能**：未满时追加，超限则在同一目录写临时快照，写入、刷新、关闭均成功后再替换原文件。每次调用中的多行只处理一次替换；保持严格单文件末 N 行时，每次超限仍需写出整个窗口，开销与保留的字节数成正比。高频路径请在业务端合并写入、限制日志级别或另选分段日志策略。
+* **路径所有权**：使用应用私有、可读写的目录及普通文件，不使用软链接。相同进程、相同规范化路径、相同上限的实例共享窗口；上限冲突会拒绝新写入器，错误计数为 1。不要用硬链接、多个进程或外部轮转程序同时管理同一文件。POSIX 快照替换后新文件仅所有者可读写。
+* **`Flush()` 与错误**：每次文件写入都会刷新并关闭；这不是断电持久化。检查 `logger.FileErrorCount()`（独立输出器用 `ErrorCount()`），而非仅检查模式。计数属于当前共享文件状态，切换到控制台前先读取；重新打开后可能重新计数。追加失败可能留下半行；轮转快照提交前失败则不覆盖旧文件。修复权限、目录或配置后可重新创建输出器。
 
     ```cpp
     logger.SetOutputMode(LSX_LIB::Logger::OutputMode::File);
@@ -211,7 +214,10 @@ LSX_LIB::Logger::OutputMode currentMode = logger.GetOutputMode();
         LSX_LOG_INFO(logger, "文件日志行 " + std::to_string(i + 1));
     }
     // 此时 "my_application.log" 文件中应包含 "文件日志行 6" 到 "文件日志行 10"
-    logger.Flush(); // 确保所有内容已写入（在此例中，Write内部的RotateLogs已完成）
+    logger.Flush();
+    if (logger.FileErrorCount() != 0) {
+        std::cerr << "日志输出异常，请检查路径、权限和磁盘可用空间" << std::endl;
+    }
     ```
 
 ### 5.4 日志格式
@@ -397,8 +403,8 @@ int main() {
 
 * **Logger 实例管理**：本模块中的 `Logger` 类本身并未实现为单例模式。您需要自行管理 `Logger` 实例的生命周期（例如，作为全局变量、静态成员，或通过依赖注入传递）。
 * **性能考虑**：日志记录，特别是文件I/O和复杂的格式化，本身具有一定的性能开销。虽然此模块已考虑线程安全，但在极高并发和性能敏感的场景下，可以考虑更高级的异步日志方案（本模块未直接提供）。
-* **文件路径与权限**：当使用文件输出时，请确保指定的 `filepath` 对于应用程序是可写的。如果路径无效或权限不足，`FileWriter` 会尝试向 `std::cerr` 输出错误信息。
-* **错误处理**：模块内部的关键错误（如无法打开日志文件）会尝试输出到 `std::cerr`。
+* **文件路径与权限**：当使用文件输出时，请确保指定的 `filepath` 对于应用程序是可写的。目录也必须允许创建和替换临时文件。
+* **错误处理**：请在文件输出模式中检查 `FileErrorCount()`；不要把错误再写回同一日志。
 * **头文件包含**：通常情况下，您只需要 `#include "Logger/Logger.h"`。
 
 ---

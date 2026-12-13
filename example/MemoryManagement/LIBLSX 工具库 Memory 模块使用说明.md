@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_memory lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_memory|verify_example_memory)$')
+(cd build/examples && ctest --output-on-failure -R '^example_memory$')
+./build/examples/x86/bin/lsx_tests test_memory.cpp
 ```
 
 [可运行源码](../../examples/example_memory.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -22,11 +23,11 @@ cmake --build build/examples --target example_memory lsx_tests
 | 每条记录恰好占固定字节数 | `FixedSizeQueue`、`CircularFixedSizeQueue`、`FixedSizePipe` | 验证错长度、满、窥视、阻塞超时；两类固定队列均拒绝满队列写入 |
 | 将一段字节共享给其他进程 | `SharedMemory` | 创建者 `Create`，使用者 `Open`，读写偏移一致，最后 `Detach/Destroy` |
 
-并发使用 `Queue<T>` 或 `FIFO<T>` 时选择 `PeekCopy()`，它会在锁内复制队首。使用原有的引用式 `Peek()` 时，调用方应保证引用使用期间队列不会被修改。
+`Queue<T>` 与 `FIFO<T>` 的 `Clear()` 先在锁内交换容器，再在锁外释放旧元素。其他持锁操作中的元素复制、移动和析构不得重入同一队列。并发使用 `Queue<T>` 或 `FIFO<T>` 时选择 `PeekCopy()`，它会在锁内复制队首。使用原有的引用式 `Peek()` 时，调用方应保证引用使用期间队列不会被修改。
 
 入口是 `MemoryManagement/lsx_memory.h`，也可以单独包含组件头。Linux `SharedMemory` 使用 System V 共享内存，作为键的路径必须先存在。对象锁只协调同一对象内部访问，跨对象或跨进程的数据协议需要额外同步。要在线程间传递带所有权的对象，并在关闭时排空队列，使用 [Channel](../Channel/README.md)。
 
-`BRAMMapper` 通过 `/dev/mem` 访问板卡映射区，`RegisterAccess` 调用平台的 `devmem`。它们需要设备权限和厂商给出的地址范围。普通示例只验证软件容器与共享内存。真机验证请使用板卡资料明确标注为可读写的测试寄存器，根据寄存器宽度在授权测试台记录写入与读回结果。
+仅 Linux 的聚合头包含以下两个设备接口。`BRAMMapper` 通过 `/dev/mem` 访问板卡映射区，`RegisterAccess` 调用平台的 `devmem`。命令启动、执行、退出或读值解析失败会抛出 `std::runtime_error`，即使工具有输出也要正常退出才算成功。它们需要设备权限和厂商给出的地址范围。普通示例只验证软件容器与共享内存。真机验证请使用板卡资料明确标注为可读写的测试寄存器，根据寄存器宽度在授权测试台记录写入与读回结果。
 
 
 ## 概述
@@ -70,7 +71,7 @@ Buffer myBuffer;
     * 缓冲区和共享内存使用 `WriteAt`/`ReadAt` 或 `Write`/`Read` 进行带偏移量的直接内存存取。
 * **状态函数:** `Is...()` (例如 `IsEmpty()`, `IsFull()`, `IsAttached()`, `IsOwner()`), `Size()`, `Capacity()`, `BlockSize()`, `BlockCount()`, `TotalSize()`, `GetAddress()`, `GetData()`.
 
-某些方法（如 `Get()`, `Pop()`, `Read()`）在操作失败（如队列空、管道空）时可能返回 `std::optional` 或 `bool` 并通过参数拷贝数据，这取决于具体的模块设计。需要抛出异常的情况（如 `Peek()` 空队列，构造函数参数无效）会使用标准 C++ 异常。
+某些方法（如 `Get()`, `Pop()`, `Read()`）在操作失败（如队列空、管道空）时可能返回 `std::optional` 或 `bool` 并通过参数拷贝数据，这取决于具体的模块设计。需要抛出异常的情况（如 FIFO 或 Queue 的引用式 `Peek()` 空队列，构造函数参数无效）会使用标准 C++ 异常。
 
 ## 线程安全说明
 
@@ -230,7 +231,7 @@ CircularQueue(size_t usable_capacity); // 创建指定可用容量的循环队�
 * `bool Put(const T& value);` : `Enqueue` 的别名。
 * `std::optional<T> Dequeue();` : 移除并返回队列头部的元素。如果队列为空，返回 `std::nullopt`。
 * `std::optional<T> Get();` : `Dequeue` 的别名。
-* `const T& Peek() const;` : 返回队列头部的元素，但不移除。如果队列为空，抛出 `std::out_of_range` 异常。
+* `std::optional<T> Peek() const;` : 返回队首元素的副本，不移除；为空时返回 `std::nullopt`。
 
 **状态函数:**
 
@@ -323,7 +324,7 @@ SharedMemory(); // 创建一个 SharedMemory 对象实例
 
 * `bool Create(const std::string& key_or_name, size_t size);` : 创建并附加到一个新的共享内存段。如果已存在同名段，通常会失败（取决于 OS 实现和标志）。`key_or_name` 用于标识共享内存段（在 POSIX 系统上通常是用于 `ftok` 的文件路径，在 Windows 上是对象名称）。`size` 为段的大小（字节）。成功返回 `true`。
 * `bool Open(const std::string& key_or_name, size_t size);` : 附加到已存在的共享内存段。`size` 用于指定映射视图的大小（通常等于或小于实际段大小）。成功返回 `true`。
-* `void Detach();` : 从当前进程的地址空间分离共享内存段。分离后，对象将不再关联到该段。
+* `void Detach();` : 从当前进程的地址空间分离共享内存段。分离后不能读写；创建者仍需 Destroy 后才能复用对象。
 * `bool Destroy();` : 标记共享内存段进行销毁。通常只有创建者才应该调用此方法。段会在最后一个进程分离后被 OS 实际删除。成功返回 `true`。
 
 **数据存取函数:**
@@ -338,7 +339,7 @@ SharedMemory(); // 创建一个 SharedMemory 对象实例
 
 * `size_t GetSize() const;` : 返回 SharedMemory 对象关联的段大小（通常是 `Create` 或 `Open` 时指定的）。
 * `bool IsAttached() const;` : 检查 SharedMemory 对象是否已成功附加到 OS 共享内存段。
-* `bool IsOwner() const;` : 检查 SharedMemory 对象实例是否是该共享内存段的创建者。
+* `bool IsOwner() const;` : 检查当前进程中的实例是否为创建者。Linux 单线程 fork 后，继承的副本不是所有者，Destroy 返回 false，析构只解除自己的映射。不要在多线程 fork 的子进程中继续使用可能持锁的 C++ 对象。Windows 映射名采用窄字符串系统 API，跨进程建议使用一致的 ASCII 名称。
 * `static bool Exists(const std::string& key_or_name);` : （概念性接口，未实现）检查一个共享内存段是否存在。
 
 **示例:**
@@ -368,7 +369,7 @@ if (shm_reader.Open("/tmp/my_shm_file", 1024)) {
 
 ### 6. Buffer 模块 (`Buffer`)
 
-实现一个可动态调整大小的内存缓冲区。
+实现一个可动态调整大小的内存缓冲区。Buffer 含互斥锁，不可拷贝或移动。Buffer、Pipe、SharedMemory 返回字节向量的读取只按实际可读长度分配；高频读可复用调用方的数组。
 
 * **用途:** 通用内存数据处理、临时存储。
 * **特点:** 可变大小，线程安全。

@@ -5,8 +5,9 @@
  * 演示内容：
  *   1. 帧头 + 帧尾 的流式帧解析（逐字节 feed，天然处理粘包/半包）
  *   2. 长度字段定帧（len_offset + len_bytes）
- *   3. 校验回调（CRC 校验失败自动丢弃帧）
+ *   3. 校验回调（sum8 校验失败自动丢弃帧）
  *   4. 一次性批量解析工具 extractFrames
+ *   5. 转义、提取载荷、清除半帧和停用转义
  *
  * 关键点：
  *   - feed 逐字节喂入，状态机内部切帧；超长帧/校验失败自动丢弃并计数。
@@ -85,14 +86,47 @@ int main() try
     std::vector<std::vector<std::uint8_t>> out;
     std::vector<std::uint8_t> raw = {0xAA, 0x55, 0x01, 0x0D, 0x0A,
                                      0xAA, 0x55, 0x02, 0x0D, 0x0A};
-    pr::extractFrames(raw.data(), raw.size(), {0xAA, 0x55}, {0x0D, 0x0A}, out);
+    const auto pending = pr::extractFrames(raw.data(), raw.size(), {0xAA, 0x55}, {0x0D, 0x0A}, out);
     std::cout << "  extractFrames 切出 " << out.size() << " 帧\n";
 
     example::check(p2.framesAccepted() == 1, "长度字段和校验通过");
     const std::uint8_t invalid[] = {0xAA, 0x55, 3, 0x10, 0x20, 0};
     p2.feed(invalid, sizeof(invalid));
     example::check(p2.framesRejected() == 1, "丢弃校验失败的帧");
-    example::check(out.size() == 2 && out[0][2] == 1 && out[1][2] == 2, "批量提取顺序");
+    example::check(pending == 0 && out.size() == 2 && out[0].size() == 5 && out[1].size() == 5 &&
+                   out[0][2] == 1 && out[1][2] == 2, "批量提取顺序");
+
+    // ---- 4) 分隔符也可以是数据。回调返回后内部缓冲会复用，需要保留时先复制。----
+    pr::FrameParser escaped(16);
+    escaped.setHeader({0xAA});
+    escaped.setEnder({0x0A});
+    escaped.setEscapeByte(0x7D);
+    std::vector<std::uint8_t> payload;
+    escaped.onFrame([&](const std::uint8_t* f, std::size_t n) {
+        const std::uint8_t* ptr = nullptr;
+        std::size_t size = 0;
+        example::check(pr::FrameParser::contentOf(f, n, 1, 1, &ptr, &size), "截取载荷");
+        payload.assign(ptr, ptr + size);
+    });
+    const std::uint8_t quoted[] = {0xAA, 0x7D, 0x0A, 0x0A};
+    escaped.feed(quoted, sizeof(quoted));
+    example::check(payload == std::vector<std::uint8_t>{0x0A}, "转义后的换行属于载荷");
+    escaped.feed(0xAA);
+    escaped.reset();
+    example::check(escaped.pending() == 0 && escaped.framesAccepted() == 1, "清除半帧但保留计数");
+    escaped.disableEscape();
+    escaped.feed(quoted, 3);
+    example::check(payload == std::vector<std::uint8_t>{0x7D}, "关闭转义后按原字节读取");
+
+    // 长度为解码后的长度。最后一个载荷字节被转义时，不需要额外 feed 字节。
+    pr::FrameParser lengths(16);
+    lengths.setHeader({0xAA});
+    lengths.setLengthField(0, 2);
+    lengths.setEscapeByte(0x7D);
+    const std::uint8_t byLength[] = {0xAA, 1, 0, 0x7D, 0x7D};
+    lengths.feed(byLength, sizeof(byLength));
+    example::check(lengths.framesAccepted() == 1 && lengths.pending() == 0,
+                   "转义末字节到达即完成长度帧");
     return 0;
 }
 catch (const std::exception& error)

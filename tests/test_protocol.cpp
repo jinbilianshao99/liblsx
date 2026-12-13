@@ -231,3 +231,180 @@ LSX_TEST(FrameParser, EscapedDelimiterPrefixStaysInPayload) {
     LSX_EXPECT_EQ(frames.size(), 1u);
     LSX_EXPECT_TRUE(frames.front() == expected);
 }
+
+LSX_TEST(FrameParser, EscapedLastByteCompletesLengthFrameImmediately) {
+    FrameParser parser(4);
+    parser.setHeader({0xAA});
+    parser.setEscapeByte(0x7D);
+    parser.setLengthField(0, 1);
+    std::vector<std::vector<std::uint8_t>> frames;
+    parser.onFrame([&](const std::uint8_t* p, std::size_t n) { frames.emplace_back(p, p + n); });
+    const std::uint8_t start[] = {0xAA, 2, 0x42, 0x7D};
+    parser.feed(start, sizeof(start));
+    LSX_EXPECT_EQ(parser.pending(), 3u);
+    LSX_EXPECT_TRUE(frames.empty());
+    parser.feed(0x7D);
+    LSX_EXPECT_EQ(frames.size(), 1u);
+    LSX_EXPECT_EQ(frames.front(), std::vector<std::uint8_t>({0xAA, 2, 0x42, 0x7D}));
+    LSX_EXPECT_EQ(parser.pending(), 0u);
+    const std::uint8_t next[] = {0xAA, 1, 0x55};
+    parser.feed(next, sizeof(next));
+    LSX_EXPECT_EQ(frames.size(), 2u);
+    LSX_EXPECT_EQ(frames.back(), std::vector<std::uint8_t>({0xAA, 1, 0x55}));
+    LSX_EXPECT_EQ(parser.framesRejected(), 0u);
+}
+
+LSX_TEST(FrameParser, LengthFieldFourBytesWithOffsetAndEmptyPayload) {
+    FrameParser parser(16);
+    parser.setHeader({0xAA});
+    parser.setLengthField(1, 4); // 1 字节类型，随后是 4 字节小端长度
+    std::vector<std::size_t> lengths;
+    parser.onFrame([&](const std::uint8_t*, std::size_t n) { lengths.push_back(n); });
+    const std::uint8_t twoFrames[] = {0xAA, 5, 0, 0, 0, 0, 0xAA, 6, 2, 0, 0, 0, 9, 10};
+    parser.feed(twoFrames, sizeof(twoFrames));
+    LSX_EXPECT_EQ(lengths, std::vector<std::size_t>({6, 8}));
+    LSX_EXPECT_EQ(parser.framesAccepted(), 2u);
+    LSX_EXPECT_EQ(parser.pending(), 0u);
+}
+
+LSX_TEST(FrameParser, DisableEscapeRestoresLiteralByte) {
+    FrameParser parser;
+    parser.setHeader({0xAA});
+    parser.setEnder({0x0A});
+    parser.setEscapeByte(0x1B);
+    parser.disableEscape();
+    std::vector<std::uint8_t> frame;
+    parser.onFrame([&](const std::uint8_t* p, std::size_t n) { frame.assign(p, p + n); });
+    const std::uint8_t bytes[] = {0xAA, 0x1B, 0x0A};
+    parser.feed(bytes, sizeof(bytes));
+    LSX_EXPECT_EQ(frame, std::vector<std::uint8_t>(bytes, bytes + sizeof(bytes)));
+    LSX_EXPECT_EQ(parser.framesAccepted(), 1u);
+}
+
+LSX_TEST(FrameParser, DelimiterSuffixAloneIsPayloadAtEverySplit) {
+    // 多次遇到帧尾的最后一个字节，只有完整匹配才能结束当前帧。
+    const std::vector<std::uint8_t> stream = {
+        0xAA, 'X', 'Z', 'Y', 'Z', 'X', 'Y', 'Z', 0xAA, 'Z', 'X', 'Y', 'Z'
+    };
+    const std::vector<std::vector<std::uint8_t>> expected = {
+        {0xAA, 'X', 'Z', 'Y', 'Z', 'X', 'Y', 'Z'}, {0xAA, 'Z', 'X', 'Y', 'Z'}
+    };
+    for (std::size_t split = 0; split <= stream.size(); ++split) {
+        FrameParser parser(8);
+        parser.setHeader({0xAA});
+        parser.setEnder({'X', 'Y', 'Z'});
+        std::vector<std::vector<std::uint8_t>> frames;
+        parser.onFrame([&](const std::uint8_t* p, std::size_t n) { frames.emplace_back(p, p + n); });
+        parser.feed(stream.data(), split);
+        parser.feed(stream.data() + split, stream.size() - split);
+        LSX_EXPECT_EQ(frames, expected);
+        LSX_EXPECT_EQ(parser.pending(), 0u);
+        LSX_EXPECT_EQ(parser.framesRejected(), 0u);
+    }
+}
+
+LSX_TEST(FrameParser, CallbackCanResetAndSelectNextDelimiter) {
+    FrameParser parser(16);
+    parser.setHeader({0xAA});
+    parser.setEnder({0x0D, 0x0A});
+    parser.setEscapeByte(0x7D);
+    std::vector<std::vector<std::uint8_t>> frames;
+    parser.onFrame([&](const std::uint8_t* p, std::size_t n) {
+        // 回调同步执行。先复制完整帧，再重置并递交完整的嵌套帧。
+        frames.emplace_back(p, p + n);
+        if (frames.size() == 1) {
+            parser.reset();
+            parser.setEnder({0xFF});
+            const std::uint8_t nested[] = {0xAA, 0x7D, 0xFF, 0xFF};
+            parser.feed(nested, sizeof(nested));
+        }
+    });
+    const std::uint8_t input[] = {0xAA, 1, 0x0D, 0x0A, 0xAA, 2, 0xFF};
+    parser.feed(input, sizeof(input));
+    const std::vector<std::vector<std::uint8_t>> expected = {
+        {0xAA, 1, 0x0D, 0x0A}, {0xAA, 0xFF, 0xFF}, {0xAA, 2, 0xFF}
+    };
+    LSX_EXPECT_EQ(frames, expected);
+    LSX_EXPECT_EQ(parser.framesAccepted(), 3u);
+    LSX_EXPECT_EQ(parser.framesRejected(), 0u);
+    LSX_EXPECT_EQ(parser.pending(), 0u);
+}
+
+LSX_TEST(FrameParser, NestedFrameAtEverySplitKeepsOuterViewAndPending) {
+    const std::uint8_t first[] = {'<', '1', '>'};
+    const std::uint8_t second[] = {'<', '2', '>'};
+    for (std::size_t split = 0; split <= sizeof(second); ++split) {
+        FrameParser p(8);
+        p.setHeader({'<'}); p.setEnder({'>'});
+        std::vector<std::string> frames;
+        p.onFrame([&](const std::uint8_t* data, std::size_t n) {
+            frames.emplace_back(reinterpret_cast<const char*>(data), n);
+            if (frames.size() == 1) {
+                LSX_EXPECT_EQ(p.pending(), 0u);
+                p.feed(second, split);
+                LSX_EXPECT_EQ(std::string(reinterpret_cast<const char*>(data), n), "<1>");
+            }
+        });
+        p.feed(first, sizeof(first));
+        LSX_EXPECT_EQ(p.pending(), split % sizeof(second));
+        p.feed(second + split, sizeof(second) - split);
+        LSX_EXPECT_EQ(frames, std::vector<std::string>({"<1>", "<2>"}));
+        LSX_EXPECT_EQ(p.framesAccepted(), 2u);
+        LSX_EXPECT_EQ(p.framesRejected(), 0u);
+        LSX_EXPECT_EQ(p.pending(), 0u);
+    }
+}
+
+LSX_TEST(FrameParser, ExceptionsLeaveNextFrameIndependent) {
+    FrameParser p(8);
+    p.setHeader({'<'}); p.setEnder({'>'});
+    auto send = [&](const std::string& frame) {
+        p.feed(reinterpret_cast<const std::uint8_t*>(frame.data()), frame.size());
+    };
+    p.setCheckCallback([](const std::uint8_t*, std::size_t) -> bool {
+        throw std::runtime_error("check");
+    });
+    bool threw = false;
+    try { send("<1>"); } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw);
+    LSX_EXPECT_EQ(p.pending(), 0u);
+    LSX_EXPECT_EQ(p.framesRejected(), 1u);
+    p.setCheckCallback({});
+    p.onFrame([&](const std::uint8_t*, std::size_t) {
+        send("<3");
+        throw std::runtime_error("frame");
+    });
+    threw = false;
+    try { send("<2>"); } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw);
+    LSX_EXPECT_EQ(p.pending(), 2u);
+    std::string last;
+    p.onFrame([&](const std::uint8_t* data, std::size_t n) {
+        last.assign(reinterpret_cast<const char*>(data), n);
+    });
+    send(">");
+    LSX_EXPECT_EQ(last, "<3>");
+    p.clearFrameCallback();
+    p.reset();
+    send("<4>");
+    LSX_EXPECT_EQ(last, "<3>");
+    p.onFrame([&](const std::uint8_t*, std::size_t) { last = "again"; });
+    p.onFrame({});
+    send("<5>");
+    LSX_EXPECT_EQ(last, "again");
+    LSX_EXPECT_EQ(p.framesAccepted(), 4u);
+    LSX_EXPECT_EQ(p.framesRejected(), 1u);
+}
+
+LSX_TEST(FrameParser, Crc8CoverageIncludesChecksumOnlyFrame) {
+    FrameParser p(16);
+    p.setHeader({'<'});
+    p.setEnder({'>'});
+    p.setCheckCallback([](const std::uint8_t* d, std::size_t n) {
+        return n != 0 && Checksum::Crc8::calc(d, n - 1) == d[n - 1];
+    });
+    const std::uint8_t stream[] = {'<', '>', '<', 0, '>', '<', 1, 2, 3, 0x48, '>'};
+    p.feed(stream, sizeof(stream));
+    LSX_EXPECT_EQ(p.framesRejected(), 1u);
+    LSX_EXPECT_EQ(p.framesAccepted(), 2u);
+}

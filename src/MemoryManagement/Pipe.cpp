@@ -77,10 +77,7 @@ namespace LSX_LIB {
         }
 
         std::vector<uint8_t> Pipe::Read(size_t size) {
-            std::vector<uint8_t> buffer(size);
-            size_t bytes_read = Read(buffer.data(), size);
-            buffer.resize(bytes_read); // Resize vector to actual bytes read
-            return buffer;
+            return ReadBlocking(size, 0);
         }
 
         size_t Pipe::Peek(uint8_t *buffer, size_t size) const {
@@ -98,59 +95,45 @@ namespace LSX_LIB {
         }
 
         std::vector<uint8_t> Pipe::Peek(size_t size) const {
-            std::vector<uint8_t> buffer(size);
-            size_t bytes_peeked = Peek(buffer.data(), size);
-            buffer.resize(bytes_peeked);
-            return buffer;
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto end = byte_stream_.begin() + std::min(size, byte_stream_.size());
+            return {byte_stream_.begin(), end};
         }
 
 
 // --- Data Access Functions (Blocking) ---
+        namespace {
+        bool waitForBytes(std::unique_lock<std::mutex>& lock, std::condition_variable& cv,
+                          const std::deque<uint8_t>& bytes, long timeout_ms) {
+            const auto ready = [&] { return !bytes.empty(); };
+            if (timeout_ms == 0) return ready();
+            if (timeout_ms > 0)
+                return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready);
+            cv.wait(lock, ready);
+            return true;
+        }
+        } // namespace
+
         size_t Pipe::ReadBlocking(uint8_t *buffer, size_t size, long timeout_ms) {
-            if (buffer == nullptr || size == 0) {
-                return 0;
-            }
-            std::unique_lock<std::mutex> lock(mutex_); // Use unique_lock for condition variables
-
-            if (byte_stream_.empty()) {
-                if (timeout_ms == 0) { // Non-blocking mode
-                    // std::cout << "Pipe: ReadBlocking (non-blocking) empty." << std::endl; // Use logging
-                    return 0;
-                } else if (timeout_ms > 0) { // Timed wait
-                    auto duration = std::chrono::milliseconds(timeout_ms);
-                    // wait_for returns false if the timeout elapsed without notification
-                    if (!cv_read_.wait_for(lock, duration, [&] { return !byte_stream_.empty(); })) {
-                        // std::cout << "Pipe: ReadBlocking timed out." << std::endl; // Use logging
-                        return 0; // Timeout
-                    }
-                } else { // Infinite wait
-                    // std::cout << "Pipe: ReadBlocking waiting indefinitely." << std::endl; // Use logging
-                    cv_read_.wait(lock, [&] { return !byte_stream_.empty(); }); // Wait until not empty
-                }
-                // If we reached here, the queue is not empty (or we woke up spuriously and checked again)
-                // Check again if queue is still empty after wait.
-                if (byte_stream_.empty()) {
-                    // std::cout << "Pipe: ReadBlocking woke up but still empty." << std::endl; // Use logging
-                    return 0; // Still empty
-                }
-            }
-
-            // Now read, similar to non-blocking Read
-            size_t bytes_to_read = std::min(size, byte_stream_.size());
-            std::copy(byte_stream_.begin(), byte_stream_.begin() + bytes_to_read, buffer);
-            byte_stream_.erase(byte_stream_.begin(), byte_stream_.begin() + bytes_to_read);
-            // std::cout << "Pipe: ReadBlocking got " << bytes_to_read << " bytes." << std::endl; // Use logging
-            // cv_write_.notify_all(); // Notify writers (if bounded pipe)
-            return bytes_to_read;
+            if (!buffer || !size) return 0;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!waitForBytes(lock, cv_read_, byte_stream_, timeout_ms)) return 0;
+            const auto n = std::min(size, byte_stream_.size());
+            const auto end = byte_stream_.begin() + n;
+            std::copy(byte_stream_.begin(), end, buffer);
+            byte_stream_.erase(byte_stream_.begin(), end);
+            return n;
         }
 
         std::vector<uint8_t> Pipe::ReadBlocking(size_t size, long timeout_ms) {
-            std::vector<uint8_t> buffer(size);
-            size_t bytes_read = ReadBlocking(buffer.data(), size, timeout_ms);
-            buffer.resize(bytes_read);
-            return buffer;
+            if (!size) return {};
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!waitForBytes(lock, cv_read_, byte_stream_, timeout_ms)) return {};
+            const auto end = byte_stream_.begin() + std::min(size, byte_stream_.size());
+            std::vector<uint8_t> result(byte_stream_.begin(), end);
+            byte_stream_.erase(byte_stream_.begin(), end);
+            return result;
         }
-
 
         size_t Pipe::WriteBlocking(const uint8_t *data, size_t size, long timeout_ms) {
             (void)timeout_ms; // 阻塞式写入：一直等到写出，timeout_ms 为预留参数

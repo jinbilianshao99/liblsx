@@ -1,4 +1,5 @@
 #include "UdpMulticast.h"
+#include "UdpRead.h"
 #include <cstring>
 #include <limits>
 #include <algorithm>
@@ -10,6 +11,10 @@ namespace LSX_LIB::DataTransfer
     UdpMulticast::UdpMulticast(const std::string& mcastIp, uint16_t port)
         : groupIp(mcastIp)
     {
+#ifdef _WIN32
+        // 明确引用初始化符号，避免静态链接器丢弃独立初始化单元。
+        (void)detail::ensureWinsock();
+#endif
         std::memset(&groupAddr, 0, sizeof(groupAddr));
         groupAddr.sin_family = AF_INET;
         groupAddr.sin_port = htons(port);
@@ -33,6 +38,9 @@ namespace LSX_LIB::DataTransfer
 
     bool UdpMulticast::create()
     {
+#ifdef _WIN32
+        if (!detail::ensureWinsock()) return false;
+#endif
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx);
         if (!addr_valid_)
         {
@@ -46,6 +54,7 @@ namespace LSX_LIB::DataTransfer
 #else
         if (sockfd >= 0) return true;
 #endif
+        auto pending = std::make_shared<detail::SocketSession>();
 
 #ifdef _WIN32
   sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -129,14 +138,23 @@ namespace LSX_LIB::DataTransfer
         if (setsockopt(sockfd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
                        &mreq, sizeof(mreq)) < 0)
         {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpMulticast::create: setsockopt(IP_ADD_MEMBERSHIP) failed. Error: " << strerror(errno) <<
-                std::endl;
-            closeUnlocked(); // 已持有 mtx，走不加锁内部实现
+            const int error = errno; // Leave the actual join failure available to the caller.
+            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
+            std::cerr << "[LIBLSX] UdpMulticast::create: setsockopt(IP_ADD_MEMBERSHIP) failed. Error: "
+                      << strerror(error) << std::endl;
+            closeUnlocked();
+            errno = error;
             return false;
         }
 #endif
 
+        if (!detail::applyTimeouts(sockfd, sendTimeoutMs_, receiveTimeoutMs_))
+        {
+            closeUnlocked();
+            return false;
+        }
+        pending->handle = sockfd;
+        session_ = std::move(pending);
         return true;
     }
 
@@ -155,120 +173,28 @@ namespace LSX_LIB::DataTransfer
             return false;
         }
 
-        // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
-        int intSize = static_cast<int>(size);
-        if (intSize < 0 || static_cast<size_t>(intSize) != size)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] UdpMulticast::send: Data size too large for sendto." << std::endl;
-            return false;
-        }
-
-
-        // 发送数据报到多播组地址
-        size_t totalSent = 0;
-        while (totalSent < size)
-        {
-            int sent = ::sendto(sockfd, reinterpret_cast<const char*>(data + totalSent),
-                                static_cast<int>(size - totalSent), 0,
-                                reinterpret_cast<struct sockaddr*>(&groupAddr), sizeof(groupAddr));
-
-            if (sent < 0)
-            {
-#ifdef _WIN32
-      LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-      std::cerr << "[LIBLSX] UdpMulticast::send: sendto failed. Error: " << WSAGetLastError() << std::endl;
-#else
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] UdpMulticast::send: sendto failed. Error: " << strerror(errno) << std::endl;
-#endif
-                return false;
-            }
-            if (sent == 0 && intSize > 0)
-            {
-                // 请求发送但实际发送0字节，这对于 sendto 来说通常不应该发生，除非是非阻塞 socket 且发送缓冲区满
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-                std::cerr << "[LIBLSX] UdpMulticast::send: Warning - sendto wrote 0 bytes (" << sent << "/" << intSize <<
-                    "), check non-blocking mode or error." << std::endl;
-                return false; // 视为失败
-            }
-            totalSent += sent;
-        }
-        return totalSent == size; // 对于 UDP 数据报，通常一次发送成功
+        // UDP 保留报文边界：包括长度为零的报文，每次调用只发一份。
+        if ((!data && size != 0) || size > 65507u) return false;
+        const char empty = 0;
+        const auto sent = ::sendto(sockfd, data ? reinterpret_cast<const char*>(data) : &empty,
+                                   static_cast<int>(size), 0,
+                                   reinterpret_cast<const sockaddr*>(&groupAddr), sizeof(groupAddr));
+        return sent >= 0 && static_cast<size_t>(sent) == size;
     }
 
     int UdpMulticast::receive(uint8_t* buffer, size_t size)
     {
-        // 修改了函数签名
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpMulticast::receive: Socket not created or closed." << std::endl;
-            return -1; // 指示错误
-        }
-
-        // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
-        int intSize = static_cast<int>(size);
-        if (intSize < 0 || static_cast<size_t>(intSize) != size)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] UdpMulticast::receive: Buffer size too large for recvfrom chunk size." << std::endl;
-            return -1;
-        }
-
-        // 从多播组接收一个数据报
-        int received;
-        do {
-            received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
-                                  intSize, 0, nullptr, nullptr);
-#ifdef _WIN32
-        } while (received < 0 && WSAGetLastError() == WSAEINTR);
-#else
-        } while (received < 0 && errno == EINTR);
-#endif // 丢弃发送者信息
-
-        if (received < 0)
-        {
-#ifdef _WIN32
-    int err = WSAGetLastError();
-    // 处理超时/非阻塞情况
-    if (err == WSAETIMEDOUT) {
-      // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-      // std::cerr << "UdpMulticast::receive: recvfrom timed out." << std::endl; // 超时可能不是错误
-      return 0; // 将超时视为读取 0 字节
+        sockaddr_in peer{};
+        return receiveDatagram(buffer, size, peer).legacyCount();
     }
-    if (err == WSAEWOULDBLOCK) {
-            // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-      // std::cerr << "UdpMulticast::receive: recvfrom would block." << std::endl; // 非阻塞模式下当前无数据
-            return 0; // 将无可读数据视为读取 0 字节
-        }
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-      std::cerr << "[LIBLSX] UdpMulticast::receive: recvfrom failed. Error: " << err << std::endl;
-        }
-#else
-            // 处理超时/非阻塞情况
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-            {
-                // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-                // std::cerr << "UdpMulticast::receive: recvfrom would block/EAGAIN." << std::endl; // 非阻塞模式下当前无数据
-                return 0; // 将无可读数据视为读取 0 字节
-            }
-            {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] UdpMulticast::receive: recvfrom failed. Error: " << strerror(errno) << std::endl;
-            }
-#endif
-            return -1; // 指示错误
-        }
 
-        return received; // 返回读取到的字节数 (>= 0)
+    UdpReceive UdpMulticast::receiveDatagram(uint8_t* buffer, size_t size, sockaddr_in& peer)
+    {
+        std::unique_lock<std::mutex> lock(mtx);
+        const auto session = session_;
+        const int timeout = receiveTimeoutMs_;
+        lock.unlock();
+        return detail::readDatagram(session, buffer, size, peer, timeout);
     }
 
     void UdpMulticast::close()
@@ -281,36 +207,14 @@ namespace LSX_LIB::DataTransfer
     {
         // 调用方已持有 mtx（close() 或 create() 错误路径），此处不可再加锁。
 
-        // 在关闭套接字前离开多播组 (可选，但好的实践)
-#ifdef _WIN32
-        if (sockfd != INVALID_SOCKET)
-#else
-        if (sockfd >= 0)
-#endif
-        {
-#ifdef _WIN32
-    struct ip_mreq mreq;
-    mreq.imr_multiaddr.s_addr = groupAddr.sin_addr.s_addr;
-    mreq.imr_interface.s_addr = htonl(INADDR_ANY); // 在任何接口上离开
-    setsockopt(sockfd, IPPROTO_IP, IP_DROP_MEMBERSHIP,
-      reinterpret_cast<const char*>(&mreq), sizeof(mreq)); // 清理时忽略错误
-    closesocket(sockfd);
-    sockfd = INVALID_SOCKET; // 设置句柄为无效状态
-#else
-            struct ip_mreq mreq;
-            mreq.imr_multiaddr.s_addr = groupAddr.sin_addr.s_addr;
-            mreq.imr_interface.s_addr = htonl(INADDR_ANY); // 在任何接口上离开
-            setsockopt(sockfd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq)); // 清理时忽略错误
-            ::close(sockfd);
-            sockfd = -1; // 设置句柄为无效状态
-#endif
-            // WSACleanup 由 WinsockManager 处理
-            // {
-            //     std::lock_guard<std::mutex> lock_out(g_error_mutex); // 锁定输出
-            //     std::cout << "UdpMulticast: Socket closed." << std::endl;
-            // }
+        if (sockfd != detail::invalidHandle) {
+            ip_mreq request{};
+            request.imr_multiaddr = groupAddr.sin_addr;
+            request.imr_interface.s_addr = htonl(INADDR_ANY);
+            ::setsockopt(sockfd, IPPROTO_IP, IP_DROP_MEMBERSHIP,
+                         reinterpret_cast<const char*>(&request), sizeof(request));
         }
-
+        detail::detach(session_, sockfd, false);
     }
 
     UdpMulticast::~UdpMulticast()
@@ -320,29 +224,13 @@ namespace LSX_LIB::DataTransfer
 
     bool UdpMulticast::setSendTimeout(int timeout_ms)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
-            return false;
-
-        return detail::setSocketTimeout(sockfd, SO_SNDTIMEO, timeout_ms);
+        std::lock_guard<std::mutex> lock(mtx);
+        return detail::configureTimeout(sockfd, SO_SNDTIMEO, timeout_ms, sendTimeoutMs_);
     }
 
     bool UdpMulticast::setReceiveTimeout(int timeout_ms)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
-            return false;
-
-        return detail::setSocketTimeout(sockfd, SO_RCVTIMEO, timeout_ms);
+        std::lock_guard<std::mutex> lock(mtx);
+        return detail::configureTimeout(sockfd, SO_RCVTIMEO, timeout_ms, receiveTimeoutMs_);
     }
 } // namespace LSX_LIB

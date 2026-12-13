@@ -26,6 +26,7 @@
  * enum class E { Start, Stop };
  * struct Ctx { int ticks = 0; };
  *
+ * Ctx ctx;
  * LSX_LIB::StateMachine::StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
  * fsm.addTransition(S::Idle, E::Start, S::Running);
  * fsm.addTransition(S::Running, E::Stop, S::Stopped);
@@ -199,7 +200,11 @@ public:
         TimeoutDef td{from, ms, e};
         timeouts_.push_back(td);
         // 若当前就处于该状态，立即启动计时
-        if (equal(from, current_)) armTimeoutsForCurrent();
+        if (equal(from, current_))
+        {
+            try { active_timeouts_.push_back(makeActive(td)); }
+            catch (...) { timeouts_.pop_back(); throw; }
+        }
     }
 
     /// 全局观察钩子（每次尝试转换后调用，含失败）
@@ -221,37 +226,20 @@ public:
     TransitionResult dispatch(Event e)
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        queue_.push_back(e);
-        if (pumping_)
-            return TransitionResult::Busy;   // 事件已入队，由外层泵处理
-
-        pumping_ = true;
-        // 用户 guard/action/onEntry/onExit 抛异常时也要复位 pumping_，
-        // 否则之后所有 dispatch 永远返回 Busy，状态机永久卡死。
-        struct PumpGuard {
-            bool* flag;
-            ~PumpGuard() { *flag = false; }
-        } pump_guard{&pumping_};
-        TransitionResult result = TransitionResult::NoTransition;
-        while (!queue_.empty())
-        {
-            Event cur = queue_.front();
-            queue_.pop_front();
-            result = processOne(cur);
-        }
-        return result;
+        return enqueue(std::move(e), false);
     }
 
-    /// 在状态机锁下验证事件仍然有效，再将事件派发。
+    /// 谓词仅在入队时调用；若实际处理时状态已重新进入（含自转换），丢弃排队事件。
     template <typename Predicate>
     TransitionResult dispatchIf(Event event, Predicate&& valid)
     {
         std::lock_guard<std::recursive_mutex> lock(mtx_);
         if (!valid(current_)) return TransitionResult::NoTransition;
-        return dispatch(std::move(event));
+        return enqueue(std::move(event), true);
     }
 
     /// 时间驱动（嵌入式主循环里调用）：now_ms 单调递增毫秒
+    /// 逻辑钟初值为 0；若使用绝对毫秒数，先 tick(start_ms) 再注册超时。
     /// 返回本次触发的超时事件数量
     std::size_t tick(std::int64_t now_ms)
     {
@@ -259,7 +247,7 @@ public:
         time_ms_ = now_ms;
         // 先快照所有到期事件，再统一派发。
         // 不能边遍历 active_timeouts_ 边 dispatch：dispatch 里的状态转换会
-        // 调 armTimeoutsForCurrent() 清空整个 vector，使循环持有的迭代器
+        // 替换当前状态的超时 vector，使循环持有的迭代器
         // 失效（UB），且后续到期项被静默丢失。
         // 注意（快照语义）：到期事件按快照时的状态收集，统一派发时若前面的
         // 事件已让状态转换，后续事件仍会在【新状态】下派发——这是"全部到期
@@ -329,7 +317,7 @@ public:
         std::ostringstream out;
         out << "digraph fsm {\n";
         out << "  rankdir=LR;\n";
-        out << "  \"S*\" [label=\"ANY\", shape=box, style=dashed];\n";
+        out << "  \"ANY\" [label=\"ANY\", shape=box, style=dashed];\n";
         // 节点
         std::vector<State> seen;
         auto addNode = [&](const State& s) {
@@ -338,25 +326,25 @@ public:
             // 修复：旧实现把 shape 嵌进 label 并多出一个 ]，
             // 输出 "S42" [label="Running" [shape=doublecircle]] —— Graphviz 无法解析。
             // 正确写法是同一属性列表内并列 label 与 shape。
-            out << "  \"S" << keyOf(s) << "\" [label=\"" << nameOf(s)
+            out << "  \"S" << nameOf(s) << "\" [label=\"" << nameOf(s)
                 << "\"" << (equal(s, current_) ? ", shape=doublecircle" : "") << "];\n";
         };
         addNode(current_);
-        for (const auto& [k, node] : nodes_) { (void)k; addNode(node.id); }
+        for (const auto& [k, node] : nodes_) { (void)k; addNode(node.id); if (node.has_parent) addNode(node.parent); }
         for (const auto& t : transitions_) { if (!t.any_from) addNode(t.from); addNode(t.to); }
         // 层次边
         for (const auto& [k, node] : nodes_)
         {
             (void)k;
             if (node.has_parent)
-                out << "  \"S" << keyOf(node.id) << "\" -> \"S"
-                    << keyOf(node.parent) << "\" [style=dotted];\n";
+                out << "  \"S" << nameOf(node.id) << "\" -> \"S"
+                    << nameOf(node.parent) << "\" [style=dotted];\n";
         }
-        // 转换边（通配转换用 * 节点表示任意来源）
+        // 转换边（通配转换用 ANY 节点表示任意来源）
         for (const auto& t : transitions_)
         {
-            out << "  \"S" << (t.any_from ? std::string("*") : "S" + keyOf(t.from))
-                << "\" -> \"S" << keyOf(t.to)
+            out << "  \"" << (t.any_from ? std::string("ANY") : "S" + nameOf(t.from))
+                << "\" -> \"S" << nameOf(t.to)
                 << "\" [label=\"" << nameOf(t.event)
                 << (t.guard ? " [g]" : "") << "\"];\n";
         }
@@ -368,11 +356,42 @@ public:
     void forceState(State s)
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        current_ = s;
-        armTimeoutsForCurrent();
+        commitState(s);
     }
 
 private:
+    template <typename, typename, typename> friend class TimerDriven;
+    struct QueuedEvent
+    {
+        Event event;
+        bool conditional;
+        std::uint64_t generation;
+    };
+
+    // 只返回首个事件的结果；动作/回调抛出时丢弃本轮尚未处理的重入事件。
+    TransitionResult enqueue(Event e, bool conditional)
+    {
+        queue_.push_back({std::move(e), conditional, generation_});
+        if (pumping_) return TransitionResult::Busy;
+        pumping_ = true;
+        struct PumpGuard {
+            StateMachine& owner;
+            ~PumpGuard() { owner.queue_.clear(); owner.pumping_ = false; }
+        } cleanup{*this};
+        TransitionResult first = TransitionResult::NoTransition;
+        bool initial = true;
+        while (!queue_.empty())
+        {
+            auto cur = std::move(queue_.front());
+            queue_.pop_front();
+            if (cur.conditional && cur.generation != generation_) continue;
+            const auto result = processOne(cur.event);
+            if (initial) first = result;
+            initial = false;
+        }
+        return first;
+    }
+
     struct TimeoutDef
     {
         State from{};
@@ -459,37 +478,51 @@ private:
         // 转移动作
         if (t->action) t->action(ctx_);
 
-        current_ = to;
+        // 提交边界：入口和用户观察者在新状态、计时器与历史一致后才会执行。
+        commitState(to);
+        pushHistory(HistoryT{from, e, to, time_ms_, false});
         // onEntry
         {
             auto it = nodes_.find(to);
             if (it != nodes_.end() && it->second.on_entry) it->second.on_entry(ctx_);
         }
 
-        armTimeoutsForCurrent();
-        HistoryT h{from, e, to, time_ms_, false};
-        pushHistory(h);
         notify(from, e, to, TransitionResult::Ok);
         return TransitionResult::Ok;
     }
 
-    void armTimeoutsForCurrent()
+    ActiveTimeout makeActive(const TimeoutDef& td) const
     {
-        active_timeouts_.clear();
+        const auto hi = (std::numeric_limits<std::int64_t>::max)();
+        const auto lo = (std::numeric_limits<std::int64_t>::min)();
+        const auto due = td.ms > 0 && time_ms_ > hi - td.ms ? hi :
+                         td.ms < 0 && time_ms_ < lo - td.ms ? lo : time_ms_ + td.ms;
+        return {due, td.event};
+    }
+
+    void commitState(const State& target)
+    {
+        std::vector<ActiveTimeout> next;
         for (const auto& td : timeouts_)
-        {
-            if (equal(td.from, current_))
-            {
-                ActiveTimeout at;
-                const auto max = std::numeric_limits<std::int64_t>::max();
-                const auto min = std::numeric_limits<std::int64_t>::min();
-                if (td.ms > 0 && time_ms_ > max - td.ms) at.due_ms = max;
-                else if (td.ms < 0 && time_ms_ < min - td.ms) at.due_ms = min;
-                else at.due_ms = time_ms_ + td.ms;
-                at.event = td.event;
-                active_timeouts_.push_back(at);
-            }
-        }
+            if (equal(td.from, target)) next.push_back(makeActive(td));
+        current_ = target;
+        ++generation_;
+        active_timeouts_.swap(next);
+        for (auto& hook : timer_hooks_) hook.second(current_);
+    }
+
+    // 仅供 TimerDriven 同步状态使用；forceState 不应通知普通观察者。
+    void attachTimer(const void* key, std::function<void(const State&)> hook)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        hook(current_);
+        timer_hooks_.emplace(key, std::move(hook));
+    }
+
+    void detachTimer(const void* key)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mtx_);
+        timer_hooks_.erase(key);
     }
 
     void pushHistory(const HistoryT& h)
@@ -521,7 +554,21 @@ private:
             return std::to_string(static_cast<std::int64_t>(v));
     }
     template <typename T>
-    static std::string nameOf(const T& v) { return keyOf(v); }
+    static std::string nameOf(const T& v)
+    {
+        std::string out;
+        for (const char c : keyOf(v))
+        {
+            switch (c)
+            {
+                case '\\': case '"': out += '\\'; out += c; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                default: out += c;
+            }
+        }
+        return out;
+    }
 
     mutable std::recursive_mutex mtx_;
     State current_;
@@ -536,7 +583,9 @@ private:
     std::deque<Observer> observers_;
     std::deque<HistoryT> history_;
     std::size_t history_limit_ = 64;
-    std::deque<Event> queue_;
+    std::unordered_map<const void*, std::function<void(const State&)>> timer_hooks_;
+    std::uint64_t generation_ = 0;
+    std::deque<QueuedEvent> queue_;
     bool pumping_ = false;
 };
 

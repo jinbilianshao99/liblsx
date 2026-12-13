@@ -49,6 +49,8 @@ class EventBus;
  * @class Subscription
  * @brief 订阅句柄：RAII 语义 + 手动退订 + 有效性检查
  * @details 拷贝出的句柄共享订阅状态。任何一个副本析构或手动退订都会解除订阅。
+ * 句柄初始化后可并发调用 unsubscribe 和 isValid；移动、赋值、析构需要独占。
+ * 总线销毁前停止所有并发操作；退订不是在途回调的完成屏障。
  */
 class Subscription
 {
@@ -125,7 +127,8 @@ private:
  * @class EventBus
  * @brief 类型安全的事件发布-订阅总线
  * @details 按事件类型 T（任意可拷贝类型）维护订阅回调列表。publish 在调用者
- * 线程同步分发；如需异步请结合 Timer/ThreadPool 在回调中投递。
+ * 线程同步分发；不同线程同时发布时同一回调可能并发执行。
+ * 如需异步请结合 Timer/ThreadPool 在回调中投递。
  * 订阅回调内 publish/subscribe/unsubscribe 均安全（回调在锁外执行）。
  * 事件类型推荐使用自定义 struct（如 SensorData{...}）而非裸基本类型，
  * 以获得类型安全与可读性。
@@ -136,15 +139,16 @@ public:
     EventBus() = default;
     ~EventBus()
     {
-        // 总线销毁时使所有订阅句柄失效（不主动调用回调）
-        std::lock_guard<std::mutex> lk(mtx_);
-        for (auto& st : states_)
+        // 先使所有句柄失效，再在锁外释放闭包（捕获对象可能持有其他句柄）。
+        decltype(handlers_) retired;
         {
-            st.second->store(true, std::memory_order_release);  // 标记退订，句柄析构不再回访总线
+            std::lock_guard<std::mutex> lk(mtx_);
+            destroyed_ = true;
+            for (const auto& item : handlers_)
+                for (const auto& h : item.second.live)
+                    h->cancelled->store(true, std::memory_order_release);
+            retired.swap(handlers_);
         }
-        states_.clear();
-        alive_.clear();
-        destroyed_.store(true);
     }
 
     EventBus(const EventBus&) = delete;
@@ -154,56 +158,52 @@ public:
      * @brief 订阅指定类型事件
      * @tparam T 事件类型（任意可拷贝类型）
      * @param handler 事件处理回调，在 publish 调用者线程同步执行
-     * @return 订阅句柄，析构或 unsubscribe() 退订
+     * @return 订阅句柄，析构或 unsubscribe() 退订；空处理器返回无效句柄
      */
     template <typename T>
-    Subscription subscribe(std::function<void(const T&)> handler)
+    [[nodiscard]] Subscription subscribe(std::function<void(const T&)> handler)
     {
+        if (!handler) return {};
+        const std::type_index type(typeid(T));
         auto state = std::make_shared<std::atomic<bool>>(false);
-        auto erased = [handler, state](const void* ev) {
-            if (!state->load(std::memory_order_acquire))
-            {
-                handler(*static_cast<const T*>(ev));
-            }
+        auto entry = std::make_shared<Handler>();
+        entry->cancelled = state;
+        entry->func = [fn = std::move(handler)](const void* ev) {
+            fn(*static_cast<const T*>(ev));
         };
-        std::uint64_t id = 0;
+        // 只提交一个节点。若分配失败，局部 entry 会在解锁后释放。
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (!destroyed_.load())
-            {
-                id = next_id_++;
-                auto& list = handlers_[std::type_index(typeid(T))];
-                list.push_back({id, std::make_shared<std::function<void(const void*)>>(std::move(erased))});
-                alive_.emplace(id, typeid(T).name());
-                states_[id] = state;
-            }
+            if (destroyed_ || next_id_ == 0) return {};
+            auto& bucket = handlers_[type];
+            entry->id = next_id_;
+            bucket.live.push_back(entry);
+            ++next_id_;
+            bucket.snapshot.reset();
         }
-        return Subscription(this, std::type_index(typeid(T)), id, std::move(state));
+        return Subscription(this, type, entry->id, std::move(state));
     }
 
     /**
-     * @brief 发布事件：在调用者线程同步分发给该类型的全部有效订阅者
-     * @details 发布期间某订阅者退订，本次分发对该订阅者的剩余行为由
-     * expired 标志保证不再触发。
+     * @brief 在调用者线程按订阅顺序同步分发。回调抛异常时停止本次分发并向上传播。
+     * @details 只跳过尚未通过退订检查的回调；退订不等待已通过检查的调用。
      */
     template <typename T>
     void publish(const T& event)
     {
-        // 拷贝快照后在锁外分发，允许回调内再次 publish/subscribe
-        std::vector<Handler> snapshot;
+        std::shared_ptr<const HandlerList> snapshot;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = handlers_.find(std::type_index(typeid(T)));
-            if (it == handlers_.end())
-            {
-                return;
-            }
-            snapshot = it->second;
+            if (it == handlers_.end()) return;
+            // 同一类型的订阅关系未变时，后续发布共用只读快照。
+            auto& b = it->second;
+            if (!b.snapshot) b.snapshot = std::make_shared<const HandlerList>(b.live);
+            snapshot = b.snapshot;
         }
-        for (const auto& h : snapshot)
-        {
-            (*h.func)(static_cast<const void*>(&event));
-        }
+        for (const auto& h : *snapshot)
+            if (!h->cancelled->load(std::memory_order_acquire))
+                h->func(static_cast<const void*>(&event));
     }
 
     /// @brief 当前某事件类型的订阅者数量（0 = 无）
@@ -212,7 +212,7 @@ public:
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = handlers_.find(std::type_index(typeid(T)));
-        return it == handlers_.end() ? 0 : it->second.size();
+        return it == handlers_.end() ? 0 : it->second.live.size();
     }
 
 private:
@@ -220,36 +220,40 @@ private:
 
     struct Handler
     {
-        std::uint64_t id;
-        std::shared_ptr<std::function<void(const void*)>> func;
+        std::uint64_t id = 0;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+        std::function<void(const void*)> func;
+    };
+    using HandlerList = std::vector<std::shared_ptr<Handler>>;
+    struct Bucket
+    {
+        HandlerList live;
+        std::shared_ptr<const HandlerList> snapshot;
     };
 
     void unsubscribeById(std::type_index type, std::uint64_t id)
     {
-        std::lock_guard<std::mutex> lk(mtx_);
-        alive_.erase(id);
-        states_.erase(id);
-        auto it = handlers_.find(type);
-        if (it != handlers_.end())
+        std::shared_ptr<Handler> retired;
+        std::shared_ptr<const HandlerList> old_snapshot;
         {
-            auto& list = it->second;
-            list.erase(
-                std::remove_if(list.begin(), list.end(),
-                               [id](const Handler& h) { return h.id == id; }),
-                list.end());
-            if (list.empty())
-            {
-                handlers_.erase(it);
-            }
+            std::lock_guard<std::mutex> lk(mtx_);
+            const auto it = handlers_.find(type);
+            if (it == handlers_.end()) return;
+            auto& list = it->second.live;
+            const auto handler = std::find_if(list.begin(), list.end(),
+                [id](const auto& h) { return h->id == id; });
+            if (handler == list.end()) return;
+            retired = std::move(*handler);
+            old_snapshot.swap(it->second.snapshot);
+            list.erase(handler);
+            if (list.empty()) handlers_.erase(it);
         }
     }
 
     mutable std::mutex mtx_;
-    std::unordered_map<std::type_index, std::vector<Handler>> handlers_;
-    std::unordered_map<std::uint64_t, std::string> alive_;  // id -> type name（type_index 不可默认构造，改存名称）
-    std::unordered_map<std::uint64_t, std::shared_ptr<std::atomic<bool>>> states_;  // id -> 订阅退订标志
+    std::unordered_map<std::type_index, Bucket> handlers_;
     std::uint64_t next_id_ = 1;
-    std::atomic<bool> destroyed_{false};
+    bool destroyed_ = false;
 };
 
 // ---------- Subscription 需要完整 EventBus 类型的成员实现 ----------
@@ -263,8 +267,6 @@ inline void Subscription::unsubscribe()
         {
             bus_->unsubscribeById(type_, id_);
         }
-        bus_ = nullptr;
-        id_ = 0;
     }
 }
 

@@ -4,13 +4,18 @@
  */
 #include "test_framework.h"
 
-#include <atomic>
 #include <chrono>
+#include <cerrno>
+#include <future>
 #include <cstring>
-#include <thread>
 #include <vector>
 
 #include "CommunicationFactory.h"
+#include "SerialPort.h"
+#ifdef __linux__
+#include <termios.h>
+#include <fcntl.h>
+#endif
 #include "TcpClient.h"
 #include "TcpServer.h"
 #include "UdpClient.h"
@@ -22,107 +27,98 @@
 using namespace LSX_LIB;
 using namespace std::chrono_literals;
 
-static constexpr uint16_t kBasePort = 45000 + (__TIME__[7] - '0') * 10 + (__TIME__[6] - '0');
-static std::atomic<int> port_offset{0};
-
-static uint16_t next_port() { return kBasePort + (port_offset.fetch_add(1) % 40) * 5; }
-
 // ---------- TCP ----------
 
 LSX_TEST(Tcp, ClientServerLoopback) {
-    uint16_t port = next_port();
-    DataTransfer::TcpServer server(port);
-    LSX_EXPECT_TRUE(server.create());
-
-    std::thread server_thread([&]() {
-        if (!server.acceptConnection()) return;  // 阻塞等客户端
-        uint8_t buf[64];
-        int n = server.receive(buf, sizeof(buf));
-        if (n > 0) server.send(buf, static_cast<size_t>(n));  // 原样回显
-        server.close();  // 回显完关闭，客户端 recv 才能退出
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(3000) && server.setSendTimeout(3000));
+    LSX_EXPECT_TRUE(server.create() && server.port());
+    DataTransfer::TcpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.setReceiveTimeout(3000) && client.setSendTimeout(3000));
+    const std::string msg = "hello liblsx tcp";
+    auto worker = std::async(std::launch::async, [&]() {
+        LSX_EXPECT_TRUE(server.acceptConnection(3000));
+        std::vector<uint8_t> payload(msg.size());
+        size_t used = 0;
+        while (used < payload.size()) {
+            const int n = server.receive(payload.data() + used, payload.size() - used);
+            LSX_EXPECT_TRUE(n > 0);
+            used += static_cast<size_t>(n);
+        }
+        LSX_EXPECT_TRUE(server.send(payload.data(), payload.size()));
+        server.close();
     });
-
-    std::this_thread::sleep_for(100ms);  // 等 listen 就绪
-    DataTransfer::TcpClient client("127.0.0.1", port);
     LSX_EXPECT_TRUE(client.create());
-    LSX_EXPECT_TRUE(client.setReceiveTimeout(3000));  // 防止回显丢失时无限阻塞
-    std::string msg = "hello liblsx tcp";
     LSX_EXPECT_TRUE(client.send(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
-
-    uint8_t echo[64] = {};
-    int got = client.receive(echo, sizeof(echo));
-    server_thread.join();
-    LSX_EXPECT_TRUE(got > 0);
-    LSX_EXPECT_TRUE(std::memcmp(echo, msg.data(), static_cast<size_t>(got)) == 0);
-    LSX_EXPECT_EQ(std::string(reinterpret_cast<char*>(echo), static_cast<size_t>(got)), msg);
+    std::string echo;
+    while (echo.size() < msg.size()) {
+        uint8_t bytes[64]{};
+        const int got = client.receive(bytes, sizeof(bytes));
+        LSX_EXPECT_TRUE(got > 0);
+        echo.append(reinterpret_cast<char*>(bytes), static_cast<size_t>(got));
+    }
+    worker.get();
+    LSX_EXPECT_EQ(echo, msg);
     client.close();
 }
 
 LSX_TEST(Tcp, LargePayloadTransfer) {
-    uint16_t port = next_port();
-    DataTransfer::TcpServer server(port);
-    LSX_EXPECT_TRUE(server.create());
-
-    std::atomic<size_t> received_total{0};
-    std::thread server_thread([&]() {
-        if (!server.acceptConnection()) return;
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(3000) && server.create() && server.port());
+    DataTransfer::TcpClient client("127.0.0.1", server.port());
+    auto worker = std::async(std::launch::async, [&]() {
+        LSX_EXPECT_TRUE(server.acceptConnection(3000));
         uint8_t buf[4096];
+        size_t received = 0;
         while (true) {
-            int n = server.receive(buf, sizeof(buf));
+            const int n = server.receive(buf, sizeof(buf));
             if (n <= 0) break;
-            received_total += static_cast<size_t>(n);
+            received += static_cast<size_t>(n);
         }
         server.close();
+        return received;
     });
-
-    std::this_thread::sleep_for(100ms);
-    DataTransfer::TcpClient client("127.0.0.1", port);
-    LSX_EXPECT_TRUE(client.create());
-    std::vector<uint8_t> chunk(64 * 1024, 0x5A);
-    const int reps = 16;  // 共 1MB
+    LSX_EXPECT_TRUE(client.setSendTimeout(3000) && client.create());
+    const std::vector<uint8_t> chunk(64 * 1024, 0x5A);
+    const int reps = 16;
     for (int i = 0; i < reps; ++i) {
         LSX_EXPECT_TRUE(client.send(chunk.data(), chunk.size()));
     }
-    client.close();  // 关闭触发服务端 recv 返回 0 退出
-    server_thread.join();
-    LSX_EXPECT_EQ(received_total.load(), chunk.size() * static_cast<size_t>(reps));
+    client.close();
+    LSX_EXPECT_EQ(worker.get(), chunk.size() * static_cast<size_t>(reps));
 }
 
 LSX_TEST(Tcp, ConnectToDeadPortFails) {
-    uint16_t port = next_port();
-    // 没有服务端监听
-    DataTransfer::TcpClient client("127.0.0.1", port);
-    LSX_EXPECT_TRUE(!client.create());  // 应优雅失败而非崩溃
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.create() && server.port());
+    DataTransfer::TcpClient client("127.0.0.1", server.port());
+    server.close();
+    LSX_EXPECT_TRUE(!client.create());
 }
 
 // ---------- UDP ----------
 
 LSX_TEST(Udp, ClientServerRoundtrip) {
-    uint16_t port = next_port();
     auto server = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_SERVER, "", port);
-    LSX_EXPECT_TRUE(server != nullptr);
-    LSX_EXPECT_TRUE(server->create());
-
+        DataTransfer::CommType::UDP_SERVER, "", 0, "", 0, 1000);
+    auto* bound = dynamic_cast<DataTransfer::UdpServer*>(server.get());
+    LSX_EXPECT_TRUE(bound && bound->create() && bound->port());
     auto client = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_CLIENT, "127.0.0.1", port);
-    LSX_EXPECT_TRUE(client != nullptr);
-    LSX_EXPECT_TRUE(client->create());
-
+        DataTransfer::CommType::UDP_CLIENT, "127.0.0.1", bound->port());
+    LSX_EXPECT_TRUE(client && client->create());
     std::string msg = "udp ping";
     LSX_EXPECT_TRUE(client->send(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
-
     uint8_t buf[128] = {};
-    int n = server->receive(buf, sizeof(buf));  // 服务器等一份报文
+    int n = server->receive(buf, sizeof(buf));
     LSX_EXPECT_EQ(n, static_cast<int>(msg.size()));
     LSX_EXPECT_TRUE(std::memcmp(buf, msg.data(), msg.size()) == 0);
 }
 
 LSX_TEST(Udp, ExplicitRepliesKeepEachDatagramPeer) {
-    const auto port = next_port();
-    DataTransfer::UdpServer server(port);
-    DataTransfer::UdpClient first("127.0.0.1", port), second("127.0.0.1", port);
-    LSX_EXPECT_TRUE(server.create() && first.create() && second.create());
+    DataTransfer::UdpServer server(0);
+    LSX_EXPECT_TRUE(server.create() && server.port());
+    DataTransfer::UdpClient first("127.0.0.1", server.port()), second("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(first.create() && second.create());
     LSX_EXPECT_TRUE(server.setReceiveTimeout(1000) &&
                     first.setReceiveTimeout(1000) && second.setReceiveTimeout(1000));
 
@@ -145,67 +141,72 @@ LSX_TEST(Udp, ExplicitRepliesKeepEachDatagramPeer) {
 }
 
 LSX_TEST(Udp, OversizedPacketRejectedGracefully) {
-    uint16_t port = next_port();
-    auto server = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_SERVER, "", port);
-    server->create();
+    DataTransfer::UdpServer server(0);
+    LSX_EXPECT_TRUE(server.create() && server.port());
     auto client = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_CLIENT, "127.0.0.1", port);
-    client->create();
+        DataTransfer::CommType::UDP_CLIENT, "127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client && client->create());
     // 超过 sendto 单次上限的包，库内校验应拒绝并返回 false 而非崩溃
     std::vector<uint8_t> huge(10 * 1024 * 1024, 1);
     LSX_EXPECT_TRUE(!client->send(huge.data(), huge.size()));
 }
 
 LSX_TEST(Udp, BroadcastSendSucceeds) {
-    uint16_t port = next_port();
     auto bc = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_BROADCAST, "255.255.255.255", port);
+        DataTransfer::CommType::UDP_BROADCAST, "255.255.255.255", 39084);
     LSX_EXPECT_TRUE(bc != nullptr);
     LSX_EXPECT_TRUE(bc->create());
     std::string msg = "broadcast hello";
-    LSX_EXPECT_TRUE(bc->send(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
+    const bool sent = bc->send(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+#ifndef _WIN32
+    if (!sent && errno == ENETUNREACH) LSX_SKIP("No IPv4 broadcast route (ENETUNREACH)");
+#endif
+    LSX_EXPECT_TRUE(sent);
 }
 
 LSX_TEST(Udp, MulticastJoinAndSend) {
-    uint16_t port = next_port();
     auto mcast = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_MULTICAST, "239.255.0.1", port);
+        DataTransfer::CommType::UDP_MULTICAST, "239.255.0.1", 39083);
     LSX_EXPECT_TRUE(mcast != nullptr);
-    LSX_EXPECT_TRUE(mcast->create());
+    const bool joined = mcast->create();
+#ifndef _WIN32
+    if (!joined && errno == ENODEV) LSX_SKIP("No multicast interface for IP_ADD_MEMBERSHIP (ENODEV)");
+#endif
+    LSX_EXPECT_TRUE(joined);
     std::string msg = "multicast hello";
     LSX_EXPECT_TRUE(mcast->send(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()));
 }
 
 LSX_TEST(Udp, ServerSendWithoutPeerIsRejected) {
-    uint16_t port = next_port();
     auto server = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::UDP_SERVER, "", port);
-    server->create();
+        DataTransfer::CommType::UDP_SERVER, "", 0);
+    LSX_EXPECT_TRUE(server && server->create());
     std::vector<uint8_t> data = {1, 2, 3};
     // UDP 服务器无目标地址，send 应按接口约定拒绝
     LSX_EXPECT_TRUE(!server->send(data.data(), data.size()));
 }
 
 LSX_TEST(Factory, SerialOnInvalidDeviceDoesNotCrash) {
-    // /dev/null 不是有效串口（无 termios），create 应优雅失败或返回不可用实例——只验证不崩溃
+    // The serial implementation does not support generic millisecond timeouts.
     auto serial = DataTransfer::CommunicationFactory::create(
         DataTransfer::CommType::SERIAL, "", 0, "/dev/null", 115200, 100);
-    LSX_EXPECT_TRUE(true);
-    if (serial) serial->close();
+    LSX_EXPECT_TRUE(!serial);
+    auto device = DataTransfer::CommunicationFactory::create(
+        DataTransfer::CommType::SERIAL, "", 0, "/definitely-not-a-device", 115200);
+    LSX_EXPECT_TRUE(device && !device->create());
 }
 
 LSX_TEST(Factory, TcpTypeCreatesInstance) {
     auto c = DataTransfer::CommunicationFactory::create(
-        DataTransfer::CommType::TCP_CLIENT, "127.0.0.1", next_port());
+        DataTransfer::CommType::TCP_CLIENT, "127.0.0.1", 1);
     LSX_EXPECT_TRUE(c != nullptr);  // 工厂按类型返回正确实例
 }
 
 LSX_TEST(Udp, TimeoutsCanBeClearedAndSocketCanBeCreatedAgain) {
-    const auto port = next_port();
-    DataTransfer::UdpServer server(port);
-    DataTransfer::UdpClient client("127.0.0.1", port);
-    LSX_EXPECT_TRUE(server.create() && server.create() && client.create());
+    DataTransfer::UdpServer server(0);
+    LSX_EXPECT_TRUE(server.create() && server.create() && server.port());
+    DataTransfer::UdpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.create());
     LSX_EXPECT_TRUE(server.setSendTimeout(-1));
     LSX_EXPECT_TRUE(server.setReceiveTimeout(-1));
     LSX_EXPECT_TRUE(server.setReceiveTimeout(30));
@@ -217,4 +218,219 @@ LSX_TEST(Udp, TimeoutsCanBeClearedAndSocketCanBeCreatedAgain) {
     LSX_EXPECT_TRUE(client.send(&sent, 1));
     LSX_EXPECT_EQ(server.receive(&received, 1), 1);
     LSX_EXPECT_EQ(received, sent);
+}
+
+LSX_TEST(Tcp, InvalidAddressDoesNotConnect) {
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.create() && server.port());
+    DataTransfer::TcpClient invalid("not-an-ip", server.port());
+    LSX_EXPECT_TRUE(!invalid.create());
+    DataTransfer::TcpClient embedded(std::string("127.0.0.1\0x", 11), server.port());
+    LSX_EXPECT_TRUE(!embedded.create());
+    LSX_EXPECT_TRUE(!server.acceptConnection(0));
+}
+
+LSX_TEST(Tcp, AcceptTimeoutCancelAndReuse) {
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_EQ(server.port(), 0);
+    LSX_EXPECT_TRUE(server.create() && server.port());
+    const auto start = std::chrono::steady_clock::now();
+    LSX_EXPECT_TRUE(!server.acceptConnection(40));
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - start >= 20ms);
+    auto wait = std::async(std::launch::async, [&] { return server.acceptConnection(2500); });
+    LSX_EXPECT_TRUE(wait.wait_for(50ms) == std::future_status::timeout);
+    const auto cancel = std::chrono::steady_clock::now();
+    server.close();
+    LSX_EXPECT_TRUE(!wait.get());
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - cancel < 1500ms);
+    LSX_EXPECT_EQ(server.port(), 0);
+    LSX_EXPECT_TRUE(server.create());
+    DataTransfer::TcpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.create() && server.acceptConnection(1000));
+}
+
+LSX_TEST(Factory, TcpTimeoutSurvivesReaccept) {
+    using namespace DataTransfer;
+    auto transport = CommunicationFactory::create(CommType::TCP_SERVER, "", 0, "", 0, 50);
+    auto* server = dynamic_cast<TcpServer*>(transport.get());
+    LSX_EXPECT_TRUE(server && server->create());
+    auto client = CommunicationFactory::create(CommType::TCP_CLIENT, "127.0.0.1", server->port(), "", 0, 50);
+    LSX_EXPECT_TRUE(client);
+    for (int i = 0; i < 2; ++i) {
+        LSX_EXPECT_TRUE(client->create() && server->acceptConnection(1000));
+        uint8_t byte = 0;
+        const auto start = std::chrono::steady_clock::now();
+        LSX_EXPECT_EQ(server->receive(&byte, 1), 0);
+        LSX_EXPECT_EQ(client->receive(&byte, 1), 0);
+        LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - start >= 50ms);
+        byte = 42;
+        LSX_EXPECT_TRUE(client->send(&byte, 1) && server->receive(&byte, 1) == 1);
+        server->closeClientConnection();
+        client->close();
+    }
+}
+
+LSX_TEST(Factory, UdpTimeoutSurvivesRecreate) {
+    using namespace DataTransfer;
+    auto transport = CommunicationFactory::create(CommType::UDP_SERVER, "", 0, "", 0, 50);
+    auto* server = dynamic_cast<UdpServer*>(transport.get());
+    LSX_EXPECT_TRUE(server);
+    for (int i = 0; i < 2; ++i) {
+        LSX_EXPECT_TRUE(server->create() && server->port());
+        uint8_t byte = 0;
+        const auto start = std::chrono::steady_clock::now();
+        LSX_EXPECT_EQ(server->receive(&byte, 1), 0);
+        LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - start >= 25ms);
+        server->close();
+        LSX_EXPECT_EQ(server->port(), 0);
+    }
+}
+
+LSX_TEST(Udp, EmptyDatagramIsNotTimeout) {
+    DataTransfer::UdpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(150) && server.create());
+    DataTransfer::UdpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.setReceiveTimeout(500) && client.create());
+    LSX_EXPECT_TRUE(!client.send(nullptr, 1));
+    LSX_EXPECT_TRUE(client.send(nullptr, 0));
+    sockaddr_in peer{};
+    std::uint8_t value = 0;
+    LSX_EXPECT_EQ(server.receiveFrom(&value, 1, peer), 0);
+    LSX_EXPECT_TRUE(peer.sin_family == AF_INET && peer.sin_port != 0);
+    LSX_EXPECT_TRUE(server.sendTo(nullptr, 0, peer));
+    const std::uint8_t marker = 42;
+    LSX_EXPECT_TRUE(server.sendTo(&marker, 1, peer));
+    LSX_EXPECT_EQ(client.receive(&value, 1), 0);
+    LSX_EXPECT_EQ(client.receive(&value, 1), 1);
+    LSX_EXPECT_EQ(value, marker);
+    LSX_EXPECT_EQ(server.receiveFrom(&value, 1, peer), 0);
+    LSX_EXPECT_TRUE(peer.sin_family == 0 && peer.sin_port == 0);
+}
+
+LSX_TEST(Udp, CompleteTruncatedTimeoutAndZeroCapacity) {
+    using namespace DataTransfer;
+    UdpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(200) && server.create());
+    UdpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.setReceiveTimeout(300) && client.create());
+    const std::uint8_t sent[]{1, 2, 3};
+    std::uint8_t buffer[3]{};
+    sockaddr_in source{};
+    LSX_EXPECT_TRUE(client.send(sent, sizeof(sent)));
+    LSX_EXPECT_EQ(server.receiveFrom(buffer, 0, source), -1);
+    LSX_EXPECT_EQ(source.sin_family, 0);
+    // Refusing zero capacity must not consume the waiting packet.
+    const auto complete = server.receiveDatagram(buffer, sizeof(buffer), source);
+    LSX_EXPECT_EQ(complete.status, UdpStatus::Complete);
+    LSX_EXPECT_EQ(complete.bytes, 3);
+    LSX_EXPECT_TRUE(std::memcmp(sent, buffer, 3) == 0);
+    const auto clientAddress = source;
+    LSX_EXPECT_TRUE(client.send(sent, sizeof(sent)));
+    LSX_EXPECT_EQ(server.receiveDatagram(buffer, 2, source).status, UdpStatus::Truncated);
+    LSX_EXPECT_EQ(source.sin_family, 0);
+    LSX_EXPECT_TRUE(client.send(sent, sizeof(sent)));
+    LSX_EXPECT_EQ(server.receiveFrom(buffer, 2, source), -1);
+    LSX_EXPECT_TRUE(server.sendTo(sent, 3, clientAddress));
+    LSX_EXPECT_EQ(client.receiveDatagram(buffer, 2, source).status, UdpStatus::Truncated);
+    LSX_EXPECT_TRUE(server.sendTo(nullptr, 0, clientAddress));
+    const auto empty = client.receiveDatagram(buffer, 1, source);
+    LSX_EXPECT_EQ(empty.status, UdpStatus::Complete);
+    LSX_EXPECT_EQ(empty.bytes, 0);
+    LSX_EXPECT_TRUE(source.sin_family == AF_INET);
+    LSX_EXPECT_EQ(server.receiveDatagram(buffer, 1, source).status, UdpStatus::Timeout);
+    LSX_EXPECT_EQ(source.sin_family, 0);
+}
+
+LSX_TEST(Tcp, ReceiveAllowsReplyCloseAndReuse) {
+    using namespace DataTransfer;
+    TcpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(2500) && server.create());
+    TcpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.setReceiveTimeout(2500) && client.setSendTimeout(250));
+    LSX_EXPECT_TRUE(client.create() && server.acceptConnection(1000));
+    auto pending = std::async(std::launch::async, [&] {
+        std::uint8_t b = 0;
+        return client.receive(&b, 1);
+    });
+    LSX_EXPECT_EQ(pending.wait_for(30ms), std::future_status::timeout);
+    const auto begin = std::chrono::steady_clock::now();
+    const std::uint8_t request = 7;
+    std::uint8_t answer = 0;
+    LSX_EXPECT_TRUE(client.send(&request, 1));
+    LSX_EXPECT_TRUE(server.receive(&answer, 1) == 1 && answer == request);
+    client.close();
+    LSX_EXPECT_TRUE(pending.get() <= 0);
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - begin < 1500ms);
+    server.closeClientConnection();
+    LSX_EXPECT_TRUE(client.create() && server.acceptConnection(1000));
+    auto incoming = std::async(std::launch::async, [&] {
+        std::uint8_t b = 0;
+        return server.receive(&b, 1);
+    });
+    LSX_EXPECT_EQ(incoming.wait_for(30ms), std::future_status::timeout);
+    LSX_EXPECT_TRUE(server.send(&request, 1) && client.receive(&answer, 1) == 1);
+    LSX_EXPECT_TRUE(client.send(&answer, 1));
+    LSX_EXPECT_EQ(incoming.get(), 1);
+}
+
+LSX_TEST(Udp, CloseDuringReadAndReopen) {
+    using namespace DataTransfer;
+    UdpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(2500) && server.create());
+    std::promise<void> started;
+    auto ready = started.get_future();
+    auto interrupted = std::async(std::launch::async, [&] {
+        std::uint8_t b = 0;
+        started.set_value();
+        return server.receive(&b, 1);
+    });
+    // A wait timeout alone does not mean the worker has started. Do not let
+    // a late first receive attach to a new socket: close, drain, then reuse.
+    LSX_EXPECT_EQ(ready.wait_for(1000ms), std::future_status::ready);
+    LSX_EXPECT_EQ(interrupted.wait_for(30ms), std::future_status::timeout);
+    server.close();
+    LSX_EXPECT_EQ(interrupted.wait_for(1000ms), std::future_status::ready);
+    LSX_EXPECT_EQ(interrupted.get(), -1);
+    LSX_EXPECT_TRUE(server.create());
+    UdpClient client("127.0.0.1", server.port());
+    std::uint8_t b = 1;
+    LSX_EXPECT_TRUE(client.create() && client.send(&b, 1));
+    LSX_EXPECT_EQ(server.receive(&b, 1), 1);
+}
+
+LSX_TEST(Factory, SerialDefaultPreservesRate) {
+#ifdef __linux__
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) ::close(value); }
+    } master{::posix_openpt(O_RDWR | O_NOCTTY)};
+    LSX_EXPECT_TRUE(master.value >= 0 && ::grantpt(master.value) == 0 && ::unlockpt(master.value) == 0);
+    const char* path = ::ptsname(master.value);
+    LSX_EXPECT_TRUE(path != nullptr);
+    Fd slave{::open(path, O_RDWR | O_NOCTTY)};
+    termios settings{};
+    LSX_EXPECT_TRUE(slave.value >= 0 && ::tcgetattr(slave.value, &settings) == 0);
+    LSX_EXPECT_TRUE(::cfsetispeed(&settings, B9600) == 0 && ::cfsetospeed(&settings, B9600) == 0);
+    LSX_EXPECT_TRUE(::tcsetattr(slave.value, TCSANOW, &settings) == 0);
+    auto rate = [&] {
+        LSX_EXPECT_EQ(::tcgetattr(slave.value, &settings), 0);
+        return ::cfgetospeed(&settings);
+    };
+    using namespace DataTransfer;
+    auto serial = CommunicationFactory::create(CommType::SERIAL, "", 0, path);
+    LSX_EXPECT_TRUE(serial && serial->create());
+    LSX_EXPECT_EQ(rate(), B9600);
+    serial->close();
+    LSX_EXPECT_EQ(rate(), B9600);
+    SerialPort explicitRate(path, 115200);
+    LSX_EXPECT_TRUE(explicitRate.create());
+    LSX_EXPECT_EQ(rate(), B115200);
+    explicitRate.close();
+    LSX_EXPECT_EQ(rate(), B9600);
+    SerialPort unsupported(path, 12345);
+    LSX_EXPECT_TRUE(!unsupported.create());
+    LSX_EXPECT_EQ(rate(), B9600);
+#else
+    LSX_SKIP("Linux PTY required");
+#endif
 }

@@ -7,8 +7,6 @@
 #include "TcpServer.h"
 #include "SerialPort.h"
 
-// 包含 WinsockManager 头文件，以确保其静态实例被创建和链接
-#include "WinsockManager.h"
 
 #include <iostream> // For std::cerr and std::endl
 
@@ -54,12 +52,11 @@ namespace LSX_LIB::DataTransfer
             break;
         }
 
-        // 如果对象成功创建且指定了超时，则设置超时
-        if (comm && timeout_ms >= 0)
-        {
-            comm->setSendTimeout(timeout_ms);
-            comm->setReceiveTimeout(timeout_ms);
-        }
+        // 网络对象先保存配置，在 create()/acceptConnection() 创建句柄时再应用。
+        // 不支持通用超时（例如串口）时，不能声称已经配置成功。
+        if (comm && timeout_ms >= 0 &&
+            (!comm->setSendTimeout(timeout_ms) || !comm->setReceiveTimeout(timeout_ms)))
+            return nullptr;
 
         return comm;
     }

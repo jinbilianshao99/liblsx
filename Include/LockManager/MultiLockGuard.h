@@ -4,7 +4,7 @@
  * @details 定义了 LSX_LIB::LockManager 命名空间下的 MultiLockGuard 类，
  * 这是一个模板类，用于实现 RAII (Resource Acquisition Is Initialization) 风格的多个互斥量锁管理。
  * 它内部使用 std::scoped_lock 封装了可变数量的互斥量，
- * 确保在 MultiLockGuard 对象构造时原子地锁定所有指定的互斥量，并在对象超出作用域时自动释放它们。
+ * 确保在 MultiLockGuard 对象构造时成组锁定所有指定的互斥量，并在对象超出作用域时自动释放它们。
  * 使用 std::scoped_lock 可以避免死锁，因为它会按照特定的顺序尝试锁定互斥量。
  * 类禁用了拷贝和赋值，以确保锁的所有权不会被意外转移或复制。
  * @author 连思鑫（liansixin）
@@ -12,9 +12,9 @@
  * @version 1.0
  *
  * ### 核心功能
- * - **RAII 多锁管理**: 自动在构造时原子地获取多个锁，在析构时释放它们。
+ * - **RAII 多锁管理**: 自动在构造时成组获取多个锁，在析构时释放它们。
  * - **死锁避免**: 使用 std::scoped_lock 的机制来避免锁定多个互斥量时可能发生的死锁。
- * - **通用互斥量支持**: 可与 std::mutex, std::recursive_mutex, std::timed_mutex, std::recursive_timed_mutex 等满足 BasicLockable 要求的互斥量类型配合使用。
+ * - **通用互斥量支持**: 可与 std::mutex, std::recursive_mutex, std::timed_mutex, std::recursive_timed_mutex 等满足 Lockable 要求（单把锁仅需 BasicLockable）的互斥量类型配合使用。
  * - **线程安全**: 类本身通过正确使用 std::scoped_lock 来管理底层互斥量，确保线程安全。
  *
  * ### 使用示例
@@ -47,7 +47,7 @@
  * void access_multiple_resources(int id) {
  * std::cout << "[Thread " << id << "] Attempting to acquire multiple mutexes..." << std::endl;
  *
- * // 使用 MultiLockGuard 原子地锁定 mutex1, mutex2, mutex3
+ * // 使用 MultiLockGuard 成组锁定 mutex1, mutex2, mutex3
  * LSX_LIB::LockManager::MultiLockGuard<std::mutex, std::mutex, std::mutex> lock(mutex1, mutex2, mutex3);
  *
  * std::cout << "[Thread " << id << "] All mutexes acquired." << std::endl;
@@ -84,8 +84,8 @@
  * @endcode
  *
  * ### 注意事项
- * - **锁类型要求**: MultiLockGuard 要求所有 MutexType 参数都满足 BasicLockable 要求。
- * - **原子锁定**: 构造函数会尝试原子地锁定所有指定的互斥量。如果锁定过程中发生异常，已获取的锁会被正确释放。
+ * - **锁类型要求**: MultiLockGuard 要求所有 MutexType 参数都满足 Lockable 要求（单把锁仅需 BasicLockable）。
+ * - **成组锁定**: 构造函数会尝试成组锁定所有指定的互斥量。如果锁定过程中发生异常，已获取的锁会被正确释放。
  * - **死锁避免**: std::scoped_lock 内部实现了死锁避免算法（例如，通过 std::lock 结合锁顺序）。
  * - **不可拷贝/赋值**: MultiLockGuard 对象不可拷贝或赋值，以防止多个对象管理同一组互斥量，导致未定义行为。
  * - **所有权**: MultiLockGuard 在构造时获取所有指定锁的所有权，并在析构时释放。确保 MultiLockGuard 对象的生命周期与需要保护的临界区范围一致。
@@ -113,16 +113,16 @@ namespace LSX_LIB {
         /**
          * @brief 多互斥量锁守卫类 (模板)。
          * 实现 RAII 风格的多个互斥量锁管理。
-         * 封装 std::scoped_lock，确保在对象构造时原子地锁定可变数量的互斥量，并在超出作用域时自动释放。
-         * 使用 std::scoped_lock 可以避免死锁。
-         * @tparam Mutexes 可变参数模板，表示要锁定的互斥量类型列表。每个类型都必须满足 BasicLockable 要求。
+         * 封装 std::scoped_lock，确保在对象构造时成组锁定可变数量的互斥量，并在超出作用域时自动释放。
+         * 传入互异的互斥量；死锁避免仅限该组，外层嵌套仍须遵循锁顺序。
+         * @tparam Mutexes 可变参数模板，表示要锁定的互斥量类型列表。每个类型都必须满足 Lockable 要求（单把锁仅需 BasicLockable）。
          */
         template <typename... Mutexes>
         class MultiLockGuard {
         public:
             /**
              * @brief 构造函数。
-             * 构造一个 MultiLockGuard 对象，并尝试原子地锁定所有指定的互斥量 `ms`。
+             * 构造一个 MultiLockGuard 对象，并尝试成组锁定所有指定的互斥量 `ms`。
              * 如果锁定失败，会阻塞直到获取所有锁。使用 std::scoped_lock 内部的死锁避免算法。
              *
              * @param ms 要锁定的可变数量的互斥量引用。
@@ -150,7 +150,7 @@ namespace LSX_LIB {
 
             // Note: MultiLockGuard (based on std::scoped_lock) does not expose
             // individual lock/unlock, try_lock, try_lock_for, or owns_lock methods
-            // as it manages all locks atomically as a group.
+            // as it manages all locks as a group.
 
         private:
             /**

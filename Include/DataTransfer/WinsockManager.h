@@ -114,35 +114,19 @@ namespace LSX_LIB
              * 如果初始化失败，会使用全局错误互斥锁同步输出错误信息到 `std::cerr`。
              */
             WinsockManager() {
-                WSADATA wsa;
-                // 请求 Winsock 2.2 版本
-                int ret = WSAStartup(MAKEWORD(2, 2), &wsa);
-                if (ret != 0) {
-                    // 使用锁保护全局错误输出
+                WSADATA wsa{};
+                const int result = ::WSAStartup(MAKEWORD(2, 2), &wsa);
+                started_ = result == 0;
+                if (!started_) {
                     std::lock_guard<std::mutex> lock(g_error_mutex);
-                    std::cerr << "WinsockManager: WSAStartup failed. Error Code: " << WSAGetLastError() << std::endl;
-                    // 根据需求，可能抛出异常或设置标志以指示初始化失败
-                } else {
-                    // 初始化成功，可选地输出成功信息
-                    // 使用锁保护全局错误输出
-                    // std::lock_guard<std::mutex> lock(g_error_mutex);
-                    // std::cout << "WinsockManager: WSAStartup successful." << std::endl;
+                    std::cerr << "WinsockManager: WSAStartup failed. Error Code: " << result << '\n';
                 }
             }
 
-            /**
-             * @brief 析构函数。
-             * 调用 `WSACleanup` 清理 Winsock API 资源。
-             * 在程序退出或对象生命周期结束时自动调用。
-             */
+            bool ready() const noexcept { return started_; }
+
             ~WinsockManager() {
-                // 在清理前检查是否已初始化（更健壮的实现会跟踪初始化状态）
-                // 当前实现依赖于 WSAStartup/WSACleanup 的幂等性或检查内部状态
-                WSACleanup();
-                // 清理成功，可选地输出清理信息
-                // 使用锁保护全局错误输出
-                // std::lock_guard<std::mutex> lock(g_error_mutex);
-                // std::cout << "WinsockManager: WSACleanup successful." << std::endl;
+                if (started_) ::WSACleanup();
             }
 
             // 禁止拷贝和赋值，确保只有一个 WinsockManager 实例负责初始化和清理
@@ -156,13 +140,12 @@ namespace LSX_LIB
              * 确保 WinsockManager 对象不可赋值。
              */
             WinsockManager& operator=(const WinsockManager&) = delete;
+        private:
+            bool started_ = false;
         };
 
-        // 静态实例，确保随程序启动/结束自动初始化/清理
-        // 库的使用者需要在主编译单元中确保这个静态对象存在
-        // 或者如果不是静态方式，需要显式调用初始化/清理函数
-        // 例如，在某个 .cpp 文件中定义:
-        // LSX_LIB::DataTransfer::WinsockManager g_winsock_manager_instance;
+        // TCP / UDP 入口显式调用，静态链接时也能保留初始化代码。
+        namespace detail { bool ensureWinsock(); }
 #endif // _WIN32
     } // namespace DataTransfer
 } // namespace LSX_LIB

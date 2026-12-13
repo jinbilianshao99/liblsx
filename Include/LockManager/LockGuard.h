@@ -117,7 +117,7 @@
  * - **所有权**: LockGuard 在构造时（除非使用 `std::defer_lock`）获取锁的所有权，并在析构时释放。确保 LockGuard 对象的生命周期与需要保护的临界区范围一致。
  * - **不可拷贝/赋值**: LockGuard 对象不可拷贝或赋值，以防止多个 LockGuard 对象管理同一个互斥量，导致未定义行为（如双重解锁）。
  * - **`try_lock_for` 行为**: `try_lock_for` 方法仅对定时互斥量有效。对于非定时互斥量，它会回退到调用 `try_lock`。
- * - **底层 Unique_Lock**: LockGuard 内部使用了 `std::unique_lock`，因此它继承了 `std::unique_lock` 的一些特性，例如可以与条件变量一起使用（尽管此 LockGuard 类本身没有直接暴露条件变量的 `wait` 接口）。
+ * - **等待**: 本类不提供 lock()/unlock()，不可直接传给 Condition::wait 或 std::lock。需要时请直接使用 std::unique_lock。
  */
 
 #ifndef LIB_LSX_LOCK_MANAGER_LOCK_GUARD_H
@@ -163,7 +163,7 @@
             /**
              * @brief 构造函数（延迟锁定）。
              * 构造一个 LockGuard 对象，但不立即锁定指定的互斥量 `m`。
-             * 互斥量 `m` 必须在构造时处于未锁定状态。
+             * 构造时不改变互斥量的锁定状态。
              *
              * @param m 要管理的互斥量。
              * @param tag `std::defer_lock` 标签，指示延迟锁定。

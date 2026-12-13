@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_config lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_config|verify_example_config)$')
+(cd build/examples && ctest --output-on-failure -R '^example_config$')
+./build/examples/x86/bin/lsx_tests test_config.cpp test_configstore.cpp
 ```
 
 [可运行源码](../../examples/example_config.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -17,7 +18,7 @@ cmake --build build/examples --target example_config lsx_tests
 1. 用 `load(path)` 加载文件，或者用 `loadFromString(text)` 验证一段 INI。先检查返回的 `Result`。
 2. 按字段类型调用 `getInt/getDouble/getBool/getString` 并为可选项提供默认值。
 3. 用 `set()` 修改内存配置，调用 `save()` 写入同目录临时文件并在写入成功后替换目标文件。POSIX 下目标应当是普通文件或尚未存在。`has()/hasSection()/keys()/sections()` 可用于检查配置结构。
-4. 需要在值变化时更新外部状态，可选择 `bind()` 或 `onChange()`。外部变量应保持有效，并对并发读写加锁。回调捕获的对象销毁前解除注册。
+4. 需要在值变化时更新外部状态，可选择 `bind()` 或 `onChange()`。外部变量应保持有效，并对并发读写加锁。释放回调引用的对象前，先停写并回收写线程，或在回调外调用 removeOnChangeAndWait 并确认成功。
 
 示例验证字符串与文件往返、类型获取、绑定/解绑、注册/移除回调、删除和清空。专项用例另覆盖旧版只读 `INIReader`、回退值、保存格式和并发读写。旧版 `ConfigServer`、`GPIOReader` 使用各自的头文件与平台依赖，`ConfigStore` 示例运行时无需 HTTP 服务或 GPIO。
 
@@ -79,7 +80,7 @@ INIReader 保持原样不动（下游兼容）；新代码推荐用 ConfigStore�
 
 ## 类型安全读写
 
-    // 带默认值的读取（不存在或格式非法时返回默认值，绝不抛异常）
+    // 带默认值的读取（不存在或格式非法时返回默认值）
     int64_t port = cfg.getInt("server", "port", 8080);
     double  r    = cfg.getDouble("app", "ratio", 1.0);
     bool    dbg  = cfg.getBool("debug", "enabled", false);
@@ -95,7 +96,7 @@ INIReader 保持原样不动（下游兼容）；新代码推荐用 ConfigStore�
     cfg.set("debug", "enabled", true);
     cfg.set("server", "host", std::string("1.2.3.4"));
 
-布尔值解析：true/yes/on/1 与 false/no/off/0，大小写不敏感。整数支持十进制、0x 十六进制（0x4d2 = 1234）与负数；浮点支持科学计数法。
+布尔值解析：true/yes/on/1 与 false/no/off/0，大小写不敏感。整数支持十进制、0x 十六进制（0x4d2 = 1234）与负数；浮点支持科学计数法。前导零不代表八进制，例如 09 是 9。必须匹配整个数值，超出目标类型范围、负数写无符号、带单位如 8000ms 均使用默认值。bind 在后续更新时仍沿用最初提供的默认值。
 
 ## 变更回调（运行时重载）
 
@@ -105,9 +106,16 @@ INIReader 保持原样不动（下游兼容）；新代码推荐用 ConfigStore�
         std::cout << e.section << "." << e.key << ": "
                   << e.old_value << " -> " << e.new_value << std::endl;
     });
-    cfg.removeOnChange(id);   // 取消
+    // 两种方式二选一。非阻塞移除允许回调自取消：
+    cfg.removeOnChange(id);
+    // 或在回调外直接用下面的方法替代上一行：
+    // bool drained = cfg.removeOnChangeAndWait(id);
 
 只在值真正变化时触发（重复 set 同值不通知）；remove() 删除键也会触发。常与 EventBus 组合：配置变更时广播事件给各模块。
+
+新增空字符串键也会通知。用 `ChangeEvent::kind` 区分 `Kind::Added`、`Kind::Updated` 和 `Kind::Removed`，不要只看 new_value 是否为空。clear 是静默清空。回调在写线程、仓库锁外执行；同一回调可能被多个写线程同时调用。若某一回调抛出异常，会继续通知其余有效订阅者，最后向调用方重新抛出首个异常；**配置已提交**，区别于解析失败返回 Err。
+
+`removeOnChange` 会跳过同一批中尚未通过检查的调用，但不等待已在途的调用。`removeOnChangeAndWait` 要直接用于仍然有效的 id；成功返回 true 才表示该回调已结束且不会再进入。在任意 ConfigStore 回调内调用或 id 无效时返回 false，不执行移除。等待时不要持有回调所需的锁。若由多个组件分别管理相同 id，先统一取消方，或改用 weak_ptr 捕获目标。
 
 ## 其它接口
 
@@ -126,12 +134,13 @@ INIReader 保持原样不动（下游兼容）；新代码推荐用 ConfigStore�
 
 - 节：[section]，键：key = value
 - 注释：行首 ; 或 #；行尾注释要求分隔符前有空白（port = 8080 ; 备注）
-- 节名与键名**大小写不敏感**（内部统一小写），保存时按首次出现的节顺序输出
-- 解析错误（无节、空节名、缺 =）返回 Err 并带行号说明
+- 节名与键名**大小写不敏感**（内部统一小写），枚举与保存按首次出现的节拼写和顺序输出
+- 解析错误（无节、空节名、缺 =、不完整的转义值）返回 Err 并带行号说明。
+- 值含首尾空白、换行或空白后跟注释符时，保存会自动采用扩展写法，例如 `title = @lsx:"Room #1"`，由 ConfigStore 在读取时还原。标记内支持反斜杠、双引号及换行/回车的转义。普通值的引号和路径反斜杠仍是原始文本。`@lsx:"` 是保留前缀，原有配置若以此起始，请用 set 保存一次做转义。此扩展不供旧版 INIReader 解析。
 
 ## 线程安全
 
-std::shared_mutex 保护：多个读可并发，写独占。**绑定变量的读写不受锁保护**（是外部全局变量），多线程同时 set 与读变量时请自行同步，或只在初始化/重载阶段做绑定更新。
+std::shared_mutex 保护：多个读可并发，写独占。同一仓库中的绑定写入与解绑在写锁内串行执行。unbind 返回后，不会再有该键先前绑定的写入（须确保没有其他键绑定同一变量）。直接读写外部变量并不自动取得仓库锁；应在写入暂停时读取，或跨线程统一使用 get，不要将同一裸变量交给不同仓库并发更新。
 
 ## 常见错误用法与规避
 

@@ -49,7 +49,7 @@ namespace LSX_LIB::DataTransfer
 #else // POSIX
         switch (baudRate)
         {
-        case 0: return B0; // 忽略波特率设置
+        case 0: return 0; // 由 create 保留现有波特率，不能将 B0 写入设备
         case 50: return B50;
         case 75: return B75;
         case 110: return B110;
@@ -167,7 +167,7 @@ namespace LSX_LIB::DataTransfer
             hComm = INVALID_HANDLE_VALUE;
             return false;
         }
-        dcbSerialParams.BaudRate = platformBaud; // 波特率
+        if (baudRate != 0) dcbSerialParams.BaudRate = platformBaud;
         dcbSerialParams.ByteSize = 8; // 8 数据位
         dcbSerialParams.StopBits = ONESTOPBIT; // 1 停止位
         dcbSerialParams.Parity = NOPARITY; // 无校验位
@@ -252,7 +252,9 @@ namespace LSX_LIB::DataTransfer
 
         // 配置设置 (8N1, 启用接收器, 忽略调制解调器状态线)
         newtio.c_cflag = CS8 | CLOCAL | CREAD;
-        if (cfsetispeed(&newtio, speed) < 0 || cfsetospeed(&newtio, speed) < 0)
+        const speed_t inputRate = baudRate ? static_cast<speed_t>(speed) : cfgetispeed(&oldtio);
+        const speed_t outputRate = baudRate ? static_cast<speed_t>(speed) : cfgetospeed(&oldtio);
+        if (cfsetospeed(&newtio, outputRate) < 0 || cfsetispeed(&newtio, inputRate) < 0)
         {
             ::close(fd);
             fd = -1;

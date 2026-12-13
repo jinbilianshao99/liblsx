@@ -48,63 +48,58 @@ void TimerWheel::shutdown()
         worker_.join();
 }
 
-TimerId TimerWheel::insert(Entry entry)
+TimerId TimerWheel::insert(std::int64_t delay_ms, std::int64_t interval_ms, Callback func)
 {
-    std::lock_guard<std::mutex> lk(control_->mtx_);
-    if (!control_->running_.load())
-    {
-        return TimerId{};  // shutdown 后不再接受新定时器
-    }
+    const auto now = Clock::now();
+    if (!func || delay_ms < 0 ||
+        delay_ms > std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::max() - now).count())
+        return {};
+    // 注册失败时也必须在解锁后才析构用户闭包。
+    auto callback = std::make_shared<Callback>(std::move(func));
+    std::lock_guard<std::mutex> lock(control_->mtx_);
+    if (!control_->running_) return {};
     const TimerId id{control_->next_id_++};
-    entry.id = id;
-    control_->alive_[id.value] = true;
-    control_->queue_.push(std::move(entry));
-    control_->cv_.notify_one();  // 新任务可能比当前等待期限更早
+    const auto entry = control_->queue_.emplace(now + std::chrono::milliseconds(delay_ms),
+                                                Entry{id, interval_ms, callback});
+    try
+    {
+        control_->alive_.emplace(id.value, entry);
+    }
+    catch (...)
+    {
+        control_->queue_.erase(entry);
+        throw;
+    }
+    if (entry == control_->queue_.begin()) control_->cv_.notify_one();
     return id;
 }
 
 TimerId TimerWheel::scheduleOnce(std::int64_t delay_ms, Callback func)
 {
-    if (!func || delay_ms < 0)
-    {
-        return TimerId{};
-    }
-    Entry e;
-    e.deadline = Clock::now() + std::chrono::milliseconds(delay_ms);
-    e.interval_ms = 0;
-    e.func = std::move(func);
-    return insert(std::move(e));
+    return insert(delay_ms, 0, std::move(func));
 }
 
 TimerId TimerWheel::schedulePeriodic(std::int64_t interval_ms, Callback func)
 {
-    if (!func || interval_ms <= 0)
-    {
-        return TimerId{};
-    }
-    Entry e;
-    e.deadline = Clock::now() + std::chrono::milliseconds(interval_ms);
-    e.interval_ms = interval_ms;
-    e.func = std::move(func);
-    return insert(std::move(e));
+    if (interval_ms <= 0) return {};
+    return insert(interval_ms, interval_ms, std::move(func));
 }
 
 bool TimerWheel::cancel(TimerId id)
 {
-    if (!id.isValid())
+    std::shared_ptr<Callback> retired;
+    bool earliest = false;
     {
-        return false;
+        std::lock_guard<std::mutex> lock(control_->mtx_);
+        const auto it = control_->alive_.find(id.value);
+        if (it == control_->alive_.end()) return false;
+        earliest = it->second == control_->queue_.begin();
+        retired = std::move(it->second->second.func);
+        control_->queue_.erase(it->second);
+        control_->alive_.erase(it);
     }
-    std::lock_guard<std::mutex> lk(control_->mtx_);
-    auto it = control_->alive_.find(id.value);
-    if (it == control_->alive_.end() || !it->second)
-    {
-        return false;  // 已触发或不存在
-    }
-    control_->alive_.erase(it);
-    // 堆中对应 Entry 惰性清除：workerLoop 弹出时核对 control_->alive_
-    control_->cv_.notify_one();
-    return true;
+    if (earliest) control_->cv_.notify_one();
+    return true; // 锁外释放：捕获对象析构时可以再次操作定时器。
 }
 
 bool TimerWheel::isActive(TimerId id) const
@@ -114,8 +109,7 @@ bool TimerWheel::isActive(TimerId id) const
         return false;
     }
     std::lock_guard<std::mutex> lk(control_->mtx_);
-    auto it = control_->alive_.find(id.value);
-    return it != control_->alive_.end() && it->second;
+    return control_->alive_.count(id.value) != 0;
 }
 
 std::size_t TimerWheel::size() const
@@ -136,63 +130,47 @@ void TimerWheel::workerLoop(Control& control)
             continue;
         }
 
-        const TimePoint next_deadline = control.queue_.top().deadline;
-        // 等到最近到期时间，或有新任务/取消/shutdown 打断
-        control.cv_.wait_until(lk, next_deadline, [&control, next_deadline] {
-            return !control.running_.load() ||
-                   (!control.queue_.empty() && control.queue_.top().deadline < next_deadline);
-        });
-
-        if (!control.running_.load())
-        {
-            break;
-        }
-
+        const auto first = control.queue_.begin();
+        const auto deadline = first->first; // wait_until 期间队列节点可能被取消。
         const auto now = Clock::now();
-        // 触发所有已到期且未被取消的定时器
-        while (!control.queue_.empty() && control.queue_.top().deadline <= now)
+        if (now < deadline)
         {
-            Entry e = const_cast<Entry&&>(control.queue_.top());
-            control.queue_.pop();
-
-            auto it = control.alive_.find(e.id.value);
-            if (it == control.alive_.end() || !it->second)
-            {
-                continue;  // 已取消，惰性跳过
-            }
-
-            if (e.interval_ms > 0)
-            {
-                // 周期任务：重新登记下一次到期（在释放锁执行回调之前完成，
-                // 保证回调里 cancel 自己后不再重排）
-                Entry next = e;
-                next.deadline = now + std::chrono::milliseconds(e.interval_ms);
-                control.queue_.push(std::move(next));
-            }
-            else
-            {
-                control.alive_.erase(it);
-            }
-
-            // 解锁执行回调（回调中允许调用 cancel/schedule 等公开方法）
-            Callback func = std::move(e.func);
-            lk.unlock();
-            try
-            {
-                func();
-            }
-            catch (const std::exception& error)
-            {
-                std::cerr << "[LIBLSX] Timer callback failed: " << error.what() << '\n';
-            }
-            catch (...)
-            {
-                std::cerr << "[LIBLSX] Timer callback failed\n";
-            }
-            // 回调捕获对象的析构也在锁外执行。
-            func = {};
-            lk.lock();
+            control.cv_.wait_until(lk, deadline);
+            continue; // 新增、取消、关闭或虚假唤醒后都重新查找队首。
         }
+
+        auto func = first->second.func;
+        const auto interval = first->second.interval_ms;
+        const auto index = control.alive_.find(first->second.id.value);
+        if (interval > 0 &&
+            interval <= std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::max() - now).count())
+        {
+            // 复用节点和闭包，不复制用户对象；回调内仍可通过 id 取消下一次。
+            auto node = control.queue_.extract(first);
+            node.key() = now + std::chrono::milliseconds(interval);
+            index->second = control.queue_.insert(std::move(node));
+        }
+        else
+        {
+            control.alive_.erase(index);
+            control.queue_.erase(first);
+        }
+
+        lk.unlock();
+        try
+        {
+            (*func)();
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "[LIBLSX] Timer callback failed: " << error.what() << '\n';
+        }
+        catch (...)
+        {
+            std::cerr << "[LIBLSX] Timer callback failed\n";
+        }
+        func.reset();
+        lk.lock();
     }
 }
 

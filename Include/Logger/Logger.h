@@ -226,10 +226,13 @@ namespace LSX_LIB {
             /**
              * @brief 手动刷新日志（主要用于文件输出）。
              * 强制当前的 LogWriter 将所有缓冲的日志写入目标（例如，刷新文件缓冲区）。
-             * 在程序退出前或重要操作后调用此方法可以确保日志不会丢失。
+             * 该操作不保证断电持久性；请检查 FileErrorCount()。
              * 此方法是线程安全的。
              */
             void Flush();
+
+            /// 当前文件输出器的累计失败次数。控制台模式返回 0；切换前先检查。
+            std::size_t FileErrorCount() const;
 
 
         private:

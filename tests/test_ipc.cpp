@@ -1,207 +1,303 @@
 /**
  * @file test_ipc.cpp
- * @brief IPC 模块深度测试：UDS 回环/超时/断线/残留 socket 清理
+ * @brief IPC：本地流回环、超时、关闭唤醒与路径所有权。
  */
 #include "test_framework.h"
+#include "IPC/IpcSocket.h"
 
-#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <future>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <vector>
-
-#include "IPC/IpcSocket.h"
 
 using namespace LSX_LIB;
 using namespace std::chrono_literals;
 
-static std::string sock_path(const char* tag) {
+namespace {
+
+// 独立于被测库验证操作系统能力。仅对明确的权限/平台限制跳过；
+// 资源耗尽、创建失败等其它错误仍然是失败，不能把库自身的错误当环境问题。
+void requireLocalSockets()
+{
+    static const int error = [] {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return errno;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lsx_probe_%ld.sock",
+                      static_cast<long>(::getpid()));
+        const bool bound = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+        const int result = bound && ::listen(fd, 1) == 0 ? 0 : errno;
+        ::close(fd);
+        if (bound) ::unlink(addr.sun_path);
+        return result;
+    }();
+    if (!error) return;
+    const auto reason = std::string("AF_UNIX socket/bind/listen: ") + std::strerror(error);
+    if (error == EPERM || error == EACCES || error == EAFNOSUPPORT ||
+        error == EPROTONOSUPPORT || error == EOPNOTSUPP || error == ENOSYS || error == EROFS)
+        LSX_SKIP(reason);
+    throw std::runtime_error(reason);
+}
+
+std::string sock_path(const char* tag)
+{
     return std::string("/tmp/lsx_test_ipc_") + tag + "_" +
            std::to_string(static_cast<long>(::getpid())) + ".sock";
 }
 
-LSX_TEST(IpcSocket, ClientServerRoundtrip) {
-    auto path = sock_path("rt");
-    IPC::IpcServer server(path);
+void listenLocal(IPC::IpcServer& server)
+{
+    requireLocalSockets();
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(2000));
     LSX_EXPECT_TRUE(server.create());
     LSX_EXPECT_TRUE(server.isListening());
+}
 
-    std::thread server_thread([&]() {
-        if (!server.acceptClient()) return;
-        std::uint8_t buf[64];
-        int n = server.receive(buf, sizeof(buf));
-        if (n > 0) server.send(buf, static_cast<std::size_t>(n));  // 回显
-    });
-
-    std::this_thread::sleep_for(50ms);  // 等 listen 就绪
-    IPC::IpcClient client(path);
+void connectLocal(IPC::IpcServer& server, IPC::IpcClient& client)
+{
+    LSX_EXPECT_TRUE(client.setReceiveTimeout(2000));
     LSX_EXPECT_TRUE(client.create());
-    LSX_EXPECT_TRUE(client.isConnected());
+    LSX_EXPECT_TRUE(server.acceptClient());
+    LSX_EXPECT_TRUE(client.isConnected() && server.hasClient());
+}
 
-    std::string msg = "ipc ping";
-    LSX_EXPECT_TRUE(client.send(reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size()));
+template <typename Socket>
+std::string readExactly(Socket& socket, std::size_t size)
+{
+    std::string value(size, '\0');
+    std::size_t offset = 0;
+    while (offset < value.size())
+    {
+        const int n = socket.receive(reinterpret_cast<std::uint8_t*>(value.data()) + offset,
+                                     value.size() - offset);
+        LSX_EXPECT_TRUE(n > 0);
+        offset += static_cast<std::size_t>(n);
+    }
+    return value;
+}
 
-    std::uint8_t echo[64] = {};
-    int got = client.receive(echo, sizeof(echo));
-    server_thread.join();
-    LSX_EXPECT_TRUE(got > 0);
-    LSX_EXPECT_EQ(std::string(reinterpret_cast<char*>(echo), static_cast<size_t>(got)), msg);
-    client.close();
+void roundtrip(IPC::IpcServer& server, IPC::IpcClient& client, const std::string& message)
+{
+    connectLocal(server, client);
+    LSX_EXPECT_TRUE(client.send(reinterpret_cast<const std::uint8_t*>(message.data()), message.size()));
+    const auto request = readExactly(server, message.size());
+    LSX_EXPECT_TRUE(server.send(reinterpret_cast<const std::uint8_t*>(request.data()), request.size()));
+    LSX_EXPECT_EQ(readExactly(client, message.size()), message);
+}
+
+} // namespace
+
+LSX_TEST(IpcSocket, ClientServerRoundtrip) {
+    const auto path = sock_path("rt");
+    IPC::IpcServer server(path);
+    listenLocal(server);
+    IPC::IpcClient client(path);
+    roundtrip(server, client, "ipc ping");
 }
 
 LSX_TEST(IpcSocket, LargePayloadRoundtrip) {
-    auto path = sock_path("big");
+    const auto path = sock_path("big");
     IPC::IpcServer server(path);
-    LSX_EXPECT_TRUE(server.create());
+    listenLocal(server);
+    IPC::IpcClient client(path);
+    connectLocal(server, client);
 
-    std::atomic<size_t> received_total{0};
-    std::thread server_thread([&]() {
-        if (!server.acceptClient()) return;
+    // async 的 future 即使在断言抛异常时也会等待任务退出，双方均有超时。
+    auto received = std::async(std::launch::async, [&] {
+        std::size_t total = 0;
         std::uint8_t buf[4096];
-        while (true) {
-            int n = server.receive(buf, sizeof(buf));
-            if (n <= 0) break;
-            received_total += static_cast<size_t>(n);
+        for (;;) {
+            const int n = server.receive(buf, sizeof(buf));
+            if (n <= 0) return total;
+            total += static_cast<std::size_t>(n);
         }
     });
-
-    std::this_thread::sleep_for(50ms);
-    IPC::IpcClient client(path);
-    LSX_EXPECT_TRUE(client.create());
-    std::vector<std::uint8_t> chunk(64 * 1024, 0xA5);
-    for (int i = 0; i < 16; ++i)  // 1MB
-    {
+    const std::vector<std::uint8_t> chunk(64 * 1024, 0xA5);
+    for (int i = 0; i < 16; ++i)
         LSX_EXPECT_TRUE(client.send(chunk.data(), chunk.size()));
-    }
-    client.close();  // 关闭触发服务端退出
-    server_thread.join();
-    LSX_EXPECT_EQ(received_total.load(), chunk.size() * 16u);
+    client.close();
+    LSX_EXPECT_EQ(received.get(), chunk.size() * 16u);
 }
 
 LSX_TEST(IpcSocket, ConnectToNonexistentServerFails) {
     IPC::IpcClient client(sock_path("ghost"));
-    LSX_EXPECT_TRUE(!client.create());  // 无服务端，优雅失败
+    LSX_EXPECT_TRUE(!client.create() && !client.isConnected());
 }
 
 LSX_TEST(IpcSocket, ReceiveTimeoutReturnsZero) {
-    auto path = sock_path("timeout");
+    const auto path = sock_path("timeout");
     IPC::IpcServer server(path);
-    LSX_EXPECT_TRUE(server.create());
-    LSX_EXPECT_TRUE(server.setReceiveTimeout(100));  // 100ms 超时
-
-    // 无人连接时 accept 超时返回 false（不永久挂起）
+    listenLocal(server);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(100));
     LSX_EXPECT_TRUE(!server.acceptClient());
-
-    // 有连接但无数据时 receive 超时返回 0
     IPC::IpcClient client(path);
-    LSX_EXPECT_TRUE(client.create());
-    LSX_EXPECT_TRUE(server.acceptClient());
+    connectLocal(server, client);
     std::uint8_t buf[16];
-    int n = server.receive(buf, sizeof(buf));
-    LSX_EXPECT_EQ(n, 0);  // 超时语义
+    LSX_EXPECT_EQ(server.receive(buf, sizeof(buf)), 0);
 }
 
 LSX_TEST(IpcSocket, FailedCreateAndClosePreserveExistingFile) {
-    const auto path = sock_path("existing");
-    FILE* file = std::fopen(path.c_str(), "w");
-    LSX_EXPECT_TRUE(file != nullptr);
-    std::fputs("marker", file);
-    std::fclose(file);
+    char path[] = "/tmp/lsx_ipc_file_XXXXXX";
+    const int fd = ::mkstemp(path);
+    LSX_EXPECT_TRUE(fd >= 0);
+    const auto wrote = ::write(fd, "marker", 6);
+    ::close(fd);
     bool created;
     {
         IPC::IpcServer server(path);
         created = server.create();
     }
-    file = std::fopen(path.c_str(), "r");
+    FILE* file = std::fopen(path, "r");
     const int byte = file ? std::fgetc(file) : EOF;
     if (file) std::fclose(file);
-    ::unlink(path.c_str());
-    LSX_EXPECT_TRUE(!created);
+    ::unlink(path);
+    LSX_EXPECT_TRUE(wrote == 6 && !created);
     LSX_EXPECT_EQ(byte, 'm');
 }
 
 LSX_TEST(IpcSocket, SecondServerPreservesFirstListener) {
     const auto path = sock_path("active");
     IPC::IpcServer first(path);
-    LSX_EXPECT_TRUE(first.create());
-    LSX_EXPECT_TRUE(first.setReceiveTimeout(1000));
+    listenLocal(first);
     {
         IPC::IpcServer second(path);
         LSX_EXPECT_TRUE(!second.create());
     }
     IPC::IpcClient client(path);
-    LSX_EXPECT_TRUE(client.create() && first.acceptClient());
+    connectLocal(first, client);
 }
 
 LSX_TEST(IpcSocket, ServerCloseRemovesSocketFile) {
-    auto path = sock_path("rm");
+    const auto path = sock_path("rm");
     {
         IPC::IpcServer server(path);
-        server.create();
-        LSX_EXPECT_TRUE(server.isListening());
+        listenLocal(server);
     }
-    // 析构后 socket 文件应被清理
-    FILE* f = fopen(path.c_str(), "r");
-    LSX_EXPECT_TRUE(f == nullptr);
+    struct stat statbuf{};
+    LSX_EXPECT_TRUE(::lstat(path.c_str(), &statbuf) == -1 && errno == ENOENT);
 }
 
 LSX_TEST(IpcSocket, ClientDetectsServerClose) {
-    auto path = sock_path("disc");
-    auto* server = new IPC::IpcServer(path);
-    server->create();
-    server->setReceiveTimeout(200);   // accept 200ms 内完成，避免测试挂起
-
-    // accept 放到独立线程，客户端在主线程连接
-    std::thread acceptor([server]() { server->acceptClient(); });
-    std::this_thread::sleep_for(50ms);
-
+    const auto path = sock_path("disc");
     IPC::IpcClient client(path);
-    LSX_EXPECT_TRUE(client.create());
-    client.send(reinterpret_cast<const std::uint8_t*>("x"), 1);
-    acceptor.join();
-
-    delete server;            // 服务端进程级销毁
-    std::this_thread::sleep_for(30ms);
-
+    {
+        IPC::IpcServer server(path);
+        listenLocal(server);
+        connectLocal(server, client);
+    }
     std::uint8_t buf[16];
-    int n = client.receive(buf, sizeof(buf));   // 对端关闭 → 0（或 -1）
-    LSX_EXPECT_TRUE(n <= 0);
-    client.close();
+    LSX_EXPECT_TRUE(client.receive(buf, sizeof(buf)) <= 0);
 }
 
 LSX_TEST(IpcSocket, SequentialClientsOnSameServer) {
-    auto path = sock_path("seq");
+    const auto path = sock_path("seq");
     IPC::IpcServer server(path);
-    LSX_EXPECT_TRUE(server.create());
-
-    for (int round = 0; round < 3; ++round) {
-        std::thread acceptor([&]() {
-            if (server.acceptClient()) {
-                std::uint8_t buf[16];
-                int n = server.receive(buf, sizeof(buf));
-                if (n > 0) server.send(buf, static_cast<std::size_t>(n));
-            }
-        });
-        std::this_thread::sleep_for(50ms);
-
+    listenLocal(server);
+    for (int i = 0; i < 3; ++i) {
         IPC::IpcClient client(path);
-        LSX_EXPECT_TRUE(client.create());
-        std::string msg = "round" + std::to_string(round);
-        LSX_EXPECT_TRUE(client.send(reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size()));
-        std::uint8_t echo[16] = {};
-        int got = client.receive(echo, sizeof(echo));
-        acceptor.join();
-        LSX_EXPECT_EQ(std::string(reinterpret_cast<char*>(echo), static_cast<size_t>(got)), msg);
-        client.close();
-        server.closeClient();  // 允许下一个客户端接入
+        roundtrip(server, client, "round" + std::to_string(i));
+        server.closeClient();
     }
-    server.close();
 }
 
 LSX_TEST(IpcSocket, SendBeforeClientAcceptedFails) {
-    auto path = sock_path("noconn");
+    const auto path = sock_path("noconn");
     IPC::IpcServer server(path);
-    LSX_EXPECT_TRUE(server.create());
-    LSX_EXPECT_TRUE(!server.send(reinterpret_cast<const std::uint8_t*>("x"), 1));  // 无客户端
+    listenLocal(server);
+    LSX_EXPECT_TRUE(!server.send(reinterpret_cast<const std::uint8_t*>("x"), 1));
     LSX_EXPECT_EQ(server.receive(nullptr, 0), -1);
+}
+
+LSX_TEST(IpcSocket, CloseInterruptsAcceptAndAllowsReuse) {
+    const auto path = sock_path("close");
+    IPC::IpcServer server(path);
+    listenLocal(server);
+    auto waiting = std::async(std::launch::async, [&] { return server.acceptClient(); });
+    const auto pending = waiting.wait_for(30ms);
+    const auto begin = std::chrono::steady_clock::now();
+    server.close();
+    LSX_EXPECT_TRUE(!waiting.get());
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - begin < 1s);
+    listenLocal(server);
+    IPC::IpcClient client(path);
+    roundtrip(server, client, "again");
+}
+
+LSX_TEST(IpcSocket, ConcurrentReceiveAllowsSendAndClose) {
+    const auto path = sock_path("duplex");
+    IPC::IpcServer server(path);
+    listenLocal(server);
+    IPC::IpcClient client(path);
+    connectLocal(server, client);
+    auto waiting = std::async(std::launch::async, [&] {
+        std::uint8_t byte;
+        return client.receive(&byte, 1);
+    });
+    const auto pending = waiting.wait_for(30ms);
+    const auto begin = std::chrono::steady_clock::now();
+    const std::uint8_t message = 'x';
+    LSX_EXPECT_TRUE(client.send(&message, 1));
+    LSX_EXPECT_EQ(readExactly(server, 1), "x");
+    client.close();
+    LSX_EXPECT_TRUE(waiting.get() <= 0);
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - begin < 1s);
+    LSX_EXPECT_TRUE(!client.isConnected());
+}
+
+LSX_TEST(IpcSocket, TransferStatusBeforeConnect) {
+    IPC::IpcClient peer(sock_path("unused"));
+    std::uint8_t b = 0;
+    const auto sent = peer.sendWithProgress(&b, 1);
+    LSX_EXPECT_TRUE(!sent.complete() && sent.error == ENOTCONN && sent.bytes == 0);
+    LSX_EXPECT_EQ(peer.receiveWithStatus(&b, 1).status, IPC::ReceiveStatus::Error);
+}
+
+LSX_TEST(IpcSocket, ActivePeerTimeoutEofAndReconnect) {
+    const auto path = sock_path("status");
+    IPC::IpcServer server(path);
+    IPC::IpcClient client(path);
+    listenLocal(server);
+    connectLocal(server, client);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(80));
+    LSX_EXPECT_TRUE(!server.acceptClient() && server.hasClient());
+    std::uint8_t b = 3;
+    LSX_EXPECT_EQ(server.receiveWithStatus(&b, 1).status, IPC::ReceiveStatus::Timeout);
+    const auto sent = client.sendWithProgress(&b, 1);
+    LSX_EXPECT_TRUE(sent.complete() && sent.bytes == 1);
+    const auto received = server.receiveWithStatus(&b, 1);
+    LSX_EXPECT_TRUE(received.status == IPC::ReceiveStatus::Data && received.bytes == 1);
+    client.close();
+    LSX_EXPECT_EQ(server.receiveWithStatus(&b, 1).status, IPC::ReceiveStatus::PeerWriteClosed);
+    LSX_EXPECT_TRUE(server.hasClient());
+    server.closeClient();
+    roundtrip(server, client, "reconnect");
+}
+
+LSX_TEST(IpcSocket, RelativeNameSurvivesChdir) {
+    requireLocalSockets();
+    // Isolate all directory changes inside this child; never change the test runner's cwd.
+    const pid_t child = ::fork();
+    LSX_EXPECT_TRUE(child >= 0);
+    if (child == 0) {
+        if (::chdir("/tmp") != 0) ::_exit(1);
+        const auto path = "lsx_cwd_" + std::to_string(static_cast<long>(::getpid())) + ".sock";
+        IPC::IpcServer server(path);
+        if (!server.create()) ::_exit(2);
+        const bool changed = ::chdir("/") == 0;
+        server.close();
+        struct stat state{};
+        const auto full = "/tmp/" + path;
+        const bool cleaned = ::lstat(full.c_str(), &state) < 0 && errno == ENOENT;
+        ::_exit(changed && cleaned ? 0 : 3);
+    }
+    int status = 0;
+    LSX_EXPECT_EQ(::waitpid(child, &status, 0), child);
+    LSX_EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }

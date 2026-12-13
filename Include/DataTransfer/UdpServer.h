@@ -137,6 +137,9 @@
 #define LSX_UDP_SERVER_H
 #pragma once
 // 包含全局错误锁头文件
+#include <memory>
+namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
+#include "UdpReceive.h"
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
@@ -199,6 +202,10 @@ namespace LSX_LIB
              * @return 如果成功创建并绑定 socket，返回 true；否则返回 false。
              */
             bool create() override;
+            /// Actual bound port. A constructor argument of 0 requests an ephemeral port.
+            /// Returns 0 before create(), after close() or if the query fails.
+            uint16_t port() const;
+
 
             /**
              * @brief 发送数据报 (功能受限)。
@@ -227,11 +234,15 @@ namespace LSX_LIB
              * @param size 接收缓冲区的最大大小（字节）。
              * @return 返回接收到的字节数。
              * - > 0: 成功接收到的字节数。
-             * - 0: 在非阻塞模式或设置了超时的情况下，当前没有可用的数据。
+             * - 0: 空数据报，或非阻塞/超时时无可用数据。
              * - < 0: 发生错误。
              */
             int receive(uint8_t* buffer, size_t size) override;
+            /// 有效容量必须大于零。仅 Complete 时可处理 bytes 字节；
+            /// 截断会消费整包，旧 receive / receiveFrom 对此返回 -1。
+            UdpReceive receiveDatagram(uint8_t* buffer, size_t size, sockaddr_in& peer);
             /// 接收数据报及其来源。超时或失败会将 peer 清空（sin_family 为 0）。
+            // 0 + peer.sin_family == AF_INET: an empty datagram; 0 + cleared peer: timeout.
             int receiveFrom(uint8_t* buffer, size_t size, sockaddr_in& peer);
 
             /**
@@ -296,7 +307,10 @@ namespace LSX_LIB
              * @brief 互斥锁。
              * 用于保护 UdpServer 对象的成员变量和对底层 socket 句柄的访问，确保线程安全。
              */
-            std::mutex mtx; // 用于保护成员变量和socket操作的互斥锁
+            std::shared_ptr<detail::SocketSession> session_; // 单次连接独立持有句柄
+            int sendTimeoutMs_ = -1;
+            int receiveTimeoutMs_ = -1;
+            mutable std::mutex mtx; // 用于保护成员变量和socket操作的互斥锁
         };
     } // namespace DataTransfer
 } // namespace LSX_LIB

@@ -153,7 +153,8 @@ namespace LSX_LIB
             /**
              * @brief 停止所有由调度器创建和管理的任务线程。
              * 向所有活跃的任务线程发送停止请求，并等待它们完成执行后加入。
-             * 会等待其他任务线程结束。任务在自身回调内调用此方法时只请求自身停止。
+             * 回调内调用只请求整组停止，外部调用等待已提交的回调退出。
+             * 外部等待期间拒绝新任务，等待完成后可重新调度。
              */
             void shutdown();
 
@@ -162,6 +163,9 @@ namespace LSX_LIB
             {
                 std::mutex mutex;
                 std::vector<std::shared_ptr<ThreadWrapper>> active;
+                // 在所有外部等待者都能识别这一批任务的情况下，串行执行 join。
+                std::vector<std::shared_ptr<ThreadWrapper>> stopping;
+                std::mutex join_mutex;
             };
             void schedule(int delayMs, int intervalMs, std::function<void()> func);
             std::shared_ptr<Tasks> tasks_ = std::make_shared<Tasks>();

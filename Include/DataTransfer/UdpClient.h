@@ -103,6 +103,9 @@
 #define LSX_UDP_CLIENT_H
 #pragma once
 // 包含全局错误锁头文件
+#include <memory>
+namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
+#include "UdpReceive.h"
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
@@ -187,10 +190,13 @@ namespace LSX_LIB
              * @param size 接收缓冲区的最大大小（字节）。
              * @return 返回接收到的字节数。
              * - > 0: 成功接收到的字节数。
-             * - 0: 在非阻塞模式或设置了超时的情况下，当前没有可用的数据。
+             * - 0: 空数据报，或非阻塞/超时时无可用数据。
              * - < 0: 发生错误。
              */
             int receive(uint8_t* buffer, size_t size) override; // 修改返回类型
+            /// 有效容量必须大于零。仅 Complete 时可处理 bytes 字节；
+            /// 截断会消费整包，旧 receive / receiveFrom 对此返回 -1。
+            UdpReceive receiveDatagram(uint8_t* buffer, size_t size, sockaddr_in& peer);
 
             /**
              * @brief 关闭 UDP socket 并释放资源。
@@ -254,6 +260,9 @@ namespace LSX_LIB
              * @brief 互斥锁。
              * 用于保护 UdpClient 对象的成员变量和对底层 socket 句柄的访问，确保线程安全。
              */
+            std::shared_ptr<detail::SocketSession> session_; // 单次连接独立持有句柄
+            int sendTimeoutMs_ = -1;
+            int receiveTimeoutMs_ = -1;
             std::mutex mtx; // 用于保护成员变量和socket操作的互斥锁
             bool addr_valid_ = true;  // 构造时 inet_pton 是否成功；create() 据此拒绝非法地址
 

@@ -31,6 +31,7 @@ namespace LSX_LIB::Thread
             lock.unlock();
             worker_.join();
             lock.lock();
+            if (!task_) return;
         }
 
         const auto previous_state = control_->state_.load();
@@ -65,27 +66,27 @@ namespace LSX_LIB::Thread
 
     void ThreadWrapper::stop()
     {
+        std::shared_ptr<std::function<void()>> retired;
         if (current_worker_ == this)
         {
             requestStop();
             std::lock_guard<std::mutex> lock(control_->mtx_);
-            task_.reset(); // 当前工作线程仍持有运行中的任务。
+            retired.swap(task_); // 当前工作线程仍持有运行中的任务。
             return;
         }
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-        stopLocked();
+        stopLocked(retired);
     }
 
-    void ThreadWrapper::stopLocked()
+    void ThreadWrapper::stopLocked(std::shared_ptr<std::function<void()>>& retired)
     {
         requestStop();
         if (worker_.joinable()) worker_.join();
 
-        std::shared_ptr<std::function<void()>> finished;
         {
             std::lock_guard<std::mutex> lock(control_->mtx_);
             control_->state_.store(ThreadState::STOPPED);
-            finished.swap(task_);
+            retired.swap(task_);
         }
     }
 
@@ -113,13 +114,14 @@ namespace LSX_LIB::Thread
     void ThreadWrapper::restart(bool)
     {
         if (current_worker_ == this) return;
+        // 先声明持有者，确保即使抛出异常也先释放生命周期锁。
+        std::shared_ptr<std::function<void()>> saved, retired;
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-        std::shared_ptr<std::function<void()>> saved;
         {
             std::lock_guard<std::mutex> lock(control_->mtx_);
             saved = task_;
         }
-        stopLocked();
+        stopLocked(retired);
         {
             std::lock_guard<std::mutex> lock(control_->mtx_);
             if (!task_) task_ = std::move(saved);

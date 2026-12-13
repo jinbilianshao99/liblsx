@@ -5,6 +5,7 @@
 #include <chrono>
 #include <future>
 #include <thread>
+#include <memory>
 
 namespace tmr = LSX_LIB::Timer;
 using namespace std::chrono_literals;
@@ -18,9 +19,18 @@ int main() try
     int calls = 0; // 只有 TimerWheel 的工作线程读写，shutdown 后由主线程验证。
     tmr::TimerWheel wheel;
     wheel.start();
+    example::check(wheel.isRunning() && !wheel.schedulePeriodic(0, [] {}).isValid(),
+                   "启动成功，拒绝非正周期");
+    auto resource = std::make_shared<int>(7);
+    std::weak_ptr<int> lifetime = resource;
+    auto pending = wheel.scheduleOnce(60000, [resource] {});
+    resource.reset();
+    example::check(wheel.isActive(pending) && wheel.cancel(pending) && lifetime.expired(),
+                   "取消未执行的任务，立即释放捕获对象");
     const auto single = wheel.scheduleOnce(25, [&] { once_done.set_value(); });
-    const auto repeated = wheel.schedulePeriodic(20, [&] {
-        if (++calls == 2)
+    const auto repeated = wheel.schedulePeriodic(20, [&, index = 0]() mutable {
+        calls = ++index; // 重排后仍是同一个闭包
+        if (calls == 2)
             periodic_done.set_value();
     });
     example::check(single.isValid() && repeated.isValid(), "注册一次性及周期定时器");

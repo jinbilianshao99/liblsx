@@ -10,7 +10,19 @@
 #include <fstream>
 #include <future>
 #include <thread>
+#include <memory>
+#include <limits>
+#include <type_traits>
+#include "Queue.h"
 #include <vector>
+
+#ifdef __linux__
+#include "BRAMMapper.h"
+#include "RegisterAccess.h"
+#include <sys/wait.h>
+#include <utility>
+
+#endif
 
 #include "Buffer.h"
 #include "Pipe.h"
@@ -184,20 +196,33 @@ LSX_TEST(FixedSizeQueue, CapacityLimitEnforced) {
 
 LSX_TEST(FixedSizeQueue, MultiThreadTransfer) {
     Memory::FixedSizeQueue q(64, 8);
-    std::atomic<int> received_bytes{0};
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    std::atomic<bool> done{false};
+    int sent = 0;
     std::thread producer([&]() {
         std::vector<uint8_t> data(64, 7);
-        for (int i = 0; i < 50; ++i) q.PutBlocking(data, 500);
-    });
-    std::thread consumer([&]() {
-        uint8_t buf[64];
-        int got = 0;
-        while (got < 50) {
-            if (q.GetBlocking(buf, sizeof(buf), 500)) { received_bytes += 64; ++got; }
+        for (; sent < 50 && std::chrono::steady_clock::now() < deadline; ++sent) {
+            data.front() = static_cast<uint8_t>(sent);
+            if (!q.PutBlocking(data, 500)) break;
         }
+        done = true;
     });
-    producer.join(); consumer.join();
-    LSX_EXPECT_EQ(received_bytes.load(), 50 * 64);
+    int got = 0;
+    bool ordered = true;
+    while (got < 50 && std::chrono::steady_clock::now() < deadline) {
+        uint8_t buf[64]{};
+        if (!q.GetBlocking(buf, sizeof(buf), 100)) {
+            if (done && q.IsEmpty()) break;
+            continue;
+        }
+        ordered = ordered && buf[0] == got &&
+                  std::all_of(buf + 1, buf + sizeof(buf), [](auto value) { return value == 7; });
+        ++got;
+    }
+    producer.join();
+    LSX_EXPECT_EQ(sent, 50);
+    LSX_EXPECT_EQ(got, 50);
+    LSX_EXPECT_TRUE(ordered);
 }
 
 // ---------- SharedMemory ----------
@@ -261,3 +286,147 @@ LSX_TEST(CircularFixedSizeQueue, NegativeTimeoutWaitsForDataAndSpace) {
     LSX_EXPECT_EQ(second, Bytes{2});
     LSX_EXPECT_EQ(queue.Get(), Bytes{3});
 }
+
+LSX_TEST(SharedMemory, DetachedOwnerCannotLoseSegmentOnReuse) {
+    const auto first = "/tmp/lsx_owner_a_" + std::to_string(::getpid());
+    const auto second = "/tmp/lsx_owner_b_" + std::to_string(::getpid());
+    struct Files {
+        std::string a, b;
+        ~Files() { std::remove(a.c_str()); std::remove(b.c_str()); }
+    } files{first, second};
+    { std::ofstream a(first), b(second); }
+    Memory::SharedMemory owner;
+    LSX_EXPECT_TRUE(owner.Create(first, 64));
+    owner.Detach();
+    LSX_EXPECT_TRUE(owner.IsOwner() && !owner.IsAttached());
+    LSX_EXPECT_TRUE(!owner.Open(first, 64));
+    LSX_EXPECT_TRUE(!owner.Create(second, 64));
+    LSX_EXPECT_TRUE(owner.Destroy());
+    LSX_EXPECT_TRUE(owner.Create(first, 64)); // 相同 key 可再次创建
+    LSX_EXPECT_TRUE(owner.Destroy());
+}
+
+LSX_TEST(FixedSizePipe, SizesPointersAndTimeouts) {
+    Memory::FixedSizePipe pipe(2, 1);
+    const std::uint8_t in[] = {11, 12};
+    std::uint8_t out[2]{};
+    LSX_EXPECT_TRUE(pipe.IsEmpty() && pipe.BlockSize() == 2 && pipe.TotalSize() == 2);
+    LSX_EXPECT_TRUE(!pipe.Write(in, 1) && pipe.Write(in, 2));
+    LSX_EXPECT_TRUE(pipe.IsFull() && !pipe.WriteBlocking(in, 2, 10));
+    LSX_EXPECT_TRUE(!pipe.Read(out, 1) && pipe.Peek(out, 2));
+    LSX_EXPECT_TRUE(out[0] == 11 && out[1] == 12 && pipe.Size() == 1);
+    LSX_EXPECT_TRUE(pipe.ReadBlocking(out, 2, 10) && pipe.IsEmpty());
+    LSX_EXPECT_TRUE(!pipe.ReadBlocking(out, 2, 10));
+    LSX_EXPECT_TRUE(pipe.WriteBlocking(in, 2, 10));
+    pipe.Clear();
+    LSX_EXPECT_TRUE(pipe.IsEmpty());
+}
+
+#ifdef __linux__
+// 只核对接口和映射前拒绝的参数。没有有效地址，不访问 /dev/mem 或执行 devmem。
+static_assert(std::is_same_v<decltype(std::declval<Memory::RegisterAccess&>().readRegister()), unsigned int>);
+static_assert(std::is_same_v<decltype(std::declval<Memory::RegisterAccess&>().writeRegister(0u)), void>);
+LSX_TEST(BRAMMapper, RejectsInvalidRangeBeforeMapping) {
+    bool negative = false, empty = false;
+    try { Memory::BRAMMapper invalid(-1, 4); }
+    catch (const std::invalid_argument&) { negative = true; }
+    try { Memory::BRAMMapper invalid(0, 0); }
+    catch (const std::invalid_argument&) { empty = true; }
+    LSX_EXPECT_TRUE(negative && empty);
+}
+#endif
+
+static_assert(!std::is_move_constructible_v<Memory::Buffer>);
+static_assert(!std::is_move_assignable_v<Memory::Buffer>);
+LSX_TEST(Buffer, VectorReadsAreSizedToAvailableData) {
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    Memory::Buffer buffer(8);
+    buffer.Fill(42);
+    LSX_EXPECT_EQ(buffer.ReadAt(7, maximum), std::vector<uint8_t>{42});
+    LSX_EXPECT_TRUE(buffer.ReadAt(8, maximum).empty());
+    Memory::SharedMemory detached;
+    LSX_EXPECT_TRUE(detached.Read(0, maximum).empty());
+    Memory::Pipe bytes;
+    LSX_EXPECT_TRUE(bytes.ReadBlocking(maximum, 5).empty());
+    LSX_EXPECT_TRUE(bytes.Write(std::vector<uint8_t>{7}) == 1);
+    LSX_EXPECT_EQ(bytes.Peek(maximum), std::vector<uint8_t>{7});
+    LSX_EXPECT_EQ(bytes.ReadBlocking(maximum, 20), std::vector<uint8_t>{7});
+    LSX_EXPECT_TRUE(bytes.Read(maximum).empty());
+}
+
+namespace {
+template<class Queue>
+void verifyClearOutsideLock() {
+    Queue queue;
+    std::promise<void> entered, released;
+    auto proceed = released.get_future();
+    queue.Push(std::shared_ptr<int>(new int(1), [&](int* value) {
+        delete value;
+        entered.set_value();
+        proceed.wait_for(3s);
+    }));
+    auto clear = std::async(std::launch::async, [&] { queue.Clear(); });
+    auto enteredState = entered.get_future().wait_for(1s);
+    auto writer = std::async(std::launch::async, [&] { queue.Push(std::make_shared<int>(2)); });
+    auto written = writer.wait_for(1s);
+    released.set_value();
+    clear.get();
+    writer.get();
+    LSX_EXPECT_EQ(enteredState, std::future_status::ready);
+    LSX_EXPECT_EQ(written, std::future_status::ready);
+    LSX_EXPECT_EQ(queue.Size(), 1u);
+    LSX_EXPECT_EQ(**queue.Pop(), 2);
+}
+} // namespace
+
+LSX_TEST(FIFO, ClearReleasesOldElementsAfterUnlock) {
+    verifyClearOutsideLock<Memory::FIFO<std::shared_ptr<int>>>();
+    verifyClearOutsideLock<Memory::Queue<std::shared_ptr<int>>>();
+}
+
+#ifdef __linux__
+LSX_TEST(SharedMemory, OnlyCreatingProcessCanRemoveSegment) {
+    char path[] = "/tmp/lsx-shm-test-XXXXXX";
+    int fd = ::mkstemp(path);
+    LSX_EXPECT_TRUE(fd >= 0);
+    ::close(fd);
+    struct Key { const char* path; ~Key() { ::unlink(path); } } key{path};
+    auto owner = std::make_unique<Memory::SharedMemory>();
+    LSX_EXPECT_TRUE(owner->Create(path, 8));
+    const pid_t child = ::fork();
+    LSX_EXPECT_TRUE(child != -1);
+    if (child == 0) {
+        const bool inherited = !owner->IsOwner() && !owner->Destroy() && owner->IsAttached();
+        owner.reset();
+        ::_exit(inherited ? 0 : 1);
+    }
+    int status = 0;
+    LSX_EXPECT_EQ(::waitpid(child, &status, 0), child);
+    LSX_EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    Memory::SharedMemory reader;
+    LSX_EXPECT_TRUE(owner->IsOwner() && reader.Open(path, 0));
+    LSX_EXPECT_EQ(reader.Read(7, std::numeric_limits<std::size_t>::max()).size(), 1u);
+    reader.Detach();
+    LSX_EXPECT_TRUE(owner->Destroy());
+}
+
+LSX_TEST(RegisterAccess, SimulatedToolStatusAndOutput) {
+    using namespace Memory::detail;
+    LSX_EXPECT_EQ(checkedRegisterValue("0x02A\n", 0), 42u);
+    for (int status : {-1, 1 << 8, 9}) {
+        bool failed = false;
+        try { checkRegisterStatus(status); } catch (const std::runtime_error&) { failed = true; }
+        LSX_EXPECT_TRUE(failed);
+        failed = false;
+        try { (void)checkedRegisterValue("0x2A", status); }
+        catch (const std::runtime_error&) { failed = true; }
+        LSX_EXPECT_TRUE(failed);
+    }
+    for (auto text : {"", "INVALID", "0xFFsuffix", "0x100000000"}) {
+        bool failed = false;
+        try { (void)checkedRegisterValue(text, 0); }
+        catch (const std::runtime_error&) { failed = true; }
+        LSX_EXPECT_TRUE(failed);
+    }
+}
+#endif

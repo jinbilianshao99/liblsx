@@ -89,6 +89,12 @@ LogLevel Logger::GetLogLevel() const {
     return current_log_level_.load(std::memory_order_acquire);
 }
 
+std::size_t Logger::FileErrorCount() const {
+    std::lock_guard<std::mutex> lock(writer_mutex_);
+    if (current_output_mode_ != OutputMode::File) return 0;
+    return writer_ ? static_cast<const FileWriter&>(*writer_).ErrorCount() : 1;
+}
+
 void Logger::Flush() {
     std::lock_guard<std::mutex> lock(writer_mutex_);
     if (writer_) {

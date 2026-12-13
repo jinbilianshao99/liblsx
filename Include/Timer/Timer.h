@@ -43,7 +43,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
+#include <map>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -103,46 +103,38 @@ public:
     /// @return 定时器句柄；shutdown 后返回无效句柄
     TimerId schedulePeriodic(std::int64_t interval_ms, Callback func);
 
-    /// @brief 取消定时器；返回是否成功取消（false = 已触发/不存在/已 shutdown）
+    /// @brief 取消待执行的定时器；已取出的回调仍可完成。不会等待运行中的回调。
     bool cancel(TimerId id);
 
-    /// @brief 定时器是否仍处于待触发状态
+    /// @brief 是否仍有待触发的任务；false 不代表已经取出的回调已结束。
     bool isActive(TimerId id) const;
 
     /// @brief 当前待触发的定时器数量
     std::size_t size() const;
 
-    /// @brief 工作线程是否在运行
+    /// @brief 是否仍在调度。false 不代表工作线程已退出；外部 shutdown() 返回才是完成屏障。
     bool isRunning() const { return control_->running_.load(); }
 
 private:
     struct Entry
     {
         TimerId id;
-        TimePoint deadline;
-        std::int64_t interval_ms = 0;  // 0 = 一次性
-        Callback func;
-    };
-
-    /// 最小堆比较：deadline 早者优先
-    struct Later
-    {
-        bool operator()(const Entry& a, const Entry& b) const
-        {
-            return a.deadline > b.deadline;
-        }
+        std::int64_t interval_ms;  // 0 = 一次性
+        std::shared_ptr<Callback> func; // 周期任务重复调用同一闭包
     };
 
     struct Control;
     static void workerLoop(Control& control);
-    TimerId insert(Entry entry);
+    TimerId insert(std::int64_t delay_ms, std::int64_t interval_ms, Callback func);
 
+    // 按截止时间排序，加 id 索引以支持立即取消而不保留陈旧队列项。
+    using Queue = std::multimap<TimePoint, Entry>;
     struct Control
     {
         mutable std::mutex mtx_;
         std::condition_variable cv_;
-        std::priority_queue<Entry, std::vector<Entry>, Later> queue_;
-        std::unordered_map<std::uint64_t, bool> alive_;  // id -> 是否待触发
+        Queue queue_;
+        std::unordered_map<std::uint64_t, Queue::iterator> alive_;
         std::uint64_t next_id_ = 1;
         std::atomic<bool> running_{false};
         bool shutdown_requested_ = false; // 由 mtx_ 保护
@@ -160,33 +152,45 @@ private:
 class Stopwatch
 {
 public:
-    Stopwatch() : start_(Clock::now()) {}
+    Stopwatch() : start_(Clock::now().time_since_epoch().count()) {}
+    Stopwatch(const Stopwatch& other) noexcept : start_(other.start_.load()) {}
+    Stopwatch& operator=(const Stopwatch& other) noexcept
+    {
+        if (this != &other) start_.store(other.start_.load());
+        return *this;
+    }
 
-    /// 重新开始计时
-    void restart() { start_ = Clock::now(); }
+    /// 重新开始计时；副本拥有独立的起点快照。
+    void restart() { start_.store(Clock::now().time_since_epoch().count()); }
 
     /// @brief 已流逝毫秒数（整数）
     std::int64_t elapsedMs() const
     {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
-                   Clock::now() - start_).count();
+                   elapsed()).count();
     }
 
     /// @brief 已流逝微秒数（整数）
     std::int64_t elapsedUs() const
     {
         return std::chrono::duration_cast<std::chrono::microseconds>(
-                   Clock::now() - start_).count();
+                   elapsed()).count();
     }
 
     /// @brief 已流逝秒数（浮点）
     double elapsedSeconds() const
     {
-        return std::chrono::duration<double>(Clock::now() - start_).count();
+        return std::chrono::duration<double>(elapsed()).count();
     }
 
 private:
-    TimePoint start_;
+    Clock::duration elapsed() const
+    {
+        // 先读取起点快照再取当前时间，避免读数与并发 restart 交错后为负。
+        const auto start = Clock::duration(start_.load());
+        return Clock::now().time_since_epoch() - start;
+    }
+    std::atomic<Clock::rep> start_;
 };
 
 /**

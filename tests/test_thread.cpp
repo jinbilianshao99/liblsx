@@ -102,19 +102,96 @@ LSX_TEST(ThreadWrapper, TaskExceptionDoesNotCrash) {
 }
 
 LSX_TEST(ThreadWrapper, StopRequestedVisibleImmediately) {
+    std::promise<void> entered, observed, release;
+    auto ready = entered.get_future();
+    auto seen = observed.get_future();
+    auto gate = release.get_future();
     Thread::ThreadWrapper tw;
-    tw.setTask([]() { std::this_thread::sleep_for(50ms); });
-    tw.start();
-    std::this_thread::sleep_for(20ms);
-    // stop() 设置请求标志后，观察线程应立即读到 true（不等 join 完成）
-    std::atomic<bool> seen_before_join{false};
-    std::thread observer([&tw, &seen_before_join]() {
-        std::this_thread::sleep_for(5ms);
+    tw.setTask([&] {
+        entered.set_value();
+        const auto until = std::chrono::steady_clock::now() + 3s;
+        while (!tw.isStopRequested() && std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+        if (tw.isStopRequested()) observed.set_value();
+        gate.wait_for(3s);
     });
-    tw.stop();  // stop 内部先置 stopFlag_ 再 join
-    observer.join();
-    LSX_EXPECT_TRUE(tw.isStopRequested());
-    LSX_EXPECT_TRUE(seen_before_join.load() || true);  // 观察窗口存在时序竞争，仅验证可调用
+    tw.start();
+    const auto started = ready.wait_for(2s);
+    auto stopping = std::async(std::launch::async, [&] { tw.stop(); });
+    const auto notified = seen.wait_for(2s);
+    const auto pending = stopping.wait_for(0ms);
+    release.set_value();
+    stopping.get();
+    LSX_EXPECT_EQ(started, std::future_status::ready);
+    LSX_EXPECT_EQ(notified, std::future_status::ready);
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+}
+
+LSX_TEST(ThreadWrapper, ReleaseRetiredTasksOutsideLocks) {
+    int retired = 0;
+    Thread::ThreadWrapper tw;
+    auto first = std::shared_ptr<int>(new int, [&](int* p) { delete p; tw.pause(); ++retired; });
+    auto second = std::shared_ptr<int>(new int, [&](int* p) { delete p; tw.stop(); ++retired; });
+    tw.setTask([first]{});
+    first.reset();
+    tw.setTask([second]{});
+    second.reset();
+    LSX_EXPECT_EQ(retired, 1);
+    tw.stop();
+    LSX_EXPECT_EQ(retired, 2);
+}
+
+LSX_TEST(ThreadWrapper, ConcurrentExtensionReplacement) {
+    struct Extensions final : Thread::IThreadPool, Thread::ICommunicator {
+        std::atomic<int>& count;
+        explicit Extensions(std::atomic<int>& value) : count(value) {}
+        ~Extensions() override { ++count; }
+        void enqueue(std::function<void()>) override {}
+        void shutdown() override {}
+        void postMessage(const std::string&) override {}
+        void registerHandler(std::function<void(const std::string&)>) override {}
+    };
+    std::atomic<int> destroyed{0};
+    Thread::ThreadWrapper tw;
+    auto replace = [&] {
+        for (int i = 0; i < 100; ++i) {
+            auto next = std::make_shared<Extensions>(destroyed);
+            tw.setThreadPool(next);
+            tw.setCommunicator(next);
+        }
+    };
+    std::thread a(replace), b(replace);
+    a.join();
+    b.join();
+    tw.setThreadPool(nullptr);
+    tw.setCommunicator(nullptr);
+    LSX_EXPECT_EQ(destroyed.load(), 200);
+}
+
+LSX_TEST(Scheduler, PendingCaptureCanReenterShutdown) {
+    std::atomic<int> releases{0};
+    Thread::Scheduler scheduler;
+    auto state = std::shared_ptr<int>(new int, [&](int* p) {
+        delete p;
+        scheduler.shutdown();
+        ++releases;
+    });
+    scheduler.scheduleOnce(60000, [state] {});
+    state.reset();
+    scheduler.shutdown();
+    LSX_EXPECT_EQ(releases.load(), 1);
+}
+
+LSX_TEST(ThreadPool, MovesOwnedArgumentsAndPreservesExplicitReferences) {
+    Thread::ThreadPool pool(1);
+    auto answer = pool.enqueue([](std::unique_ptr<int> p) { return *p; }, std::make_unique<int>(42));
+    LSX_EXPECT_EQ(answer.get(), 42);
+    struct Counter { int value = 0; void add(int n) { value += n; } } counter;
+    pool.enqueue(&Counter::add, std::ref(counter), 3).get();
+    LSX_EXPECT_EQ(counter.value, 3);
+    int copied = 1;
+    LSX_EXPECT_EQ(pool.enqueue([](int& n) { return ++n; }, copied).get(), 2);
+    LSX_EXPECT_EQ(copied, 1);
 }
 
 // ---------- Scheduler ----------
@@ -356,4 +433,45 @@ LSX_TEST(Scheduler, NonpositivePeriodicIntervalDoesNotRun) {
     LSX_EXPECT_TRUE(finished.wait_for(2s) == std::future_status::ready);
     scheduler.shutdown();
     LSX_EXPECT_EQ(runs.load(), 0);
+}
+
+LSX_TEST(ThreadPool, DirectTasksIsolateExceptionsAndKeepWorkerAlive) {
+    Thread::ThreadPool pool(1);
+    Thread::IThreadPool& direct = pool;
+    std::atomic<int> ran{0};
+    direct.enqueue({});
+    direct.enqueue([&] { ++ran; throw std::logic_error("direct"); });
+    direct.enqueue([&] { ++ran; throw 1; });
+    direct.enqueue([&] { ++ran; });
+    pool.shutdown();
+    LSX_EXPECT_EQ(ran.load(), 3);
+}
+
+LSX_TEST(Scheduler, WorkerStopStillWaitsForExternalShutdown) {
+    std::promise<void> requested, release;
+    auto gate = release.get_future();
+    auto started = requested.get_future();
+    Thread::Scheduler sched;
+    sched.scheduleOnce(0, [&] {
+        sched.shutdown();
+        requested.set_value();
+        gate.wait_for(3s);
+    });
+    LSX_EXPECT_TRUE(started.wait_for(2s) == std::future_status::ready);
+    auto a = std::async(std::launch::async, [&] { sched.shutdown(); });
+    auto b = std::async(std::launch::async, [&] { sched.shutdown(); });
+    const auto waiting_a = a.wait_for(40ms);
+    const auto waiting_b = b.wait_for(40ms);
+    release.set_value();
+    a.get();
+    b.get();
+    LSX_EXPECT_EQ(waiting_a, std::future_status::timeout);
+    LSX_EXPECT_EQ(waiting_b, std::future_status::timeout);
+
+    std::promise<void> reuse;
+    auto completed = reuse.get_future();
+    sched.scheduleOnce(0, [&] { reuse.set_value(); });
+    const auto result = completed.wait_for(2s);
+    sched.shutdown();
+    LSX_EXPECT_EQ(result, std::future_status::ready);
 }

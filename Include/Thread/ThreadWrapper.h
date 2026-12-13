@@ -143,10 +143,11 @@ namespace LSX_LIB
             template <typename F, typename... Args>
             void setTask(F&& f, Args&&... args)
             {
-                std::lock_guard<std::mutex> lk(control_->mtx_); // 保护 task_ 和 state_ 的访问
-                // 使用 std::bind 绑定函数和参数，std::forward 保持参数的左右值属性
-                task_ = std::make_shared<std::function<void()>>(
+                // 用户代码（构造、复制以及旧闭包的析构）均在控制锁外执行。
+                auto next = std::make_shared<std::function<void()>>(
                     std::bind(std::forward<F>(f), std::forward<Args>(args)...));
+                std::lock_guard<std::mutex> lk(control_->mtx_);
+                task_.swap(next);
                 // 设置状态为 INIT，表示任务已设置但线程未启动
                 if (control_->state_ == ThreadState::STOPPED) control_->state_.store(ThreadState::INIT);
             }
@@ -212,7 +213,11 @@ namespace LSX_LIB
              *
              * @param pool 线程池的共享指针。
              */
-            void setThreadPool(std::shared_ptr<IThreadPool> pool) { threadPool_ = pool; }
+            void setThreadPool(std::shared_ptr<IThreadPool> pool)
+            {
+                std::lock_guard<std::mutex> lk(control_->mtx_);
+                threadPool_.swap(pool); // 参数在锁外析构
+            }
 
             /**
              * @brief 设置线程间通信实例 (用于未来扩展)。
@@ -221,7 +226,11 @@ namespace LSX_LIB
              *
              * @param comm 通信器的共享指针。
              */
-            void setCommunicator(std::shared_ptr<ICommunicator> comm) { communicator_ = comm; }
+            void setCommunicator(std::shared_ptr<ICommunicator> comm)
+            {
+                std::lock_guard<std::mutex> lk(control_->mtx_);
+                communicator_.swap(comm);
+            }
 
         private:
             /**
@@ -233,7 +242,7 @@ namespace LSX_LIB
             struct Control;
             static void threadFunc(Control& control, const std::function<void()>& task);
             void startLocked();
-            void stopLocked();
+            void stopLocked(std::shared_ptr<std::function<void()>>& retired);
             void requestStop();
             bool waitForStop(std::chrono::milliseconds delay);
             friend class Scheduler;

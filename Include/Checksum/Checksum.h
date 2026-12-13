@@ -3,12 +3,13 @@
  * @brief LIBLSX 工具库 - 校验算法模块（嵌入式通信常用）
  * @details 提供 LSX_LIB::Checksum 命名空间下的纯头文件校验算法：
  *  - CRC8（多项式 0x07，init 0x00）
- *  - CRC16/Modbus（多项式 0xA001，init 0xFFFF，地位先传）
+ *  - CRC16/Modbus（多项式 0xA001，init 0xFFFF，低字节先传）
  *  - CRC16/CCITT-FALSE（多项式 0x1021，init 0xFFFF）
  *  - CRC32/ISO-HDLC（多项式 0xEDB88320，与 zlib 一致）
  *  - 累加和、异或校验、补码校验、Fletcher16
  *
- * 全部为增量式接口（update 可分段喂数据），适合流式帧校验。
+ * 四种 CRC 支持分段 update；其余四个函数一次处理完整数据。
+ * 正长度要求有效的连续输入区间；零长度可传 nullptr。
  * 表在首次使用时由 constexpr 生成，无全局初始化、无动态分配。
  *
  * @author 连思鑫（jinbilianshao）
@@ -101,7 +102,12 @@ public:
                 detail::crc16_modbus_table[(crc_ ^ data[i]) & 0xFF]);
     }
     std::uint16_t value() const { return crc_; }
-    /// Modbus 帧中的字节序：低字节在前
+    /// 按 Modbus 线上顺序返回两个独立字节，与宿主字节序无关。
+    std::array<std::uint8_t, 2> wireBytes() const noexcept
+    {
+        return {static_cast<std::uint8_t>(crc_), static_cast<std::uint8_t>(crc_ >> 8)};
+    }
+    /// 兼容接口：始终返回交换高低字节后的整数。不要直接发该整数的内存。
     std::uint16_t littleEndian() const
     {
         return static_cast<std::uint16_t>((crc_ << 8) | (crc_ >> 8));
@@ -182,7 +188,7 @@ inline std::uint8_t xor8(const std::uint8_t* d, std::size_t n)
 /// Fletcher-16（两个 8 位累加和模 255）
 inline std::uint16_t fletcher16(const std::uint8_t* d, std::size_t n)
 {
-    std::uint16_t s1 = 0, s2 = 0;
+    std::uint32_t s1 = 0, s2 = 0;
     for (std::size_t i = 0; i < n; ++i)
     {
         s1 = (s1 + d[i]) % 255;

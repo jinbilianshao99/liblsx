@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_thread lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_thread|verify_example_thread)$')
+(cd build/examples && ctest --output-on-failure -R '^example_thread$')
+./build/examples/x86/bin/lsx_tests test_thread.cpp
 ```
 
 [可运行源码](../../examples/example_thread.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -52,32 +53,45 @@ ThreadWrapper 支持以下四种任务绑定方式：
 
 ### 无返回值任务绑定示例
 
+`start()` 后直接 `stop()` 属于取消，任务可能还没执行。下面用 `promise` 发完成信号，在外部限时等候后再停止并回收线程。等待超时不代表可以强行终止业务代码；长任务仍应主动检查 `isStopRequested()`。
+
 #### 1. Lambda 表达式
 
 ```cpp
 #include "Thread/ThreadWrapper.h"
 #include <iostream>
+#include <future>
+#include <functional>
 #include <chrono>
 #include <thread>
 
 int main() {
     LSX_LIB::Thread::ThreadWrapper tw;
+    auto run = [&](auto task, auto... args) {
+        std::promise<void> done;
+        auto result = done.get_future();
+        tw.setTask([&] {
+            std::invoke(task, args...);
+            done.set_value();
+        });
+        tw.start();
+        const auto status = result.wait_for(std::chrono::seconds(3));
+        tw.stop(); // 等线程退出后，才能销毁上面的局部对象
+        if (status != std::future_status::ready) std::cerr << "任务未按时完成\n";
+        return status == std::future_status::ready;
+    };
 
     // 绑定一个无参 lambda
-    tw.setTask([]() {
+    if (!run([]() {
         std::cout << "无参 Lambda 任务执行中..." << std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    });
-    tw.start();
-    tw.stop();
+    })) return 1;
 
     // 绑定一个带参 lambda
-    tw.setTask([](int x, std::string msg) {
+    if (!run([](int x, std::string msg) {
         std::cout << "带参 Lambda 任务执行，参数 x=" << x << ", msg=" << msg << std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }, 42, "Hello Lambda");
-    tw.start();
-    tw.stop();
+    }, 42, "Hello Lambda")) return 1;
 
     return 0;
 }
@@ -88,6 +102,8 @@ int main() {
 ```cpp
 #include "Thread/ThreadWrapper.h"
 #include <iostream>
+#include <future>
+#include <functional>
 #include <chrono>
 #include <thread>
 
@@ -105,16 +121,25 @@ void free_task_with_args(int x, std::string msg) {
 
 int main() {
     LSX_LIB::Thread::ThreadWrapper tw;
+    auto run = [&](auto task, auto... args) {
+        std::promise<void> done;
+        auto result = done.get_future();
+        tw.setTask([&] {
+            std::invoke(task, args...);
+            done.set_value();
+        });
+        tw.start();
+        const auto status = result.wait_for(std::chrono::seconds(3));
+        tw.stop(); // 等线程退出后，才能销毁上面的局部对象
+        if (status != std::future_status::ready) std::cerr << "任务未按时完成\n";
+        return status == std::future_status::ready;
+    };
 
     // 绑定无参自由函数
-    tw.setTask(free_task);
-    tw.start();
-    tw.stop();
+    if (!run(free_task)) return 1;
 
     // 绑定带参自由函数
-    tw.setTask(free_task_with_args, 42, "Hello Free Function");
-    tw.start();
-    tw.stop();
+    if (!run(free_task_with_args, 42, "Hello Free Function")) return 1;
 
     return 0;
 }
@@ -125,6 +150,8 @@ int main() {
 ```cpp
 #include "Thread/ThreadWrapper.h"
 #include <iostream>
+#include <future>
+#include <functional>
 #include <chrono>
 #include <thread>
 #include <string>
@@ -141,13 +168,24 @@ public:
 
 int main() {
     LSX_LIB::Thread::ThreadWrapper tw;
+    auto run = [&](auto task, auto... args) {
+        std::promise<void> done;
+        auto result = done.get_future();
+        tw.setTask([&] {
+            std::invoke(task, args...);
+            done.set_value();
+        });
+        tw.start();
+        const auto status = result.wait_for(std::chrono::seconds(3));
+        tw.stop(); // 等线程退出后，才能销毁上面的局部对象
+        if (status != std::future_status::ready) std::cerr << "任务未按时完成\n";
+        return status == std::future_status::ready;
+    };
     Worker worker;
     worker.name_ = "WorkerInstance";
 
     // 绑定成员函数
-    tw.setTask(&Worker::member_task, &worker, 42);
-    tw.start();
-    tw.stop();
+    if (!run(&Worker::member_task, &worker, 42)) return 1;
 
     return 0;
 }
@@ -158,6 +196,8 @@ int main() {
 ```cpp
 #include "Thread/ThreadWrapper.h"
 #include <iostream>
+#include <future>
+#include <functional>
 #include <chrono>
 #include <thread>
 
@@ -176,17 +216,26 @@ public:
 
 int main() {
     LSX_LIB::Thread::ThreadWrapper tw;
+    auto run = [&](auto task, auto... args) {
+        std::promise<void> done;
+        auto result = done.get_future();
+        tw.setTask([&] {
+            std::invoke(task, args...);
+            done.set_value();
+        });
+        tw.start();
+        const auto status = result.wait_for(std::chrono::seconds(3));
+        tw.stop(); // 等线程退出后，才能销毁上面的局部对象
+        if (status != std::future_status::ready) std::cerr << "任务未按时完成\n";
+        return status == std::future_status::ready;
+    };
     TaskObject task_obj;
 
     // 绑定无参函数对象
-    tw.setTask(task_obj);
-    tw.start();
-    tw.stop();
+    if (!run(task_obj)) return 1;
 
     // 绑定带参函数对象
-    tw.setTask(task_obj, 42);
-    tw.start();
-    tw.stop();
+    if (!run(task_obj, 42)) return 1;
 
     return 0;
 }
@@ -289,12 +338,15 @@ int main() {
 
 #### 周期性任务
 
+首次回调立即尝试，后续间隔从上次回调**结束时**起算，并不是固定频率。下面使用独立的调度器，因为回调里调用 `shutdown()` 是向整组任务请求停止，不是单独取消当前任务。
+
 ```cpp
 #include "Thread/Scheduler.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <future>
 
 // 自由函数任务
 void periodic_task() {
@@ -302,24 +354,25 @@ void periodic_task() {
 }
 
 int main() {
-    LSX_LIB::Thread::Scheduler scheduler;
+    std::promise<void> done;
+    auto completed = done.get_future();
     std::atomic<int> counter{0};
+    LSX_LIB::Thread::Scheduler scheduler;
     const int max_ticks = 5;
-
-    std::cout << "调度一个周期性任务，每秒执行一次..." << std::endl;
-
-    // 提交带状态的 lambda
-    scheduler.schedulePeriodic(1000, [&counter, max_ticks]() {
+    scheduler.schedulePeriodic(1000, [&] {
         int current = ++counter;
         std::cout << "周期性任务执行，第 " << current << " 次" << std::endl;
-        if (current >= max_ticks) {
-            std::cout << "达到最大执行次数，任务将停止" << std::endl;
+        if (current == max_ticks) {
+            scheduler.shutdown(); // 回调中只请求整组停止
+            done.set_value();
         }
     });
-
-    std::this_thread::sleep_for(std::chrono::seconds(6)); // 足够的时间让任务执行多次
-    scheduler.shutdown();
-
+    const auto status = completed.wait_for(std::chrono::seconds(10));
+    scheduler.shutdown(); // 外部等待回调退出
+    if (status != std::future_status::ready || counter != max_ticks) {
+        std::cerr << "未按时完成 5 次调度\n";
+        return 1;
+    }
     return 0;
 }
 ```
@@ -331,6 +384,8 @@ int main() {
 ThreadPool 类继承自 IThreadPool 接口，用于管理多个工作线程并执行任务队列中的任务。它允许多个任务并发执行，并支持任务的异步提交和结果获取。
 
 ### 任务提交方式和支持类型
+
+模板提交的普通参数按值保存。传左值时，任务接收副本；传右值时可一次性移交所有权（例如 `std::make_unique<int>(42)`）。如需修改原对象，显式使用 `std::ref(obj)`，并保证对象至少活到任务结束。任务队列不限制长度，持续高负载请在提交端限流。
 
 ThreadPool 支持以下任务提交方式：
 

@@ -8,7 +8,8 @@
  *  - rleEncode / rleDecode：自实现的游程编码（MCU 上比 DEFLATE 轻，适合传感器连续重复数据）
  *  - crc32 / adler32：直接复用 miniz 的实现
  *
- * 全部接口返回 std::vector<uint8_t>，失败返回空 vector（不抛异常）。
+ * 旧编解码接口用空 vector 表示空结果或失败；需区分请用 encode / decode。
+ * 校验和返回整数；容器操作可能抛出分配或长度异常。
  *
  * @author 连思鑫（jinbilianshao）
  * @date 2026-11-11
@@ -20,6 +21,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,7 +38,40 @@ enum class Level : int
     Best = 10
 };
 
+// ---------- 带状态的配对接口 ----------
+inline constexpr std::size_t MaxPlainSize = 64u * 1024u * 1024u;
+enum class Format { RawDeflate, Zlib, Gzip, Rle };
+enum class Status { Ok, InvalidData, LimitExceeded, CodecError, BufferTooSmall };
+
+struct CodecResult
+{
+    Status status;
+    std::vector<std::uint8_t> data;
+    bool ok() const noexcept { return status == Status::Ok; }
+};
+
+/// maxPlain 限制原文字节数（编码输入、解码输出），最高 64 MiB。0 只允许空原文。
+/// 允许空原文：DEFLATE、zlib、gzip 生成标准空流，RLE 生成空序列。
+[[nodiscard]] CodecResult encode(Format format, const std::vector<std::uint8_t>& data,
+                                 std::size_t maxPlain = MaxPlainSize, Level level = Level::Default);
+[[nodiscard]] CodecResult decode(Format format, const std::vector<std::uint8_t>& data,
+                                 std::size_t maxPlain = MaxPlainSize);
+
+struct BufferResult
+{
+    Status status;
+    std::size_t written;
+    bool ok() const noexcept { return status == Status::Ok; }
+};
+
+/// 无堆 RLE：输入和输出区域不可重叠。失败时 written 为 0，忽略输出区内容。
+[[nodiscard]] BufferResult rleEncodeTo(const std::uint8_t* data, std::size_t len,
+                                       std::uint8_t* out, std::size_t capacity) noexcept;
+[[nodiscard]] BufferResult rleDecodeTo(const std::uint8_t* data, std::size_t len,
+                                       std::uint8_t* out, std::size_t capacity) noexcept;
+
 // ---------- DEFLATE（RFC 1951 原始流） ----------
+// 旧编码器可供外部工具使用；同库解码最多 64 MiB，较大数据请分块。
 
 std::vector<std::uint8_t> deflate(const std::uint8_t* data, std::size_t len,
                                   Level level = Level::Default);
@@ -51,7 +86,7 @@ inline std::vector<std::uint8_t> deflate(const std::string& s,
     return deflate(reinterpret_cast<const std::uint8_t*>(s.data()), s.size(), level);
 }
 
-/// @param expected_size 期望的解压后大小（0 = 自动按 2 倍增量扩张，上限 64MB）
+/// @param expected_size 初始分配提示（不是长度断言），0 自动扩张，最高 64 MiB
 std::vector<std::uint8_t> inflate(const std::uint8_t* data, std::size_t len,
                                   std::size_t expected_size = 0);
 inline std::vector<std::uint8_t> inflate(const std::vector<std::uint8_t>& d,
@@ -70,6 +105,7 @@ std::vector<std::uint8_t> zlibDecompress(const std::vector<std::uint8_t>& data);
 
 std::vector<std::uint8_t> gzipCompress(const std::vector<std::uint8_t>& data,
                                        Level level = Level::Default);
+/// 按序合并并分别校验全部成员；共享 64 MiB 解码上限。
 std::vector<std::uint8_t> gzipDecompress(const std::vector<std::uint8_t>& data);
 
 // ---------- 轻量 RLE（自实现） ----------

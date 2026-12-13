@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_bus lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_bus|verify_example_bus)$')
+(cd build/examples && ctest --output-on-failure -R '^example_bus$')
+./build/examples/x86/bin/lsx_tests test_bus.cpp
 ```
 
 [可运行源码](../../examples/example_bus.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -30,7 +31,7 @@ Bus 模块封装 Linux 用户态最常用的两种板级总线：**I2C**（/dev/
 | I2cBus | /dev/i2c-1 等 | I2C_RDWR ioctl（复合消息） |
 | SpiBus | /dev/spidev0.0 等 | SPI_IOC_MESSAGE ioctl（全双工） |
 
-设计要点：RAII 管理 fd；所有操作返回 Result（错误带 errno 说明）；线程安全；**可注入 fd**——构造时传入已打开的 fd 即可在无真实硬件的 CI 中验证上层逻辑。
+设计要点：RAII 管理 fd；打开、配置和传输返回 Result（系统调用错误含 errno）；单次操作有锁，多步操作需由调用方协调；**可注入 fd**——构造时传入已打开的 fd 即可在无真实硬件的 CI 中验证上层逻辑。
 
 ## 构建与引入
 
@@ -44,21 +45,28 @@ target_link_libraries(your_app PRIVATE lsx_static)
 
 ```cpp
 #include "Bus/Bus.h"
+#include <iostream>
 
-LSX_LIB::Bus::I2cBus i2c("/dev/i2c-1", 0x48);
-auto r = i2c.open();
-if (r.isErr()) std::cerr << r.error() << std::endl;
-
-auto temp = i2c.readRegister8(0x00);
-if (temp.isOk()) std::cout << "寄存器 = " << int(temp.value()) << std::endl;
-
-i2c.writeRegister8(0x01, 0x80);
-i2c.writeRegister16(0x1234, 0xAB);
-auto v = i2c.readRegister16(0x1234);
-
-std::vector<std::uint8_t> block = i2c.readBlock(0x00, 16).valueOr({});
-i2c.writeBlock(0x10, {0x01, 0x02, 0x03});
-if (i2c.probe()) { /* 设备在线 */ }
+// 仅供已核对寄存器表、允许读写这些地址的设备使用。
+void i2cExample() {
+    LSX_LIB::Bus::I2cBus i2c("/dev/i2c-1", 0x48);
+    auto check = [](const auto& r) {
+        if (r.isErr()) std::cerr << r.error() << std::endl;
+        return r.isOk();
+    };
+    if (!check(i2c.open())) return;
+    auto temp = i2c.readRegister8(0x00);
+    if (!check(temp)) return;
+    std::cout << "寄存器 = " << int(temp.value()) << std::endl;
+    if (!check(i2c.writeRegister8(0x01, 0x80))) return;
+    if (!check(i2c.writeRegister16(0x1234, 0xAB))) return;
+    auto v = i2c.readRegister16(0x1234);
+    if (!check(v)) return;
+    auto block = i2c.readBlock(0x00, 16);
+    if (!check(block)) return;
+    if (!check(i2c.writeBlock(0x10, {0x01, 0x02, 0x03}))) return;
+    // 只有器件支持零长度写探测时，才使用 i2c.probe()。
+}
 ```
 
 ### API 参考（I2cBus）
@@ -69,24 +77,33 @@ if (i2c.probe()) { /* 设备在线 */ }
 | writeRegister8(reg, value) | Result&lt;void&gt; | 8 位地址 + 1 字节 |
 | readRegister8(reg) | Result&lt;uint8_t&gt; | 8 位地址读 1 字节 |
 | writeRegister16 / readRegister16 | 同上 | 16 位大端地址 |
-| readBlock(reg, len) / writeBlock(reg, data) | Result | 连续读写（上限 8192） |
-| writeRaw / readRaw | Result | 无寄存器地址裸传输 |
+| readBlock(reg, len) / writeBlock(reg, data) | Result | 读 1～8192 字节，写 1～8191 字节载荷（另有一字节地址） |
+| writeRaw / readRaw | Result | 无寄存器地址；读 1～8192 字节，写 1～65535 字节；驱动可能另有限制 |
 | probe() | bool | 从机探测 |
 
-时序说明：寄存器读写走 I2C_RDWR 复合消息——先写寄存器地址，再读/写数据，中间不插入 STOP，符合绝大多数传感器约定。
+时序说明：寄存器读用 I2C_RDWR 组合消息，先写地址，再读数据；寄存器写把地址和数据放在同一消息。只有驱动报告所有消息完成才算成功。若部分完成，错误会列出期望数和完成数；写入可能已生效，库不会自动重发。打开节点成功不等于从机应答。
 
 ## SpiBus 使用说明
 
 ```cpp
-LSX_LIB::Bus::SpiBus spi("/dev/spidev0.0");
-spi.open();
-spi.setMode(0); spi.setBitsPerWord(8);
-spi.setSpeedHz(1000000); spi.setLsbFirst(false);
+#include "Bus/Bus.h"
+#include <iostream>
 
-auto rx = spi.transfer({0x01, 0x02, 0x03, 0x04});
-if (rx.isOk()) { /* rx.value() 是 MISO 同时采到的数据 */ }
-spi.write({0xAA, 0xBB});
-auto buf = spi.read(16);
+void spiExample() {
+    LSX_LIB::Bus::SpiBus spi("/dev/spidev0.0");
+    auto check = [](const auto& r) {
+        if (r.isErr()) std::cerr << r.error() << std::endl;
+        return r.isOk();
+    };
+    if (!check(spi.open())) return;
+    if (!check(spi.setMode(0)) || !check(spi.setBitsPerWord(8))) return;
+    if (!check(spi.setSpeedHz(1000000)) || !check(spi.setLsbFirst(false))) return;
+    auto rx = spi.transfer({0x01, 0x02, 0x03, 0x04});
+    if (!check(rx)) return; // rx.value() 是 MISO 同时采到的数据
+    if (!check(spi.write({0xAA, 0xBB}))) return;
+    auto buf = spi.read(16);
+    if (!check(buf)) return;
+}
 ```
 
 ### API 参考（SpiBus）
@@ -96,21 +113,34 @@ auto buf = spi.read(16);
 | open() / close() / isOpen() | 设备生命周期 |
 | setMode(0..3) / mode() | SPI 模式（CPOL/CPHA 组合） |
 | setBitsPerWord / setSpeedHz / setLsbFirst | 位宽/时钟/位序配置 |
-| transfer(tx) | 全双工，返回 Result&lt;vector&lt;uint8_t&gt;&gt; |
-| write(tx) / read(len) | 半双工便捷接口 |
+| transfer(tx) | 非空全双工，返回 Result&lt;vector&lt;uint8_t&gt;&gt; |
+| write(tx) / read(len) | 仅发 / 仅读。read 接受 1～4096 字节，真实设备由驱动发零 |
+
+实际设备默认沿用当前位宽及速率（重新打开后也如此），可用 `transfer(tx, speed_hz)` 临时覆盖这一笔速率。`mode()` 只返回 CPOL/CPHA，`setMode()` 不会清除其他模式位。`transfer` 和 `write` 不接受空数据；长度须能由 Linux 传输返回值表示，驱动上限可能更低。库不自动拆包，以免改变片选时序。
 
 ## 可注入 fd（测试用）
 
 ```cpp
-int fds[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
-LSX_LIB::Bus::I2cBus test_bus(fds[0], 0x50, false);
+#include "Bus/Bus.h"
+#include <sys/socket.h>
+#include <unistd.h>
+void injectedExample() {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+    {
+        LSX_LIB::Bus::I2cBus test_bus(fds[0], 0x50, false);
+        if (test_bus.open().isOk()) { /* 模拟端可用 fds[1] 应答 */ }
+    }
+    close(fds[0]);
+    close(fds[1]);
+}
 ```
 
-真实设备走 ioctl，注入 fd 走 write/read——上层逻辑一致，CI 无需硬件。
+真实设备走 ioctl，注入 fd 走 write/read。注入的 SPI 只写不等回包、只读不发占位字节，全双工才先写再读。注入对象关闭后不能再次打开，需重新构造；own=false 时 fd 仍由调用方关闭，在对象使用期间必须保持有效。模拟成功不表示真实硬件已验收。
 
 ## 常见错误用法与规避
 
-1. **忘记检查 Result**：Err 状态访问 value() 会 assert 失败，用 isOk() 或 valueOr()。
+1. **忘记检查 Result**：不要在 Err 状态访问 value()，用 isOk() 或 valueOr()。
 2. **7 位地址写成 8 位**：构造函数要 7 位从机地址（0x03~0x77），不要传含 R/W 位的 8 位值。
 3. **16 位寄存器字节序**：本模块固定大端发送地址，小端器件请用 writeRaw/readRaw 自行组织。
 4. **SPI 模式不匹配**：mode 0~3 必须与从设备 datasheet 一致，否则数据全错。

@@ -5,7 +5,7 @@
  * 它是 ICommunication 接口的一个具体实现，用于进行跨平台的串口通信。
  * 该类封装了 Windows 和 POSIX (Linux/macOS) 系统下串口操作的底层细节，
  * 提供统一的接口进行串口的打开、配置、数据发送和接收。
- * 支持设置发送和接收超时，并在析构时自动关闭串口。
+ * 使用平台预设超时，并在析构时自动关闭串口。
  * @author 连思鑫（liansixin）
  * @date 2025-4-8
  * @version 1.0
@@ -15,7 +15,7 @@
  * - **ICommunication 接口实现**: 遵循通用的通信接口，可与其他通信类型互换使用。
  * - **串口配置**: 在创建时指定串口名称和波特率。
  * - **数据发送/接收**: 提供阻塞或超时模式的数据发送和接收功能。
- * - **超时设置**: 支持设置发送和接收操作的超时时间（映射到平台特定的超时机制）。
+ * - **超时设置**: 暂不支持通用毫秒超时，两个设置函数均返回 false。
  * - **资源管理**: 使用 RAII 模式管理串口句柄，确保在对象生命周期结束时正确关闭串口。
  * - **线程安全**: 使用互斥锁保护内部状态和对底层串口句柄的访问，支持多线程环境下的安全使用。
  *
@@ -96,7 +96,7 @@
  * - **平台依赖**: 底层实现依赖于具体的操作系统 API (Windows 或 POSIX)。
  * - **串口名称**: 串口名称格式在不同平台下不同 (例如 Windows 的 "COMx"，Linux 的 "/dev/ttySx" 或 "/dev/ttyUSBx")。
  * - **波特率支持**: 并非所有波特率都受所有系统或硬件支持。`getPlatformBaudRate` 函数会尝试映射，但可能需要根据实际情况调整。
- * - **超时设置**: `setSendTimeout` 和 `setReceiveTimeout` 的实现会尝试映射到平台特定的超时机制 (如 Windows 的 COMMTIMEOUTS 或 POSIX 的 VTIME/VMIN)，但其行为可能与网络套接字的超时略有不同。
+ * - **超时设置**: 使用平台固定参数：Windows COMMTIMEOUTS 或 POSIX VTIME/VMIN。
  * - **错误处理**: 错误信息通常会打印到 `std::cerr`，并可能通过 `receive` 方法的负返回值指示。
  * - **线程安全**: `SerialPort` 类内部通过互斥锁保证了成员变量和串口操作的线程安全，可以在多线程环境中使用同一个 `SerialPort` 对象进行发送和接收（但需要注意同步逻辑）。
  */
@@ -116,6 +116,10 @@
 
 // 根据平台包含相应的头文件
 #ifdef _WIN32
+   #ifndef NOMINMAX
+   #define NOMINMAX
+   #endif
+   #include <winsock2.h> // Windows.h 必须在 Winsock2 之后
    #include <windows.h> // 包含 Windows API 头文件，用于串口操作 (HANDLE, COMMTIMEOUTS等)
 #else // POSIX 系统 (Linux, macOS, etc.)
 #include <termios.h> // For termios struct and functions (tcgetattr, tcsetattr, cfsetispeed, cfsetospeed等)
@@ -155,7 +159,7 @@ namespace LSX_LIB
              * 注意：构造函数不打开串口，需要调用 create() 方法来建立连接。
              *
              * @param portName 串口名称 (例如 Windows 上的 "COM1"，Linux 上的 "/dev/ttyS0")。
-             * @param baudRate 波特率 (例如 9600, 115200)。
+             * @param baudRate 波特率 (例如 9600, 115200)，0 保留已有速率。
              */
             SerialPort(const std::string& portName, int baudRate);
 

@@ -3,7 +3,7 @@
 # LIBLSX 一键跨平台编译脚本
 #
 # 功能：一次编译 x86 / arm32 / arm64 三平台的静态库、动态库（或其一）。
-# 产物归档在 build/<平台>/<平台>/{static,shared}/ 下（外层目录是 CMake 二进制目录，
+# 产物归档在 build/<平台>/<平台>/{static,shared}/ 下（多配置生成器再按配置分目录）。
 #
 # 用法：
 #   ./build_all.sh                      # 默认：三平台 both（静态 + 动态）
@@ -14,12 +14,14 @@
 #   ./build_all.sh -p arm32 -t both     # 组合使用
 #   ./build_all.sh --tests              # 编完跑测试（x86）
 #   ./build_all.sh --examples           # 顺带编模块示例
+#   ./build_all.sh -p x86 --websocket    # 启用 WebSocket（Boost.Beast 头文件）
 #   ./build_all.sh -j8                  # 并行编译 8 线程
 #   ./build_all.sh -h                   # 查看帮助
 #
 # 环境变量（覆盖 toolchain 前缀，见 toolchains/*.cmake）：
 #   ARM32_TOOLCHAIN_PREFIX=/path/to/arm-linux-gnueabihf
 #   ARM64_TOOLCHAIN_PREFIX=/path/to/aarch64-linux-gnu
+#   LSX_WEBSOCKET_BOOST_INCLUDE_DIR=/path/to/boost-include  # 可选
 # =====================================================================
 
 set -euo pipefail
@@ -31,9 +33,11 @@ cd "$ROOT"
 # ---- 默认参数 ----
 PLATFORMS="x86,arm32,arm64"
 TARGET_TYPE="both"
-JOBS="$(nproc 2>/dev/null || echo 4)"
+JOBS="${JOBS:-2}"
 RUN_TESTS=0
 BUILD_EXAMPLES=0
+ENABLE_WEBSOCKET=OFF
+BUILD_ROOT=build
 BUILD_TYPE="Release"
 
 # ---- 颜色输出 ----
@@ -50,7 +54,7 @@ step()  { echo -e "${C_BOLD}===== $* =====${C_RESET}"; }
 
 # ---- 帮助 ----
 usage() {
-    sed -n "5,20p" "$0" | sed "s/^# {0,1}//"
+    sed -n '/^# 功能：/,/^# ===/{ /^# ===/d; s/^# *//; p; }' "$0"
     exit 0;
 }
 
@@ -59,9 +63,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -p|--platforms)  PLATFORMS="$2"; shift 2 ;;
         -t|--type)       TARGET_TYPE="$2"; shift 2 ;;
+        -j|--jobs)       JOBS="${2:?请指定并行数}"; shift 2 ;;
         -j*)             JOBS="${1#-j}"; shift ;;
         --tests)         RUN_TESTS=1; shift ;;
         --examples)      BUILD_EXAMPLES=1; shift ;;
+        --websocket)     ENABLE_WEBSOCKET=ON; BUILD_ROOT=build-websocket; shift ;;
         -d|--debug)      BUILD_TYPE="Debug"; shift ;;
         -h|--help)       usage ;;
         *) error "未知参数: $1（-h 查看帮助）"; exit 1 ;;
@@ -69,9 +75,10 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- 参数校验 ----
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { error "并行数必须为正整数"; exit 1; }
 case "$TARGET_TYPE" in
-    both|static|shared|executable) ;;
-    *) error "TARGET_TYPE 必须是 both|static|shared|executable，当前: $TARGET_TYPE"; exit 1 ;;
+    both|static|shared) ;;
+    *) error "TARGET_TYPE 必须是 both|static|shared，当前: $TARGET_TYPE"; exit 1 ;;
 esac
 
 # ---- 平台 -> toolchain 文件映射 ----
@@ -99,7 +106,7 @@ compiler_missing() {
 build_one() {
     local plat="$1"
     local tc; tc="$(toolchain_for "$plat")" || { error "未知平台: $plat"; return 1; }
-    local build_dir="$ROOT/build/$plat"
+    local build_dir="$ROOT/$BUILD_ROOT/$plat"
 
     step "编译 $plat（$TARGET_TYPE / $BUILD_TYPE）"
 
@@ -110,7 +117,13 @@ build_one() {
         "-DCOMPILER_TARGET=$plat"
         "-DTARGET_TYPE=$TARGET_TYPE"
         "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
+        "-DENABLE_WEBSOCKET=$ENABLE_WEBSOCKET"
+        "-DENABLE_TESTS=OFF"
+        "-DBUILD_EXAMPLES=OFF"
     )
+    if [ "$ENABLE_WEBSOCKET" = "ON" ] && [ -n "${LSX_WEBSOCKET_BOOST_INCLUDE_DIR:-}" ]; then
+        cmake_args+=("-DLSX_WEBSOCKET_BOOST_INCLUDE_DIR=$LSX_WEBSOCKET_BOOST_INCLUDE_DIR")
+    fi
     if [ -n "$tc" ]; then
         cmake_args+=("-DCMAKE_TOOLCHAIN_FILE=$tc");
     fi
@@ -130,14 +143,20 @@ build_one() {
     info "cmake 配置 ..."
     cmake "${cmake_args[@]}" >/dev/null || { error "cmake 配置失败（$plat）"; return 1; }
 
-    info "make 编译（-j$JOBS）..."
-    cmake --build "$build_dir" -j "$JOBS" || { error "编译失败（$plat）"; return 1; }
+    info "cmake 编译（-j$JOBS）..."
+    cmake --build "$build_dir" --config "$BUILD_TYPE" --parallel "$JOBS" || { error "编译失败（$plat）"; return 1; }
 
     # 打印产物
     echo "  ${C_GREEN}产物：${C_RESET}"
-    local f;
-    for f in "$build_dir/$plat/static"/*.a "$build_dir/$plat/shared"/*.so*; do
-        [ -e "$f" ] && echo "    - $f";
+    local f dir="$build_dir/$plat" extra=""
+    if grep -q '^CMAKE_CONFIGURATION_TYPES:' "$build_dir/CMakeCache.txt"; then
+        extra="/$BUILD_TYPE"
+    fi
+    for f in "$dir/static$extra"/*.a "$dir/shared$extra"/*.so*; do
+        [[ -e "$f" ]] || continue
+        [[ "$TARGET_TYPE" != "static" || "$f" == *.a ]] || continue
+        [[ "$TARGET_TYPE" != "shared" || "$f" == *.so* ]] || continue
+        echo "    - $f"
     done
     echo "";
     return 0;
@@ -150,6 +169,7 @@ step "LIBLSX 一键跨平台编译"
 echo "  平台     : $PLATFORMS"
 echo "  产物类型 : $TARGET_TYPE"
 echo "  并行数   : $JOBS"
+echo "  WebSocket: $ENABLE_WEBSOCKET"
 echo "  构建类型 : $BUILD_TYPE"
 echo "  跑测试   : $([ "$RUN_TESTS" = "1" ] && echo 是 || echo 否)"
 echo "  编示例   : $([ "$BUILD_EXAMPLES" = "1" ] && echo 是 || echo 否)"
@@ -181,7 +201,12 @@ done
 # ---- 测试（仅 x86，交叉编译产物无法在本机执行）----
 if [ "$RUN_TESTS" = "1" ] && [[ " $OK " == *" x86 "* ]]; then
     step "运行测试套件（x86）"
-    "$ROOT/build/x86/x86/bin/lsx_tests" || { error "测试未全部通过"; FAILED="$FAILED tests"; }
+    # CTest includes the dedicated WebSocket runner and each named IPC / network test.
+    (cd "$ROOT/$BUILD_ROOT/x86" && ctest -C "$BUILD_TYPE" --output-on-failure) ||
+        { error "测试未全部通过"; FAILED="$FAILED tests"; }
+elif [ "$RUN_TESTS" = "1" ]; then
+    error "--tests 要求成功编译本机 x86 目标"
+    FAILED="$FAILED tests"
 fi
 
 # ---- 汇总 ----
@@ -191,10 +216,14 @@ step "编译汇总"
 [ -n "$SKIPPED" ] && echo -e "${C_YELLOW}跳过（缺工具链）：${C_RESET}$SKIPPED"
 [ -n "$FAILED" ] && echo -e "${C_RED}失败：${C_RESET}$FAILED"
 
+if [ -z "$OK" ]; then
+    error "没有构建任何目标"
+    exit 1
+fi
 if [ -n "$FAILED" ]; then
     error "存在失败项，脚本以非零码退出";
     exit 1;
 fi
 
-info "全部完成。产物位置：build/<平台>/<平台>/{static,shared}/"
+info "全部完成。产物位置：$BUILD_ROOT/<平台>/<平台>/{static,shared}/"
 exit 0;

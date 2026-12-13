@@ -75,34 +75,38 @@ int main() try
     mock.expectRequest({0x20});
     example::check(i2c.writeBlock(0x20, {0x03, 0x04}).isOk(), "写入 I2C 数据块");
     mock.expectRequest({0x20, 0x03, 0x04});
+    // 参数错误应在传输前返回，不能给下一笔事务留下额外字节。
+    example::check(i2c.readBlock(0x20, 0).isErr() && i2c.writeBlock(0x20, {}).isErr(),
+                   "拒绝空数据块");
     example::check(i2c.writeRaw({0x33}).isOk() && i2c.slaveAddress() == 0x48, "I2C 裸写及从机地址");
     mock.expectRequest({0x33});
     mock.respond({0x44});
     const auto raw = i2c.readRaw(1);
     example::check(raw.isOk() && raw.value() == Bytes{0x44}, "I2C 裸读");
     i2c.close();
-    example::check(!i2c.isOpen(), "关闭 I2C");
+    example::check(!i2c.isOpen() && !i2c.probe() && i2c.readRaw(1).isErr(), "关闭后拒绝 I2C 请求");
 
     bus::SpiBus spi(mock.fd[0], false);
     example::check(spi.open().isOk(), "打开 SPI");
     example::check(spi.setMode(3).isOk() && spi.setBitsPerWord(8).isOk() &&
                    spi.setSpeedHz(500000).isOk() && spi.setLsbFirst(false).isOk(),
                    "配置 SPI 模式、位宽、速率及位序");
-    example::check(spi.mode() == 3 && spi.bitsPerWord() == 8 && spi.speedHz() == 500000,
-                   "检查 SPI 配置");
+    example::check(spi.setMode(4).isErr() && spi.setSpeedHz(0).isErr() &&
+                   spi.setBitsPerWord(0).isErr() && spi.mode() == 3 &&
+                   spi.bitsPerWord() == 8 && spi.speedHz() == 500000,
+                   "拒绝非法配置并保留原 SPI 参数");
     mock.respond({0x05, 0x06});
     const auto received = spi.transfer({0xA0, 0xA1});
     example::check(received.isOk() && received.value() == Bytes{0x05, 0x06}, "SPI 全双工传输");
     mock.expectRequest({0xA0, 0xA1});
-    mock.respond({0});
-    example::check(spi.write({0xA2}).isOk(), "SPI 写入并丢弃同长度响应");
+    example::check(spi.write({0xA2}).isOk(), "SPI 单向写入，不等待响应");
     mock.expectRequest({0xA2});
     mock.respond({0x07});
     const auto readback = spi.read(1);
     example::check(readback.isOk() && readback.value() == Bytes{0x07}, "SPI 读取");
-    mock.expectRequest({0}); // 读时发送占位字节产生时钟。
+    // 单向读：真实设备由驱动提供时钟，模拟设备只需给出响应。
     spi.close();
-    example::check(!spi.isOpen(), "关闭 SPI");
+    example::check(!spi.isOpen() && spi.transfer({0x01}).isErr(), "关闭后拒绝 SPI 请求");
 
     std::cout << "I2C 寄存器、数据块和 SPI 传输验证通过\n";
     return 0;

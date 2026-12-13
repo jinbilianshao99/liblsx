@@ -51,7 +51,7 @@ int main() try
     std::cout << "  valueOr 默认值: " << port << "\n";
 
     // ---- 3) map：成功时变换，失败原样传递 ----
-    auto doubled = parse_port("8080").map([](int v) { return v * 2; });
+    auto doubled = ok.map([](int v) { return v * 2; });
     std::cout << "  map 后: " << (doubled.isOk() ? doubled.value() : -1) << "\n";
 
     // ---- 4) void 特化：只关心成败 ----
@@ -63,8 +63,13 @@ int main() try
     example::check(ok.isOk() && ok.value() == 8080, "成功分支携带端口");
     example::check(bad.isErr() && !bad.error().empty() && port == 8080, "失败分支及默认值");
     example::check(doubled.isOk() && doubled.value() == 16160, "map 映射成功值");
-    const auto mapped_error = bad.map([](int v) { return v * 2; });
-    example::check(mapped_error.isErr() && mapped_error.error() == bad.error(), "map 保留原始错误");
+    // 成功值和错误都可以是 std::string，分支仍由 Ok / Err 区分。
+    auto endpoint = [](int v) { return "localhost:" + std::to_string(v); };
+    const auto address = ok.map(endpoint);
+    const auto mapped_error = bad.map(endpoint);
+    example::check(address.isOk() && address.value() == "localhost:8080", "map 改变值类型");
+    example::check(mapped_error.isErr() && mapped_error.error() == bad.error() &&
+                   mapped_error.valueOr("未配置") == "未配置", "同类型错误与默认值");
     example::check(rs::OkVoid().isOk() && save_result.isErr(), "void 成功与错误");
     return 0;
 }

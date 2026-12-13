@@ -131,11 +131,13 @@ namespace LSX_LIB
              * @param address IP 地址 (用于 UDP/TCP 客户端/多播)。对于服务器类型通常留空。
              * @param port 端口号 (用于 UDP/TCP)。对于客户端类型，如果是连接模式，需要指定服务器端口；如果是绑定模式，可以指定本地端口或留空由系统分配。
              * @param serialName 串口名称 (用于 SERIAL 类型)。例如 "/dev/ttyS0" 或 "COM1"。
-             * @param baudRate 波特率 (用于 SERIAL 类型)。例如 9600, 115200。
+             * @param baudRate 波特率 (用于 SERIAL 类型)。例如 9600, 115200；传 0 保留原值。
              * @param timeout_ms 可选参数，设置发送和接收超时 (毫秒)。
              * - -1 表示阻塞模式 (默认)。
              * - 0 表示清除超时，恢复阻塞等待。
              * - > 0 表示指定毫秒数的超时。
+             * 网络配置在 create() / TCP 接受客户端时生效，重建后保留。不限制 connect 和 accept。
+             * 串口不支持通用毫秒超时，请保留默认值 -1；显式要求不支持的超时返回 nullptr。
              * @return 返回指向创建的通信对象的 unique_ptr。如果创建失败，返回 nullptr。
              */
             static std::unique_ptr<ICommunication> create(CommType type,

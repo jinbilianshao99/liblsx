@@ -2,7 +2,7 @@
 
 ## 概述
 
-tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。当前共 **304 个用例**，覆盖全部 18 个功能模块。
+tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。覆盖 18 个模块；WebSocket 专项是单独构建的 DataTransfer 可选验证，编译与执行数量以本地目标为准。测试框架不依赖外部测试库；可选 WebSocket 模块本身需要 Boost.Beast 头文件。
 
 | 文件 | 职责 |
 |------|------|
@@ -36,7 +36,17 @@ tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 
     # 测试需在本机 x86 构建目录里跑。
     cmake .. -DCOMPILER_TARGET=x86 -DENABLE_TESTS=ON && make -j && ctest
 
-ENABLE_TESTS 默认为 OFF，开启后才会进入 tests/ 子目录编译测试目标。CTest 用例名为 lsx_deep_tests，超时上限 120 秒。
+启用 `ENABLE_TESTS` 后将注册核心回归与独立的网络／IPC 验证；看 `ctest -N` 了解当前平台的实际清单。`BUILD_EXAMPLES=ON` 也会编译 `lsx_tests`，供示例专项验证使用。
+
+### WebSocket 专项
+
+```sh
+cmake -S . -B build/ws -DENABLE_WEBSOCKET=ON -DENABLE_TESTS=ON
+cmake --build build/ws --target lsx_websocket_tests -j 2
+(cd build/ws && ctest --output-on-failure -R '^lsx_websocket_tests$')
+```
+
+专项仅在本机回环接口使用临时端口，不访问外网。全量套件另含广播、组播、Unix 域套接字等用例，需要相应网络与系统权限。
 
 ## 输出格式
 
@@ -114,7 +124,7 @@ ENABLE_TESTS 默认为 OFF，开启后才会进入 tests/ 子目录编译测试�
 
 1. 新建 tests/test_&lt;module&gt;.cpp，include test_framework.h + 模块头
 2. 写 LSX_TEST(...) 用例（参考上面的最小示例）
-3. cmake .. -DENABLE_TESTS=ON && make -j && ctest（GLOB 自动收集，新增文件后需重新 cmake 一次以刷新 GLOB）
+3. cmake .. -DENABLE_TESTS=ON && make -j && ctest（可用 ctest -N 确认注册结果）
 
 ### 加新的断言宏
 
@@ -127,44 +137,20 @@ ENABLE_TESTS 默认为 OFF，开启后才会进入 tests/ 子目录编译测试�
 
 tests/CMakeLists.txt 中 set_tests_properties(lsx_deep_tests PROPERTIES TIMEOUT 120)；用例增多时可上调。
 
-## 测试文件与用例数
+## 功能与测试文件
 
-| 文件 | 用例数 | 主要覆盖 |
-|------|--------|----------|
-| test_thread.cpp | 23 | ThreadWrapper/Scheduler/ThreadPool 并发关闭 |
-| test_timer.cpp | 19 | TimerWheel/Stopwatch/Deadline |
-| test_datatransfer.cpp | 12 | TCP/UDP/串口/工厂 |
-| test_lock.cpp | 9 | 全锁类型/Condition/MultiLockGuard |
-| test_memory.cpp | 15 | Buffer/Pipe/FIFO/队列/SharedMemory |
-| test_logger.cpp | 4 | 级别/轮转/并发 |
-| test_eventbus.cpp | 13 | pub/sub/句柄/嵌套 |
-| test_serialize.cpp | 21 | varint/TLV/损坏输入 |
-| test_ipc.cpp | 10 | UDS 回环/超时/断线 |
-| test_result.cpp | 12 | Result/void/map |
-| test_bus.cpp | 17 | I2C/SPI 注入 fd |
-| test_protocol.cpp | 15 | 帧解析/粘包/转义/校验 |
-| test_checksum.cpp | 10 | CRC 标准向量 |
-| test_crypto.cpp | 19 | AES/SHA/HMAC/编码 |
-| test_compress.cpp | 14 | DEFLATE/zlib/gzip/RLE |
-| test_config.cpp | 6 | INIReader |
-| test_configstore.cpp | 21 | ConfigStore 绑定/回调/并发 |
-| test_interfaces.cpp | 6 | 头文件自包含/接口回归 |
-| test_gapfill.cpp | 9 | 未覆盖类补盲 |
-| test_statemachine.cpp | 25 | 泛型 FSM/层次/超时/重入 |
-| test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
-| test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
-| **合计** | **304** | 18 个模块 |
+测试文件、示例对应关系、平台条件及仍待实测的项目见 [功能覆盖清单](../docs/coverage/README.md)。`LSX_SKIP(reason)` 用于环境确实不满足前置条件的用例；失败断言不能改写为跳过。硬件和真实网段验收应独立记录。
 
 ## 常见问题
 
 **Q：加了 test_xxx.cpp 但没被执行？**
-A：file(GLOB) 在首次 cmake 时固化，新增源文件后重新跑一次 cmake .. -DENABLE_TESTS=ON 即可。
+A：先确认启用了对应模块和平台开关。可重新配置并执行 `ctest -N` 核对注册结果；新增网络／IPC 用例会在配置阶段按用例名注册。
 
 **Q：用例挂死（超时 120s）？**
 A：多半是缺少超时设置的阻塞 IO 或观察线程没退出。按上面"测试编写规范"第 3/4 条检查；可用 timeout 30 ./x86/bin/lsx_tests 快速定位停在哪个 [ RUN ]。
 
 **Q：如何只跑某个模块的用例？**
-A：传入一个或多个源文件名。例如 `./x86/bin/lsx_tests test_config.cpp test_configstore.cpp` 只运行配置相关用例。启用 `BUILD_EXAMPLES=ON` 后，也可以用 `ctest -R "^verify_example_config$" --output-on-failure` 运行该组。源文件名写错时会返回非零。
+A：传入一个或多个源文件名。例如 `./x86/bin/lsx_tests test_config.cpp test_configstore.cpp` 只运行配置相关用例。也可传 `Suite.Case` 运行单个注册用例。要运行配置示例，用 `ctest -R "^example_config$" --output-on-failure`。参数不匹配任何用例会返回非零。
 
 **Q：CI 里怎么用？**
-A：cmake -DENABLE_TESTS=ON && make -j && ctest --output-on-failure；退出码非 0 即失败，无需解析输出。三轮稳定性验证做法是连续跑三次全绿。
+A：cmake -DENABLE_TESTS=ON && make -j && ctest --output-on-failure；退出码非 0 即失败，无需解析输出。CTest 会把明确返回跳过状态的单独条目标为 Skipped；应另外记录跳过数和具体前置条件。

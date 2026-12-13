@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_result lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_result|verify_example_result)$')
+(cd build/examples && ctest --output-on-failure -R '^example_result$')
+./build/examples/x86/bin/lsx_tests test_result.cpp
 ```
 
 [可运行源码](../../examples/example_result.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -16,7 +17,7 @@ cmake --build build/examples --target example_result lsx_tests
 
 返回 `Ok(value)` 或 `Err(error)`，调用者先用 `isOk()/isErr()` 判断分支，再访问 `value()/error()`。需要提供默认值时用 `valueOr(fallback)`。只想对成功结果做转换时用 `map()`，错误会沿调用链传递。保存文件等只有成败的操作使用 `Result<void, E>`，默认字符串错误类型可用 `VoidResult` 和 `OkVoid()`。
 
-访问错误分支以外的成员是编程错误。调试构建的 `assert` 会提示这个错误。错误类型建议用与成功类型不同的枚举或字符串，`Result<T,E>` 的内部变体按类型区分两个分支。示例比较成功值、默认值、保留错误的映射和 void 成败。
+只访问当前分支。调试构建的 `assert` 会提示错支访问。`Result<T,E>` 通过变体的索引区分成功和错误，因此两者可以同型，例如 `Result<std::string, std::string>`。示例比较成功值、默认值、保留错误的映射和 void 成败。
 
 
 ---
@@ -52,6 +53,8 @@ Result<T, E> 表示"值或错误的二者取一"，是 C++17 缺失的 std::expe
 
 ```cpp
 #include "Result/Result.h"
+#include <iostream>
+#include <string>
 
 using LSX_LIB::Result::Result;
 using LSX_LIB::Result::Ok;
@@ -62,15 +65,19 @@ Result<int, std::string> parse(const std::string& s) {
     return Err("bad input: " + s);
 }
 
-auto r = parse("42");
-if (r.isOk()) {
-    std::cout << r.value();       // 42
-} else {
-    std::cerr << r.error();
-}
+int main() {
+    auto r = parse("42");         // 留下对象，检查后再取引用
+    if (r.isOk()) {
+        const auto& value = r.value();
+        std::cout << value;       // 42
+    } else {
+        std::cerr << r.error();
+    }
 
-// 失败给默认值（一行）
-int port = parse("80").valueOr(8080);
+    // 失败给默认值（一行）
+    int port = parse("80").valueOr(8080);
+    return port == 8080 && r.isOk() ? 0 : 1;
+}
 ```
 
 ---
@@ -82,10 +89,15 @@ int port = parse("80").valueOr(8080);
 | `Result(OkTag<T>)` / `Ok(v)` | 构造成功分支 |
 | `Result(ErrTag<E>)` / `Err(e)` | 构造失败分支 |
 | `bool isOk() / isErr()` | 状态检查 |
-| `const T& value()` | 取值（Err 状态 assert 失败） |
-| `const E& error()` | 取错误（Ok 状态 assert 失败） |
+| `value()` | 成功分支：具名对象返回引用，临时对象按值返回 |
+| `error()` | 错误分支：具名对象返回只读引用，临时对象按值返回 |
 | `T valueOr(T fallback)` | 取值，失败给默认值 |
-| `auto map(Fn) const` | Ok 时变换值，Err 时传播错误 |
+| `auto map(Fn&&)` | Ok 时变换值，Err 时传播错误；只适用于非 void 的成功值 |
+| `Result(std::in_place, args...)` | 在成功分支直接构造 T，无需先构造标签 |
+
+**移动与映射。** 对具名对象调用 `valueOr` 会复制成功值；`map` 将成功值以 `const T&` 交给回调，错误分支需要复制 E。若 T 或 E 仅可移动，可对非 const 对象调用 `std::move(r).valueOr(...)` 或 `std::move(r).map(...)` 交出所有权。后者将成功值按右值传入、出错则移动 E。回调返回 void 时得到 `Result<void,E>`；返回普通对象引用会形成独立值，须能从该引用构造。回调返回指针或视图并不延长其所指数据的寿命。回调自身抛出的异常会传给调用方。
+
+**从候选版迁移。** 重新编译库、SDK 和所有使用者，不混用旧版头文件和二进制。非 void 的 `Result<T,E>` 只有 T、E 均能无异常移动构造时才允许赋值，且仍须满足底层变体对复制或移动的要求。这避免跨分支切换时出现既无值也无错误的情形。若自定义类型的移动构造可能抛出，请直接以 `auto next = make_result();` 构造新对象，不要反复给旧结果赋值；也可以用独占指针传递大对象。不要为绕过约束而把可抛出的移动构造标为 `noexcept`。具名结果上的引用只在该对象仍生存且分支未切换时有效；对临时结果取值时请按值接收。
 
 ---
 
@@ -94,13 +106,23 @@ int port = parse("80").valueOr(8080);
 只关心成败的接口使用 `Result<void>`：
 
 ```cpp
-Result<void> save_config() {
-    if (!write_file()) return Err("write failed");
-    return {};              // 默认构造 = 成功
+#include "Result/Result.h"
+#include <iostream>
+#include <string>
+
+using LSX_LIB::Result::Result;
+using LSX_LIB::Result::Err;
+
+// 用布尔值表示一次写入是否成功，例子不访问真实文件。
+Result<void> save_config(bool written) {
+    if (!written) return Err(std::string("write failed"));
+    return {};              // 默认构造 = 成功，不构造错误对象
 }
 
-if (save_config().isErr()) {
-    // 处理失败
+int main() {
+    auto result = save_config(false);
+    if (result.isErr()) std::cerr << result.error();
+    return result.isErr() && save_config(true).isOk() ? 0 : 1;
 }
 ```
 
@@ -112,7 +134,7 @@ if (save_config().isErr()) {
 |------|------|--------------|
 | bool + 输出参数 | 调用方容易漏检查，无法携带错误详情 | 错误是返回值一部分，编译期可见 |
 | 魔法返回值（-1/null） | 与合法值冲突，需查文档 | 状态与值分离，无歧义 |
-| 异常 | 嵌入式常禁用异常；控制流不可见 | 错误显式传递，零异常开销 |
+| 异常 | 嵌入式常禁用异常；控制流不可见 | 业务错误作为返回值传递，构造、复制、回调仍可能抛出异常 |
 
 ---
 
@@ -120,15 +142,15 @@ if (save_config().isErr()) {
 
 ### 1. Err 状态访问 value()
 
-Debug 构建 assert 立即失败（fail fast）；Release 构建行为未定义。
+Debug 构建会触发断言。关闭断言且启用异常时，非 void 版本错支访问会由 `std::get` 抛出 `std::bad_variant_access`；void 版本错取错误时由 `std::optional::value` 抛出 `std::bad_optional_access`。这不是正常的错误处理方式，不能依赖错支访问。禁用异常的构建未验证。
 访问前必须用 isOk()/isErr() 分支，或使用 valueOr() 提供默认值。
 
 ### 2. 忽略返回的 Result
 
 ```cpp
-save_config();            // 错误被静默丢弃
+save_config(true);        // [[nodiscard]]，编译器可提示结果被忽略
 // 建议：
-if (!save_config().isOk()) { /* 处理 */ }
+if (!save_config(true).isOk()) { /* 处理 */ }
 ```
 
 ### 3. 把 Result 当 optional 用

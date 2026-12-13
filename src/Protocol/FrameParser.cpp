@@ -31,6 +31,8 @@ void FrameParser::feed(std::uint8_t b)
         ++rejected_;
         return;
     }
+    // 外层成帧回调持有原缓冲时，只有重入者才需要新的缓冲。
+    if (buf_.empty()) buf_.resize(max_frame_);
     if (state_ == State::SeekHeader && !header_.empty())
     {
         while (matched_ && b != header_[matched_]) matched_ = header_prefix_[matched_ - 1];
@@ -47,20 +49,10 @@ void FrameParser::feed(std::uint8_t b)
     if (state_ == State::SeekHeader) state_ = State::InFrame;
 
     // ---- InFrame / Escaped ----
-    if (state_ == State::Escaped)
-    {
-        // 转义字节后的一个字节原样入帧，不参与帧尾/长度判断
+    const bool escaped = state_ == State::Escaped;
+    if (escaped)
         state_ = State::InFrame;
-        if (buf_len_ < max_frame_)
-        {
-            buf_[buf_len_++] = b;
-            ender_begin_ = buf_len_;
-        }
-        else { ++rejected_; reset(); }
-        return;
-    }
-
-    if (use_escape_ && b == escape_)
+    else if (use_escape_ && b == escape_)
     {
         state_ = State::Escaped;
         return;   // 转义字节本身不入帧
@@ -74,6 +66,12 @@ void FrameParser::feed(std::uint8_t b)
         return;
     }
     buf_[buf_len_++] = b;
+    if (escaped)
+    {
+        // 转义后的字节不参与帧尾匹配，但仍是一个解码字节，可能正好补齐长度帧。
+        ender_begin_ = buf_len_;
+        if (!use_length_) return;
+    }
 
     if (use_length_)
     {
@@ -95,13 +93,16 @@ void FrameParser::feed(std::uint8_t b)
             expected_total_ = prefix_size + length;
         }
         if (expected_total_ != 0 && buf_len_ >= expected_total_)
-            emit(runCheck());
+            emit(true);
         return;
     }
 
-    if (!ender_.empty() && ender_.size() <= buf_len_ - std::max(header_.size(), ender_begin_) && matchesEnder())
+    // 末字节不同就不可能成帧，避免为普通载荷逐字节调用 memcmp。
+    if (!ender_.empty() && b == ender_.back() &&
+        ender_.size() <= buf_len_ - std::max(header_.size(), ender_begin_) &&
+        (ender_.size() == 1 || matchesEnder()))
     {
-        emit(runCheck());
+        emit(true);
     }
 }
 
@@ -125,17 +126,25 @@ bool FrameParser::runCheck() const
     if (!check_cb_) return true;   // 未配置校验 → 视为通过
     const std::uint8_t* content = buf_.data() + header_.size();
     std::size_t content_len = buf_len_ - header_.size();
-    if (use_length_)
-    {
-        // 校验回调期望收到"不含长度字段之外的载荷"——此处给全部内容
-        return check_cb_(content, content_len);
-    }
-    if (content_len >= ender_.size()) content_len -= ender_.size();
+    if (!use_length_ && content_len >= ender_.size()) content_len -= ender_.size();
     return check_cb_(content, content_len);
 }
 
 void FrameParser::emit(bool valid)
 {
+    if (valid && check_cb_)
+    {
+        try
+        {
+            valid = runCheck();
+        }
+        catch (...)
+        {
+            ++rejected_;
+            reset();
+            throw;
+        }
+    }
     if (!valid)
     {
         ++rejected_;
@@ -143,8 +152,23 @@ void FrameParser::emit(bool valid)
         return;
     }
     ++accepted_;
-    if (on_frame_) on_frame_(buf_.data(), buf_len_);
-    reset();
+    const auto length = buf_len_;
+    reset();  // 提交后再分发；不得在退出回调时清除其间收到的下一帧。
+    if (!on_frame_) return;
+
+    // 用交换固定帧视图，常规路径不分配、不复制帧。嵌套 feed 的缓冲独立。
+    std::vector<std::uint8_t> frame;
+    frame.swap(buf_);
+    try
+    {
+        on_frame_(frame.data(), length);
+    }
+    catch (...)
+    {
+        if (buf_.empty()) frame.swap(buf_);
+        throw;
+    }
+    if (buf_.empty()) frame.swap(buf_);
 }
 
 std::size_t extractFrames(const std::uint8_t* data, std::size_t len,

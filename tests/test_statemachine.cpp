@@ -43,6 +43,23 @@ LSX_TEST(StateMachine, BasicTransitions) {
     LSX_EXPECT_EQ(fsm.currentState(), S::Stopped);
 }
 
+LSX_TEST(StateMachine, ConditionalDispatchFiltersStaleEvents) {
+    Ctx c;
+    StateMachine<S, E, Ctx> fsm(S::Idle, c, true);
+    int attempts = 0;
+    fsm.onTransition([&](S, E, S, TransitionResult) { ++attempts; });
+    fsm.addTransition(S::Idle, E::Start, S::Running);
+    fsm.addAnyTransition(E::Reset, S::Idle);
+    LSX_EXPECT_EQ(fsm.transitionCount(), 2u);
+    const auto still_idle = [](S current) { return current == S::Idle; };
+    LSX_EXPECT_EQ(fsm.dispatchIf(E::Start, still_idle), TransitionResult::Ok);
+    // 来源已变化，连通配 Reset 也不应进入事件队列。
+    LSX_EXPECT_EQ(fsm.dispatchIf(E::Reset, still_idle), TransitionResult::NoTransition);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Running);
+    LSX_EXPECT_EQ(attempts, 1);
+    LSX_EXPECT_EQ(fsm.historySize(), 1u);
+}
+
 LSX_TEST(StateMachine, NoTransitionAndStrictMode) {
     Ctx c;
     StateMachine<S, E, Ctx> fsm(S::Idle, c);
@@ -153,6 +170,26 @@ LSX_TEST(StateMachine, TimeoutViaTick) {
     LSX_EXPECT_EQ(fsm.currentState(), S::Idle);
     LSX_EXPECT_EQ(fsm.tick(150), 1u);
     LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
+}
+
+LSX_TEST(StateMachine, SimultaneousTimeoutsUseSnapshot) {
+    Ctx c;
+    StateMachine<S, E, Ctx> fsm(S::Idle, c);
+    fsm.addTransition(S::Idle, E::Start, S::Running);
+    fsm.addTransition(S::Running, E::Timeout, S::Fault);
+    fsm.addTimeout(S::Idle, 10, E::Start);
+    fsm.addTimeout(S::Idle, 10, E::Timeout);
+    LSX_EXPECT_EQ(fsm.tick(9), 0u);
+    LSX_EXPECT_EQ(fsm.tick(10), 2u);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
+    LSX_EXPECT_EQ(fsm.tick(11), 0u);
+    const auto snapshot = fsm.history();
+    fsm.setHistoryLimit(0);
+    LSX_EXPECT_EQ(fsm.historySize(), 0u);
+    LSX_EXPECT_EQ(snapshot.size(), 2u);
+    LSX_EXPECT_EQ(snapshot[0].event, E::Start);
+    LSX_EXPECT_EQ(snapshot[1].from, S::Running);
+    LSX_EXPECT_EQ(snapshot[1].time_ms, 10);
 }
 
 LSX_TEST(StateMachine, TimeoutRearmedOnReentry) {
@@ -288,15 +325,24 @@ LSX_TEST(StateMachine, ConcurrentDispatchSerialized) {
 LSX_TEST(StateMachineTimer, TimerWheelDrivesTimeout) {
     struct C { std::atomic<int> fired{0}; };
     C c;
+    std::promise<void> finished;
+    auto delivered = finished.get_future();
     LSX_LIB::Timer::TimerWheel timers;
     timers.start();
     StateMachine<S, E, C> fsm(S::Idle, c);
-    fsm.addTransition(S::Idle, E::Timeout, S::Fault, {}, [](C& x) { ++x.fired; });
+    fsm.addTransition(S::Idle, E::Start, S::Running);
+    fsm.addTransition(S::Running, E::Timeout, S::Fault, {}, [&](C& x) {
+        ++x.fired;
+        finished.set_value();
+    });
     {
         TimerDriven<decltype(fsm), S, E> driven(fsm, timers);
-        driven.autoTimeout(S::Idle, 40, E::Timeout);
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        driven.autoTimeout(S::Idle, 10000, E::Timeout);
+        driven.autoTimeout(S::Running, 20, E::Timeout);
+        LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+        LSX_EXPECT_EQ(delivered.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     }
+    LSX_EXPECT_EQ(timers.size(), 0u); // 离开 Idle 时取消旧定时器。
     timers.shutdown();
     LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
     LSX_EXPECT_EQ(c.fired.load(), 1);
@@ -383,4 +429,102 @@ LSX_TEST(StateMachineTimer, ForcedStateIgnoresTimeoutFromPreviousState) {
     timers.shutdown();
     LSX_EXPECT_EQ(result, std::future_status::ready);
     LSX_EXPECT_EQ(fsm.currentState(), S::Paused);
+}
+
+LSX_TEST(StateMachine, CallbackExceptionsRespectCommitAndDiscardQueuedWork) {
+    for (int i = 0; i < 4; ++i) {
+        int phase = i;
+        Ctx ctx;
+        StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+        auto fail = [&] { fsm.dispatch(E::Error); throw 1; };
+        fsm.addTimeout(S::Idle, 10, E::Timeout);
+        fsm.addTimeout(S::Running, 100, E::Timeout);
+        fsm.addAnyTransition(E::Error, S::Fault);
+        fsm.addAnyTransition(E::Timeout, S::Stopped);
+        fsm.addTransition(S::Idle, E::Start, S::Running, {}, [&](Ctx&) {
+            if (phase == 1) fail();
+        });
+        fsm.onExit(S::Idle, [&](Ctx&) { if (phase == 0) fail(); });
+        fsm.onEntry(S::Running, [&](Ctx&) { if (phase == 2) fail(); });
+        fsm.onTransition([&](S, E e, S, TransitionResult) { if (phase == 3 && e == E::Start) fail(); });
+        bool caught = false;
+        try { fsm.dispatch(E::Start); } catch (int) { caught = true; }
+        LSX_EXPECT_TRUE(caught);
+        const bool committed = phase >= 2;
+        LSX_EXPECT_EQ(fsm.currentState(), committed ? S::Running : S::Idle);
+        LSX_EXPECT_EQ(fsm.historySize(), committed ? 1u : 0u);
+        phase = -1; // let the following ordinary transition complete
+        LSX_EXPECT_EQ(fsm.dispatch(E::Tick), TransitionResult::NoTransition);
+        LSX_EXPECT_EQ(fsm.currentState(), committed ? S::Running : S::Idle);
+        LSX_EXPECT_EQ(fsm.tick(10), committed ? 0u : 1u);
+        LSX_EXPECT_EQ(fsm.tick(100), committed ? 1u : 0u);
+        LSX_EXPECT_EQ(fsm.currentState(), S::Stopped);
+    }
+}
+
+LSX_TEST(StateMachine, FirstResultAndConditionalGeneration) {
+    Ctx ctx;
+    StateMachine<S,E,Ctx> fsm(S::Idle,ctx,true);
+    fsm.addTransition(S::Idle, E::Start, S::Running, {}, [&](Ctx&) {
+        LSX_EXPECT_EQ(fsm.dispatchIf(E::Stop, [](S s) {return s == S::Idle;}), TransitionResult::Busy);
+        LSX_EXPECT_EQ(fsm.dispatch(E::Error), TransitionResult::Busy);
+    });
+    fsm.addTransition(S::Running, E::Stop, S::Stopped);
+    LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Running);
+    LSX_EXPECT_EQ(fsm.historySize(), 1u);
+}
+
+LSX_TEST(StateMachine, AddingRulesPreservesActiveDeadline) {
+    Ctx ctx;
+    StateMachine<S,E,Ctx> fsm(S::Idle,ctx);
+    fsm.tick(100000);
+    fsm.addTimeout(S::Idle,100,E::Tick);
+    fsm.tick(100080);
+    fsm.addTimeout(S::Idle,200,E::Pause);
+    LSX_EXPECT_EQ(fsm.tick(100100),1u);
+    fsm.addTimeout(S::Idle,300,E::Resume);
+    LSX_EXPECT_EQ(fsm.tick(100200),0u);
+    LSX_EXPECT_EQ(fsm.tick(100280),1u);
+    LSX_EXPECT_EQ(fsm.tick(100400),1u);
+}
+
+LSX_TEST(StateMachineTimer, RestoreAndEntryExceptionNotifyTimerAdapter) {
+    Ctx ctx;
+    LSX_LIB::Timer::TimerWheel wheel;
+    StateMachine<S,E,Ctx> fsm(S::Idle,ctx);
+    TimerDriven<decltype(fsm),S,E> adapter(fsm,wheel);
+    LSX_EXPECT_TRUE(!adapter.tryAutoTimeout(S::Idle,30000,E::Timeout));
+    wheel.start();
+    LSX_EXPECT_TRUE(!adapter.tryAutoTimeout(S::Idle,-1,E::Tick));
+    LSX_EXPECT_TRUE(adapter.tryAutoTimeout(S::Running,30000,E::Tick));
+    LSX_EXPECT_TRUE(adapter.tryAutoTimeout(S::Running,10000,E::Timeout));
+    LSX_EXPECT_EQ(wheel.size(),0u);
+    fsm.forceState(S::Running);
+    LSX_EXPECT_EQ(wheel.size(),2u);
+    fsm.forceState(S::Idle);
+    LSX_EXPECT_EQ(wheel.size(),0u);
+    fsm.addTransition(S::Idle,E::Start,S::Running);
+    fsm.onEntry(S::Running, [](Ctx&) { throw 99; });
+    try { fsm.dispatch(E::Start); } catch (int) {}
+    LSX_EXPECT_EQ(wheel.size(),2u);
+    LSX_EXPECT_TRUE(adapter.schedulingOk());
+    wheel.shutdown();
+    LSX_EXPECT_TRUE(!adapter.tryAutoTimeout(S::Idle,10000,E::Tick));
+    fsm.forceState(S::Running);
+    LSX_EXPECT_TRUE(!adapter.schedulingOk());
+}
+
+LSX_TEST(StateMachine, DotEscapesAndMatchesNodeIds) {
+    Ctx ctx;
+    StateMachine<int,int,Ctx> numbers(0,ctx);
+    numbers.addTransition(0,1,2);
+    LSX_EXPECT_TRUE(numbers.toDot().find("\"S0\" -> \"S2\"") != std::string::npos);
+    StateMachine<std::string,std::string,Ctx> named("*",ctx);
+    named.addTransition("*","a\"b","C\\D");
+    named.addAnyTransition("reset","*");
+    const auto dot = named.toDot();
+    LSX_EXPECT_TRUE(dot.find("\"S*\" -> \"SC\\\\D\"") != std::string::npos);
+    LSX_EXPECT_TRUE(dot.find("a\\\"b") != std::string::npos);
+    LSX_EXPECT_TRUE(dot.find("\"ANY\" -> \"S*\"") != std::string::npos);
 }

@@ -8,6 +8,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 #include "Serialize/Serialize.h"
 
@@ -245,8 +246,9 @@ LSX_TEST(Serialize, MessageRoundtripProtocol) {
     BinaryWriter w;
     w.writeVarint(0x1001);                     // 消息类型
     w.writeField(1, std::uint64_t(out.device_id));
-    w.writeField(2, WireType::Fixed32,
-                 reinterpret_cast<const std::uint8_t*>(&out.value), 4);
+    // IEEE-754 binary32 的 25.5，以小端线序给出；不发送宿主内存。
+    const std::uint8_t temperature[] = {0x00, 0x00, 0xCC, 0x41};
+    w.writeField(2, WireType::Fixed32, temperature, sizeof(temperature));
     w.writeField(3, out.unit);
 
     BinaryReader r(w.data().data(), w.size());
@@ -274,7 +276,7 @@ LSX_TEST(Serialize, MessageRoundtripProtocol) {
     }
     LSX_EXPECT_TRUE(!r.fail());
     LSX_EXPECT_EQ(in.device_id, 42u);
-    LSX_EXPECT_TRUE(std::fabs(in.value - 25.5f) < 1e-5f);
+    LSX_EXPECT_TRUE(std::fabs(in.value - out.value) < 1e-5f);
     LSX_EXPECT_EQ(in.unit, std::string("°C"));
 }
 
@@ -322,4 +324,110 @@ LSX_TEST(Serialize, SkipHonorsReaderBoundsAndFailureState) {
     LSX_EXPECT_EQ(reader.error(), ReadError::OutOfBounds);
     reader.skip(1);
     LSX_EXPECT_EQ(reader.remaining(), 1u);
+}
+
+LSX_TEST(Serialize, FixedAndSignedTlvWireLayout) {
+    BinaryWriter w;
+    const std::uint8_t u32[] = {0x78, 0x56, 0x34, 0x12};
+    const std::vector<std::uint8_t> u64 = {8, 7, 6, 5, 4, 3, 2, 1};
+    w.writeField(1, WireType::Fixed32, u32, sizeof(u32));
+    w.writeField(2, WireType::Fixed64, u64);
+    w.writeField(3, std::int64_t(-9));
+    const std::vector<std::uint8_t> wire = {
+        0x0D, 0x78, 0x56, 0x34, 0x12, 0x11, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 17
+    };
+    LSX_EXPECT_EQ(w.data(), wire);
+    BinaryReader reader(wire);
+    const auto a = reader.readField(), b = reader.readField(), c = reader.readField();
+    LSX_EXPECT_EQ(a.type, WireType::Fixed32);
+    LSX_EXPECT_EQ(a.varint, 0x12345678u);
+    LSX_EXPECT_EQ(b.type, WireType::Fixed64);
+    LSX_EXPECT_EQ(b.varint, 0x0102030405060708ULL);
+    LSX_EXPECT_EQ(c.type, WireType::Varint);
+    LSX_EXPECT_EQ(c.varint, 17u);
+    LSX_EXPECT_EQ(reader.pos(), wire.size());
+    LSX_EXPECT_EQ(reader.error(), ReadError::None);
+}
+
+LSX_TEST(Serialize, TruncatedFixedFieldsPreserveErrorAndPosition) {
+    for (auto wire : {WireType::Fixed32, WireType::Fixed64}) {
+        const std::uint8_t bytes[] = {static_cast<std::uint8_t>(8 + static_cast<int>(wire)), 1, 2, 3};
+        BinaryReader reader(bytes, sizeof(bytes));
+        const auto field = reader.readField();
+        LSX_EXPECT_EQ(field.varint, 0u);
+        LSX_EXPECT_EQ(reader.error(), ReadError::OutOfBounds);
+        LSX_EXPECT_EQ(reader.pos(), 1u);
+        LSX_EXPECT_EQ(reader.readU8(), 0);
+        LSX_EXPECT_EQ(reader.pos(), 1u);
+        LSX_EXPECT_EQ(reader.remaining(), 3u);
+    }
+}
+
+LSX_TEST(Serialize, PrivateTagRangeAndTypedFixedFields) {
+    BinaryWriter w;
+    w.writeFixed32Field(0, 0x12345678u);
+    w.writeFixed64Field(std::numeric_limits<std::uint32_t>::max(), 0x0102030405060708ULL);
+    BinaryReader r(w.data());
+    const auto a = r.readField();
+    const auto b = r.readField();
+    LSX_EXPECT_EQ(a.tag, 0u);
+    LSX_EXPECT_EQ(a.varint, 0x12345678u);
+    LSX_EXPECT_EQ(b.tag, std::numeric_limits<std::uint32_t>::max());
+    LSX_EXPECT_EQ(b.varint, 0x0102030405060708ULL);
+    LSX_EXPECT_TRUE(!r.fail() && r.remaining() == 0);
+}
+
+LSX_TEST(Serialize, SignedTagAndSkippingUnknownFieldWithoutCopying) {
+    BinaryWriter w;
+    w.writeField(1, std::int64_t{-37});
+    w.writeField(2, std::string(4096, 'x'));
+    w.writeField(3, std::uint64_t{42});
+    BinaryReader r(w.data());
+    const auto a = r.readField();
+    const auto next = r.pos();
+    LSX_EXPECT_EQ(BinaryReader::decodeZigZag(a.varint), -37);
+    LSX_EXPECT_EQ(r.pos(), next);
+    const auto h = r.readFieldHeader();
+    LSX_EXPECT_EQ(h.tag, 2u);
+    LSX_EXPECT_TRUE(r.skipFieldPayload(h, 4096));
+    const auto c = r.readFieldPayload(r.readFieldHeader());
+    LSX_EXPECT_EQ(c.tag, 3u);
+    LSX_EXPECT_EQ(c.varint, 42u);
+    LSX_EXPECT_TRUE(!r.fail() && r.remaining() == 0);
+    BinaryReader limited(w.data());
+    limited.skip(next);
+    LSX_EXPECT_TRUE(limited.readFieldLimited(512).bytes.empty());
+    LSX_EXPECT_EQ(limited.error(), ReadError::FieldTooLarge);
+}
+
+LSX_TEST(Serialize, WriterCanReuseOwnOutputSafely) {
+    static_assert(!std::is_constructible<BinaryReader, std::vector<std::uint8_t>&&>::value,
+                  "Reader must not borrow a temporary");
+    BinaryWriter w(1);
+    w.writeU8(42);
+    w.writeBytes(w.data());
+    const auto previous = w.data();
+    w.writeField(7, WireType::LengthDelimited, w.data());
+    BinaryReader r(w.data());
+    LSX_EXPECT_EQ(r.readU8(), 42);
+    LSX_EXPECT_EQ(r.readBytes(), std::vector<std::uint8_t>{42});
+    LSX_EXPECT_EQ(r.readField().bytes, previous);
+    LSX_EXPECT_TRUE(!r.fail() && r.remaining() == 0);
+}
+
+LSX_TEST(Serialize, FixedFieldSizeContractIsCheckedBeforeKeyWrite) {
+    BinaryWriter w;
+    w.writeField(1, std::uint64_t{17});
+    const auto before = w.data();
+    const std::uint8_t halfword[] = {1, 0};
+    bool rejected = false;
+    try { w.writeField(2, WireType::Fixed32, halfword, sizeof(halfword)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    LSX_EXPECT_TRUE(rejected);
+    LSX_EXPECT_EQ(w.data(), before);
+    w.writeFixed32Field(2, 1);
+    BinaryReader r(w.data());
+    LSX_EXPECT_EQ(r.readField().varint, 17u);
+    LSX_EXPECT_EQ(r.readField().varint, 1u);
+    LSX_EXPECT_TRUE(!r.fail() && r.remaining() == 0);
 }

@@ -60,18 +60,10 @@
  * }
  * std::cout << "TCP 服务器正在监听端口 " << listen_port << "..." << std::endl;
  *
- * // 设置监听 socket 的接收超时，以便 acceptConnection 可以超时返回
- * // 注意：这里设置的是 listenFd 的超时，影响 acceptConnection 的行为
- * // 如果不设置，acceptConnection 将是阻塞的
- * if (server.setReceiveTimeout(1000)) { // 设置 accept 超时 1 秒
- * std::cout << "设置监听 socket 接收超时 1000ms 成功。" << std::endl;
- * } else {
- * std::cerr << "设置监听 socket 接收超时失败或不支持。" << std::endl;
- * }
- *
+ * // accept 有独立超时；收发配置只应用于已接受的客户端。
  * // 接受客户端连接 (阻塞或超时)
  * std::cout << "等待客户端连接..." << std::endl;
- * while (!g_shutdown_request.load() && !server.acceptConnection()) {
+ * while (!g_shutdown_request.load() && !server.acceptConnection(1000)) {
  * // 如果 acceptConnection 超时返回 false，继续循环等待或检查关闭请求
  * if (!g_shutdown_request.load()) {
  * std::cout << "等待连接超时，继续等待..." << std::endl;
@@ -106,18 +98,9 @@
  * std::cerr << "回显数据发送失败!" << std::endl;
  * break; // 发送失败，关闭连接
  * }
- * } else if (received_bytes == 0) {
- * std::cout << "客户端关闭了连接。" << std::endl;
- * break; // 连接关闭，退出循环
- * } else { // received_bytes < 0
- * // 错误或超时
- * if (errno == EWOULDBLOCK || errno == EAGAIN) {
- * // 非阻塞或超时，没有数据，继续循环
- * // std::cout << "接收超时，继续等待..." << std::endl;
  * } else {
- * std::cerr << "数据接收错误，错误码: " << received_bytes << std::endl;
- * break; // 发生错误，关闭连接
- * }
+ * // 旧的字节流 API 用 0 同时表示超时和正常断开。此例两者均结束会话。
+ * break;
  * }
  * // 小睡片刻，避免 CPU 占用过高 (如果 receive 是非阻塞的)
  * // std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -142,8 +125,8 @@
  *
  * ### 注意事项
  * - **单客户端**: 此类设计为处理单个客户端连接。要处理多个并发连接，需要使用更高级的 I/O 模型（如 select/poll/epoll）或多线程/异步方法，并且可能需要修改 ICommunication 接口或引入新的类来表示每个客户端连接。
- * - **阻塞行为**: `create` 方法本身不阻塞。`acceptConnection` 方法默认是阻塞的，除非在调用 `create` 后设置了监听 socket (`listenFd`) 的接收超时。`send` 和 `receive` 方法的行为受设置的超时影响。
- * - **超时应用**: `setSendTimeout` 和 `setReceiveTimeout` 方法设置的超时仅应用于通过 `acceptConnection` 接受的客户端连接 (`connFd`)，不影响监听 socket (`listenFd`)。要设置 `acceptConnection` 的超时，需要在 `create` 成功后，在 `listenFd` 上单独设置 `SO_RCVTIMEO` 选项，或者使用 `setReceiveTimeout` 方法（如果内部实现将其映射到了 `listenFd`，但在此注释中明确其通常应用于 `connFd`）。
+ * - **等待连接**: acceptConnection() 一直等待，acceptConnection(ms) 可限时，close() 可从其他线程取消等待。
+ * - **收发超时**: setSendTimeout 和 setReceiveTimeout 可预设，每次接受连接时应用。收发中的阻塞不由 close() 取消。
  * - **错误处理**: 错误信息通常会打印到 `std::cerr`，并可能通过 `receive` 方法的负返回值指示。
  * - **线程安全**: `TcpServer` 类内部通过互斥锁保护了成员变量 (`listenFd`, `connFd`) 和对底层 socket 句柄的访问。可以在不同线程中调用其方法，但需要理解其单客户端特性和方法的阻塞行为。例如，在一个线程中调用阻塞的 `acceptConnection`，在另一个线程中调用 `send`/`receive` 是可能的，但必须确保 `acceptConnection` 已经成功返回并且 `connFd` 有效。
  */
@@ -155,6 +138,8 @@
 #define LSX_TCP_SERVER_H
 #pragma once
 // 包含全局错误锁头文件
+#include <memory>
+namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
@@ -177,6 +162,7 @@
 #endif
 
 #include <iostream> // For std::cerr (错误输出)
+#include <condition_variable>
 #include <mutex> // 包含 std::mutex (用于线程同步)
 #include "DataTransfer/GlobalErrorMutex.h" // 包含全局错误锁头文件 (用于同步错误输出)
 
@@ -223,17 +209,20 @@ namespace LSX_LIB
              * @return 如果成功创建、绑定并开始监听，返回 true；否则返回 false。
              */
             bool create() override; // 创建监听 socket，绑定并开始监听。不接受连接。
+            /// Actual bound port. A constructor argument of 0 requests an ephemeral port.
+            /// Returns 0 before create(), after close() or if the query fails.
+            uint16_t port() const;
+
 
             /**
              * @brief 接受一个待处理的客户端连接。
-             * 此方法会阻塞，直到有一个客户端连接到达，或者（如果设置了监听 socket 的超时）超时发生。
-             * 如果成功接受连接，内部的客户端 socket 句柄 (`connFd`) 将被更新，并返回 true。
-             * 如果超时或发生错误，返回 false。
-             * **注意：此方法假定只处理一个客户端连接。** 如果在已连接状态再次调用，行为未定义或可能失败。
-             *
-             * @return 如果成功接受客户端连接，返回 true；如果超时或发生错误，返回 false。
+             * 新一轮等待会关闭当前客户端。另一个线程可用 close() 取消等待。
+             * 同时只允许一位调用者等待，重叠调用返回 false。
+             * @return 成功接受客户端并配置超时时为 true。
              */
             bool acceptConnection();
+            /// 毫秒数：负值一直等待，0 立即尝试，正值限时等待。超时不会关闭监听端。
+            bool acceptConnection(int timeout_ms);
 
             /**
              * @brief 在当前已接受的客户端连接上发送数据。
@@ -276,7 +265,8 @@ namespace LSX_LIB
              * 多次调用是安全的。
              */
             void closeClientConnection();
-            /// 内部实现：不加锁版本，仅供已持有 mtx 的成员函数调用（acceptConnection/close）
+            /// 兼容旧调用；此包装也会加锁。新代码使用 closeClientConnection()。
+            [[deprecated("use closeClientConnection()")]]
             void closeClientConnectionUnlocked();
 
             /**
@@ -302,7 +292,7 @@ namespace LSX_LIB
              * @brief 设置在已接受连接上的接收操作的超时时间。
              * 尝试将 ICommunication 接口的超时设置映射到平台特定的 socket 接收超时选项 (SO_RCVTIMEO)。
              * **注意：此超时应用于通过 `acceptConnection` 接受的客户端连接 (`connFd`)，不影响监听 socket (`listenFd`)。**
-             * 要设置 `acceptConnection` 的超时，需要在 `create` 成功后，在 `listenFd` 上单独设置 `SO_RCVTIMEO` 选项，或者使用此方法（如果内部实现将其映射到了 `listenFd`）。
+             * 等待连接的超时由 acceptConnection(timeout_ms) 独立控制。
              *
              * @param timeout_ms 超时时间，单位为毫秒。
              * - -1: 设置为阻塞模式。
@@ -350,7 +340,14 @@ namespace LSX_LIB
              * @brief 互斥锁。
              * 用于保护 TcpServer 对象的成员变量 (`listenFd`, `connFd`) 和对底层 socket 句柄的访问，确保线程安全。
              */
-            std::mutex mtx; // 用于保护成员变量 (listenFd, connFd) 和 socket 操作的互斥锁
+            std::condition_variable acceptDone_;
+            bool accepting_ = false;
+            unsigned closing_ = 0;
+            void closePeerLocked();
+            std::shared_ptr<detail::SocketSession> session_; // 单次连接独立持有句柄
+            int sendTimeoutMs_ = -1;
+            int receiveTimeoutMs_ = -1;
+            mutable std::mutex mtx; // 用于保护成员变量 (listenFd, connFd) 和 socket 操作的互斥锁
         };
     } // namespace DataTransfer
 } // namespace LSX_LIB

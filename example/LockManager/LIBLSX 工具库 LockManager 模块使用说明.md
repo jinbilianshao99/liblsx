@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_lock lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_lock|verify_example_lock)$')
+(cd build/examples && ctest --output-on-failure -R '^example_lock$')
+./build/examples/x86/bin/lsx_tests test_lock.cpp
 ```
 
 [可运行源码](../../examples/example_lock.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -28,7 +29,7 @@ cmake --build build/examples --target example_lock lsx_tests
 
 在现代 C++ 多线程编程中，对共享资源的并发访问是导致数据竞争和程序不稳定的主要原因。手动管理互斥量（mutex）的加锁和解锁操作繁琐且极易出错，尤其是在面对异常、多个互斥量嵌套获取或复杂逻辑流程时。
 
-本 C++ 锁管理模块（`LSX_LIB::LockManager`）旨在彻底解决这些痛点。它提供了一套基于 RAII（Resource Acquisition Is Initialization）原则的、高度抽象的锁管理工具集。通过将锁的生命周期与 C++ 对象的生命周期绑定，本模块确保了资源的自动管理，从而极大地提升了并发代码的**安全性、可读性、健壮性和可维护性**。它利用 C++17 的最新标准特性，为独占锁、共享锁、多锁原子获取以及条件变量等并发原语提供了统一且异常安全的接口。
+本 C++ 锁管理模块（`LSX_LIB::LockManager`）旨在彻底解决这些痛点。它提供了一套基于 RAII（Resource Acquisition Is Initialization）原则的、高度抽象的锁管理工具集。通过将锁的生命周期与 C++ 对象的生命周期绑定，本模块确保了资源的自动管理，从而极大地提升了并发代码的**安全性、可读性、健壮性和可维护性**。它利用 C++17 的最新标准特性，为独占锁、共享锁、多锁成组获取以及条件变量等并发原语提供了统一且异常安全的接口。
 
 ### 2. 核心特性深入解析
 
@@ -58,8 +59,8 @@ RAII 是 C++ 中一种强大的资源管理范式。其核心思想是：将资�
 
 本模块的 `LSX_LIB::LockManager::MultiLockGuard` 类通过以下机制从根本上解决多锁场景的死锁问题：
 
-* **原子性获取**: `MultiLockGuard` 的构造函数会原子性地获取所有传入的互斥量。这意味着要么所有锁都成功获取，要么一个也获取不到（并抛出异常或阻塞）。
-* **底层 `std::scoped_lock`**: 它内部使用了 C++17 引入的 `std::scoped_lock`。`std::scoped_lock` 在底层采用了一种死锁避免算法（类似于 `std::lock`）。该算法会尝试获取所有互斥量，如果未能成功获取所有互斥量（即发生竞争），它会释放所有已获取的互斥量，然后休眠一小段时间，并再次尝试，直到所有互斥量都被成功获取。这有效地打破了循环等待的条件。
+* **成组获取**: 构造成功时已持有整组互异的互斥量，不是一次不可分割的硬件操作；多把锁需满足 Lockable（包括 try_lock），单把只需 BasicLockable。
+* **底层 `std::scoped_lock`**: 它内部使用了 C++17 引入的 `std::scoped_lock`。`std::scoped_lock` 在底层采用了一种死锁避免算法（类似于 `std::lock`）。该算法会尝试获取所有互斥量，如果未能成功获取所有互斥量（即发生竞争），它会释放所有已获取的互斥量，并再次尝试，直到所有互斥量都被成功获取。这有效地打破了循环等待的条件。
 
 **重要性**: 虽然手动遵循一致的锁获取顺序是避免死锁的首要法则，但对于需要同时获取多个锁的复杂场景，或当锁的顺序难以静态确定时，`MultiLockGuard` 提供了一种更安全、更简洁的解决方案。
 
@@ -85,7 +86,7 @@ RAII 是 C++ 中一种强大的资源管理范式。其核心思想是：将资�
 模块完全遵循 C++17 标准，并利用了以下关键特性：
 
 * **`if constexpr`**: 用于编译时分支选择，根据模板参数的类型进行不同的代码生成，例如在 `try_lock_for` 中区分定时互斥量和非定时互斥量。这使得代码更简洁、更高效。
-* **`std::scoped_lock`**: C++17 引入，用于多锁原子获取，其死锁避免机制已在前述章节详细说明。
+* **`std::scoped_lock`**: C++17 引入，用于多锁成组获取，其死锁避免机制已在前述章节详细说明。
 * **`std::is_same_v`**: C++17 引入，是 `std::is_same<T, U>::value` 的便捷别名。
 
 ### 3. 项目结构
@@ -129,7 +130,7 @@ LIBLSX/
 * **模板参数**: `MutexType` 可以是 `std::mutex`, `std::recursive_mutex`, `std::timed_mutex` 等。
 * **构造函数**:
     * `explicit LockGuard(MutexType& m)`: 构造时立即阻塞并获取 `m` 的所有权。
-    * `LockGuard(MutexType& m, std::defer_lock_t)`: 构造时不立即获取锁，而是将 `m` 的所有权延迟管理。这对于需要在对象创建后手动调用 `try_lock()` 或与 `std::lock()` 配合使用非常有用。
+    * `LockGuard(MutexType& m, std::defer_lock_t)`: 构造时不立即获取锁，而是将 `m` 的所有权延迟管理。这对于需要在对象创建后手动调用 `try_lock()` 非常有用。若要配合 `std::lock()`，请直接使用延迟构造的 `std::unique_lock`。
 * **成员函数**:
     * `bool try_lock()`: 尝试非阻塞地获取锁。如果成功，返回 `true`；否则返回 `false`。仅当 `LockGuard` 对象处于延迟锁定状态时（通过 `std::defer_lock_t` 构造）才可调用。
     * `template <typename Rep, typename Period> bool try_lock_for(const std::chrono::duration<Rep, Period>& timeout)`: 尝试在指定超时时间内获取锁。仅对 `std::timed_mutex` 和 `std::recursive_timed_mutex` 类型有效。如果成功或在超时前获取，返回 `true`；否则返回 `false`。如果互斥量类型不支持定时锁定，它会退化为调用 `try_lock()`。
@@ -205,7 +206,7 @@ LIBLSX/
     * `SharedLockGuard(SharedMutexType& m, std::defer_lock_t)`: 构造时不立即获取锁，延迟管理。
 * **成员函数**:
     * `bool try_lock_shared()`: 尝试非阻塞地获取共享锁。
-    * `template <typename Rep, typename typename Period> bool try_lock_shared_for(const std::chrono::duration<Rep, Period>& timeout)`: 尝试在指定超时时间内获取共享锁。仅对 `std::shared_timed_mutex` 类型有效。
+    * `template <typename Rep, typename Period> bool try_lock_shared_for(const std::chrono::duration<Rep, Period>& timeout)`: 尝试在指定超时时间内获取共享锁。有对应的限时共享接口则使用它，否则仅立即尝试一次。
     * `bool owns_lock() const noexcept`: 返回 `true` 如果当前对象持有共享锁。
 * **示例**:
 
@@ -262,10 +263,10 @@ LIBLSX/
 
 #### 6.3 `LSX_LIB::LockManager::MultiLockGuard<Mutexes...>` (多锁)
 
-* **用途**: 在单个原子操作中同时获取多个互斥量，从根本上消除由不一致的锁获取顺序导致的死锁。
+* **用途**: 成组获取多把互异的互斥量，避免该组锁之间产生死锁。外部嵌套的锁仍需遵守一致的顺序。
 * **模板参数**: `Mutexes...` 是一个可变参数模板，可以接受任意数量和类型的互斥量（如 `std::mutex`, `std::shared_mutex`, `std::recursive_mutex` 等）的引用。
 * **构造函数**:
-    * `explicit MultiLockGuard(Mutexes&... ms)`: 构造时，它会尝试原子性地获取所有传入的互斥量 `ms...`。如果无法同时获取所有锁，它会释放已获取的锁并重试，直至成功。
+    * `explicit MultiLockGuard(Mutexes&... ms)`: 构造时，它会尝试成组获取所有传入的互斥量 `ms...`。如果无法同时获取所有锁，它会释放已获取的锁并重试，直至成功。
 * **示例**:
 
     ```cpp
@@ -280,7 +281,7 @@ LIBLSX/
 
     void transfer(int id, int amount, int& from_balance, int& to_balance, std::mutex& m_from, std::mutex& m_to) {
         std::cout << "Thread " << id << " attempting transfer..." << std::endl;
-        // 使用 MultiLockGuard 原子性地获取两个互斥量
+        // 使用 MultiLockGuard 成组获取两个互斥量
         // std::scoped_lock (MultiLockGuard 内部) 会处理死锁避免
         LSX_LIB::LockManager::MultiLockGuard<std::mutex, std::mutex> lock_pair(m_from, m_to);
 
@@ -416,7 +417,7 @@ LIBLSX/
 * **避免不必要的锁**: 如果数据是线程私有的，或者只读且在程序初始化后不再修改（const），则不需要加锁。过度加锁会引入不必要的同步开销。
 * **条件变量与谓词**:
     * **避免虚假唤醒**: 始终使用带谓词的 `wait()` 方法 (`wait(lock, pred)`)。即使没有收到 `notify()` 调用，线程也可能被操作系统或编译器“虚假唤醒”。谓词会确保在条件真正满足之前，线程不会从 `wait()` 返回。
-    * **原子操作**: `wait()` 方法内部原子地释放互斥量、等待并重新获取互斥量，确保了条件检查和等待过程中的数据一致性，避免了“丢失的唤醒”问题。
+    * **原子操作**: `wait()` 方法内部原子地释放互斥量并进入等待，醒来后再重新获取互斥量，确保了条件检查和等待过程中的数据一致性，避免了“丢失的唤醒”问题。
 * **性能考量**:
     * **锁竞争**: 锁竞争是并发程序性能下降的主要原因。当多个线程频繁地尝试获取同一个锁时，会导致大量线程上下文切换和阻塞。
     * **缓存失效 (Cache Coherence)**: 锁操作可能导致处理器核心之间的缓存失效，增加内存访问延迟。

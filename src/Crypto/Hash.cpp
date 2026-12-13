@@ -4,6 +4,7 @@
  */
 #include "Crypto/Hash.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace LSX_LIB {
@@ -140,7 +141,7 @@ std::array<std::uint8_t, 32> hmacSha256(const std::uint8_t* key, std::size_t key
         auto h = sha256(key, key_len);
         std::memcpy(k, h.data(), h.size());
     }
-    else
+    else if (key_len)
     {
         std::memcpy(k, key, key_len);
     }
@@ -203,17 +204,21 @@ std::string base64Encode(const std::uint8_t* data, std::size_t len)
     return out;
 }
 
-std::vector<std::uint8_t> base64Decode(const std::string& text)
+std::optional<std::vector<std::uint8_t>>
+base64DecodeChecked(const std::string& text, Base64Policy policy)
 {
-    // v0.7.1: 先剥离空白（换行/回车/空格/制表符）
+    // 标准无折行输入不复制；兼容模式仅在确有空白字符时规范化。
     std::string compact;
-    compact.reserve(text.size());
-    for (char c : text)
+    const bool folded = text.find_first_of(" \r\n\t") != std::string::npos;
+    if (folded)
     {
-        if (c == 10 || c == 13 || c == 32 || c == 9) continue;
-        compact.push_back(c);
+        if (policy != Base64Policy::AllowWhitespace) return std::nullopt;
+        compact.reserve(text.size());
+        for (char c : text)
+            if (c != '\n' && c != '\r' && c != ' ' && c != '\t') compact.push_back(c);
     }
-    const std::string& text2 = compact;
+    const auto& text2 = folded ? compact : text;
+    if (text2.size() % 4 != 0) return std::nullopt;
     std::vector<std::uint8_t> out;
     out.reserve((text2.size() / 4) * 3);
     auto val = [](char c) -> int {
@@ -224,15 +229,16 @@ std::vector<std::uint8_t> base64Decode(const std::string& text)
         if (c == '/') return 63;
         return -1;
     };
-    // 末组不足 4 字符时直接判为非法，避免 i+1..i+3 越界读
-    if (text2.size() % 4 != 0) return {};
     for (std::size_t i = 0; i < text2.size(); i += 4)
     {
         int a = val(text2[i]), b = val(text2[i+1]);
         int c = (text2[i+2] == '=') ? -2 : val(text2[i+2]);
         int d = (text2[i+3] == '=') ? -2 : val(text2[i+3]);
         if (a < 0 || b < 0 || c == -1 || d == -1) return {};
-        if (c == -2 && d != -2) return {};   // 非法 padding 顺序
+        if (c == -2 && d != -2) return std::nullopt;
+        if (d == -2 && i + 4 != text2.size()) return std::nullopt;
+        if (policy == Base64Policy::Canonical && d == -2 &&
+            (c == -2 ? (b & 15) : (c & 3))) return std::nullopt;
         std::uint32_t v = (static_cast<std::uint32_t>(a) << 18) |
                           (static_cast<std::uint32_t>(b) << 12) |
                           (static_cast<std::uint32_t>(c < 0 ? 0 : c) << 6) |
@@ -242,6 +248,11 @@ std::vector<std::uint8_t> base64Decode(const std::string& text)
         if (d >= 0) out.push_back(static_cast<std::uint8_t>(v));
     }
     return out;
+}
+
+std::vector<std::uint8_t> base64Decode(const std::string& text)
+{
+    return base64DecodeChecked(text).value_or(std::vector<std::uint8_t>{});
 }
 
 std::string hexEncode(const std::uint8_t* data, std::size_t len)
@@ -256,7 +267,7 @@ std::string hexEncode(const std::uint8_t* data, std::size_t len)
     return out;
 }
 
-std::vector<std::uint8_t> hexDecode(const std::string& text)
+std::optional<std::vector<std::uint8_t>> hexDecodeChecked(const std::string& text)
 {
     if (text.size() % 2 != 0) return {};
     std::vector<std::uint8_t> out;
@@ -268,6 +279,11 @@ std::vector<std::uint8_t> hexDecode(const std::string& text)
         out.push_back(static_cast<std::uint8_t>((h << 4) | l));
     }
     return out;
+}
+
+std::vector<std::uint8_t> hexDecode(const std::string& text)
+{
+    return hexDecodeChecked(text).value_or(std::vector<std::uint8_t>{});
 }
 
 bool constantTimeEquals(const std::uint8_t* a, std::size_t an,

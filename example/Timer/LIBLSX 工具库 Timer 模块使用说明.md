@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_timer lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_timer|verify_example_timer)$')
+(cd build/examples && ctest --output-on-failure -R '^example_timer$')
+./build/examples/x86/bin/lsx_tests test_timer.cpp
 ```
 
 [可运行源码](../../examples/example_timer.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -42,11 +43,11 @@ Timer 模块提供基于**单工作线程**的多定时器管理，以及计时/
 
 核心特性：
 
-* **单线程驱动多定时器**：内部最小堆按最近到期时间休眠，新增/取消随时打断重排。
+* **单线程驱动多定时器**：内部按截止时间排序，并按 ID 索引取消，新增/取消随时打断重排。
 * **一次性 + 周期性**：scheduleOnce 触发一次，schedulePeriodic 按间隔循环。
 * **回调内操作安全**：回调中可 cancel 自己/其它定时器、可再次调度，不会死锁。
-* **RAII 生命周期**：析构自动 shutdown，不会挂起或泄漏线程。
-* **线程安全**：所有公开方法可多线程并发调用。
+* **RAII 生命周期**：外部析构自动 shutdown 并等待回调退出；不要让回调无限等待。
+* **线程安全**：调度器允许并发调用；Stopwatch 的读取、复制和重置使用原子起点快照。析构前仍需停止其他调用方。
 
 ---
 
@@ -152,10 +153,15 @@ timers.cancel(id);                                     // 停止循环
 
 ```cpp
 // 1. 回调内取消自己（防抖/单次重试场景常用）
-LSX_LIB::Timer::TimerId self;
-self = timers.schedulePeriodic(50, [&]() {
-    if (done()) timers.cancel(self);   // 取消后不再触发
+// 需包含 <future> 和 <chrono>；timers 已启动，done() 由业务提供。
+std::promise<LSX_LIB::Timer::TimerId> registered;
+auto self = registered.get_future().share();
+auto id = timers.schedulePeriodic(50, [&timers, self]() {
+    if (self.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    if (done()) timers.cancel(self.get());   // 取消下一次调度，不等待当前回调
 });
+registered.set_value(id); // 发布句柄，不能依靠 50 ms 延迟来保证同步
+if (!id.isValid()) { /* 注册失败 */ }
 
 // 2. 回调内调度新定时器（链式延迟）
 timers.scheduleOnce(100, [&]() {
@@ -192,10 +198,10 @@ bool live = timers.isActive(id);     // 某定时器是否待触发
 | `void shutdown()` | 停止线程并清空待触发定时器（幂等） | — |
 | `TimerId scheduleOnce(int64 delay_ms, Callback)` | 一次性定时器 | 句柄（失败/已 shutdown 返回无效） |
 | `TimerId schedulePeriodic(int64 interval_ms, Callback)` | 周期定时器 | 句柄（同上） |
-| `bool cancel(TimerId)` | 取消（幂等；已触发返回 false） | 是否取消成功 |
-| `bool isActive(TimerId)` | 是否待触发 | — |
+| `bool cancel(TimerId)` | 只取消待执行项；周期回调执行时仍可取消下一次 | 是否取消成功 |
+| `bool isActive(TimerId)` | 是否待触发，不代表回调仍在执行或已经完成 | — |
 | `size_t size()` | 待触发数量 | — |
-| `bool isRunning()` | 工作线程是否在运行 | — |
+| `bool isRunning()` | 是否仍在调度，false 不保证工作线程已退出 | — |
 
 参数校验：负 delay、非正 interval、空回调均返回无效句柄，不会抛异常。
 
@@ -288,7 +294,7 @@ timers.schedulePeriodic(100, [&pool]() {
 ### 3. 期望 shutdown 后回调再触发
 
 shutdown 清空全部待触发定时器。需要"关闭前完成最后一次"的逻辑请在
-shutdown 前自行等待相应定时器触发（配合 isActive 轮询或事件通知）。
+shutdown 前用回调末尾的事件或 promise 等待业务完成。一次性任务在调用前就从待执行队列移除，不能轮询 isActive 代替完成信号。释放回调引用的资源前，先由外部线程调用 shutdown 并等它返回。
 
 ### 4. 在回调里同步等待另一个定时器
 

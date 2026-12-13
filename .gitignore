@@ -12,3 +12,7 @@ cmake-build-*/
 # 示例集构建产物
 examples/bin/
 examples/liblsx.a
+
+# WebSocket 和发布包构建产物
+build-websocket/
+dist/

@@ -1,208 +1,200 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.15)
+project(lsx VERSION 0.8.4 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
 
-# LIBLSX 构建系统 v3.0
-# 作者: 连思鑫（jinbilianshao）  更新: 2026-11-10
-#
-# 功能：一个构建同时产出静态库与动态库；多平台交叉编译（x86/arm32/arm64，经 toolchain 文件）；
-#       产出物按平台归档 build/<target>/{static,shared}/；SOVERSION 版本软链；
-#       make install 分发头文件与库（vendored 预编译产物排除）；警告基线与 OpenMP 开关。
-#
-# 选项（cmake -D<选项>=<值>）：
-#   TARGET_TYPE       both(默认) | static | shared | executable
-#   COMPILER_TARGET   x86(默认) | arm32 | arm64   —— 仅供产出物归档命名
-#   ENABLE_OPENMP     OFF(默认) | ON
-#
-# 交叉编译：编译器选择属于 toolchain 文件职责（toolchains/*.cmake），本文件不再硬编码编译器路径：
-#   mkdir -p build/arm64 && cd build/arm64
-#   cmake <repo根> -DCMAKE_TOOLCHAIN_FILE=<repo根>/toolchains/arm64.cmake -DCOMPILER_TARGET=arm64 -DTARGET_TYPE=both
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
 
-# 项目名称、版本与语言
-if (NOT DEFINED PROJECT_NAME OR NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-    set(PROJECT_NAME "lsx")
-endif ()
-project(${PROJECT_NAME}
-        VERSION 0.8.2
-        DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library"
-        LANGUAGES C CXX)
-
-# 构建类型默认值
-if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND
-    NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Release or Debug)" FORCE)
-endif ()
-
-# 编译标准
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND
+   NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ===================== 用户配置变量 =====================
-set(COMPILER_TARGET "x86" CACHE STRING "Target architecture label: x86 | arm32 | arm64")
-set(TARGET_TYPE "both" CACHE STRING "Build target type: both | static | shared | executable")
-option(ENABLE_OPENMP "Enable OpenMP parallelism" OFF)
-# ========================================================
+# COMPILER_TARGET only labels outputs; select the actual compiler with a toolchain file.
+set(COMPILER_TARGET "x86" CACHE STRING "Output label: x86 | arm32 | arm64")
+set(TARGET_TYPE "both" CACHE STRING "Library variant: both | static | shared")
+set_property(CACHE TARGET_TYPE PROPERTY STRINGS both static shared)
+if(NOT TARGET_TYPE MATCHES "^(both|static|shared)$")
+    message(FATAL_ERROR "TARGET_TYPE must be both, static or shared. For executables set BUILD_EXAMPLES=ON.")
+endif()
+option(ENABLE_OPENMP "Enable OpenMP parallelism in the core" OFF)
+option(ENABLE_WEBSOCKET "Build the separate DataTransfer WebSocket library" OFF)
+option(ENABLE_TESTS "Build and register the test suite" OFF)
+option(BUILD_EXAMPLES "Build module usage examples" OFF)
+option(LSX_INSTALL_WEBSOCKET_EXAMPLE "Install the WebSocket smoke program (for native packaging)" OFF)
+if(LSX_INSTALL_WEBSOCKET_EXAMPLE AND (NOT BUILD_EXAMPLES OR NOT ENABLE_WEBSOCKET OR TARGET_TYPE STREQUAL "shared"))
+    message(FATAL_ERROR "The packaged echo program requires BUILD_EXAMPLES=ON, ENABLE_WEBSOCKET=ON and a static library.")
+endif()
+if(ENABLE_OPENMP)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+endif()
+if(ENABLE_WEBSOCKET)
+    find_path(LSX_WEBSOCKET_BOOST_INCLUDE_DIR NAMES boost/beast/websocket.hpp)
+    set(_boost "${LSX_WEBSOCKET_BOOST_INCLUDE_DIR}/boost")
+    if(NOT EXISTS "${_boost}/beast/websocket.hpp" OR NOT EXISTS "${_boost}/version.hpp")
+        message(FATAL_ERROR "WebSocket requires Boost.Beast >= 1.74. Set LSX_WEBSOCKET_BOOST_INCLUDE_DIR to the target Boost include root.")
+    endif()
+    file(STRINGS "${_boost}/version.hpp" _version_line REGEX "^#[ \t]*define[ \t]+BOOST_VERSION[ \t]+[0-9]+")
+    string(REGEX MATCH "[0-9]+" _boost_version "${_version_line}")
+    if(NOT _boost_version OR _boost_version LESS 107400)
+        message(FATAL_ERROR "WebSocket requires Boost >= 1.74; check ${_boost}/version.hpp")
+    endif()
+endif()
 
-# ===================== 目标平台归档目录 =====================
-# 产出物统一归档到 build/<COMPILER_TARGET>/ 下，多平台构建互不覆盖
 set(PLATFORM_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/${COMPILER_TARGET}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/static")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/shared")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/bin")
 
-# ===================== 源文件与头文件收集 =====================
-# 只收集库自身源码；Include/ 下的 vendored 头（httplib/json/sqlite）是给下游用的，不参与编译
-# v0.5.0 起 src/third_party/ 下的 vendor C 源码（AES/miniz）随库一起编译，自包含无外部 .so
-file(GLOB_RECURSE SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
-if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(FILTER SRC_FILES EXCLUDE REGEX "/Bus/Bus\.cpp$")
-endif ()
-if (WIN32)
-    list(FILTER SRC_FILES EXCLUDE REGEX "/IPC/IpcSocket\.cpp$")
-endif ()
-# vendor 的 AES/miniz 实现含 .c 文件，由 C 编译器编译
-file(GLOB_RECURSE SRC_C_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
-list(APPEND SRC_FILES ${SRC_C_FILES})
-# miniz 3.x 把 ZIP 归档实现单独放在 miniz_zip.c；本库只用 DEFLATE，
-# 排除它以减小体积并避免归档符号进入库（需保留 miniz.c/tdef/tinfl）
-list(FILTER SRC_FILES EXCLUDE REGEX ".*/miniz_zip\.c$")
-# vendor miniz 在 32 位平台有两处恒假比较（size_t 范围导致），仅对 vendor 文件静音该警告
-if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(
-        ${SRC_C_FILES}
-        PROPERTIES COMPILE_OPTIONS "-Wno-type-limits")
-endif ()
-list(FILTER SRC_FILES EXCLUDE REGEX ".*/CMakeFiles/.*")
+file(GLOB_RECURSE core_sources CONFIGURE_DEPENDS src/*.cpp src/*.c)
+# Keep the ABI of liblsx identical whether the optional extension is built or not.
+list(FILTER core_sources EXCLUDE REGEX "/(DataTransfer/WebSocket[.]cpp|third_party/miniz/miniz_zip[.]c)$")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(FILTER core_sources EXCLUDE REGEX "/Bus/Bus[.]cpp$")
+endif()
+if(WIN32)
+    list(FILTER core_sources EXCLUDE REGEX "/IPC/IpcSocket[.]cpp$")
+endif()
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    file(GLOB miniz_sources src/third_party/miniz/*.c)
+    set_source_files_properties(${miniz_sources} PROPERTIES COMPILE_OPTIONS "-Wno-type-limits")
+endif()
 
-set(INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/Include")
-# vendor C 头目录（AES/miniz），仅供库内 .cpp 编译使用
-list(APPEND INCLUDE_DIRS
-        "${CMAKE_CURRENT_SOURCE_DIR}/Include/third_party/tiny-AES"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Include/third_party/miniz")
-# 头文件采用跨模块扁平 include（如 #include "ThreadPool.h"），需把各模块目录都加进路径
-file(GLOB_RECURSE LIB_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/Include/*.h" "${CMAKE_CURRENT_SOURCE_DIR}/Include/*.hpp")
-foreach (_hdr ${LIB_HEADERS})
-    get_filename_component(_dir "${_hdr}" DIRECTORY)
-    list(APPEND INCLUDE_DIRS "${_dir}")
-endforeach ()
-list(REMOVE_DUPLICATES INCLUDE_DIRS)
+# Public module paths support historical flat includes. Do not export private vendor
+# paths or a developer's checkout (especially a host SQLite binary distribution).
+set(include_root "${CMAKE_CURRENT_SOURCE_DIR}/Include")
+set(public_root "$<BUILD_INTERFACE:${include_root}>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/lsx>")
+file(GLOB_RECURSE public_headers RELATIVE "${include_root}" Include/*.h Include/*.hpp)
+list(FILTER public_headers EXCLUDE REGEX "^(third_party/|SQL/SQLite3/sqlite3-|WebSocket/)")
+set(module_includes "")
+foreach(header IN LISTS public_headers)
+    get_filename_component(mod "${header}" DIRECTORY)
+    if(mod)
+        list(APPEND module_includes "$<BUILD_INTERFACE:${include_root}/${mod}>"
+             "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/lsx/${mod}>")
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES module_includes)
 
-# ===================== 构建目标定义 =====================
-set(LSX_TARGETS "")
-
-function(lsx_setup_target tgt)
-    target_include_directories(${tgt} PUBLIC ${INCLUDE_DIRS})
-    target_compile_features(${tgt} PUBLIC cxx_std_17)
-    target_compile_definitions(${tgt} PRIVATE
-            LSX_LIB_VERSION="${PROJECT_VERSION}"
-            MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
-
-    # 统一编译警告（库自身代码的质量基线）
-    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
-    endif ()
-
-    # 动态库需要 -fPIC；静态库可能被链入动态库，统一开启
-    set_target_properties(${tgt} PROPERTIES
-            POSITION_INDEPENDENT_CODE ON)
+function(lsx_warnings target)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    elseif(MSVC)
+        target_compile_options(${target} PRIVATE /utf-8)
+    endif()
 endfunction()
 
-if (TARGET_TYPE STREQUAL "static" OR TARGET_TYPE STREQUAL "both")
-    add_library(${PROJECT_NAME}_static STATIC ${SRC_FILES})
-    set_target_properties(${PROJECT_NAME}_static PROPERTIES
-            OUTPUT_NAME "${PROJECT_NAME}"
-            VERSION ${PROJECT_VERSION})
-    lsx_setup_target(${PROJECT_NAME}_static)
-    list(APPEND LSX_TARGETS ${PROJECT_NAME}_static)
-endif ()
+# Compile each translation unit once even when both .a and .so are requested.
+add_library(lsx_objects OBJECT ${core_sources})
+target_include_directories(lsx_objects PRIVATE ${public_root} ${module_includes}
+        "${include_root}/third_party/tiny-AES" "${include_root}/third_party/miniz")
+target_compile_definitions(lsx_objects PRIVATE LSX_LIB_VERSION="${PROJECT_VERSION}" MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
+target_link_libraries(lsx_objects PRIVATE Threads::Threads)
+set_target_properties(lsx_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+lsx_warnings(lsx_objects)
+if(ENABLE_OPENMP)
+    target_link_libraries(lsx_objects PRIVATE OpenMP::OpenMP_CXX)
+endif()
 
-if (TARGET_TYPE STREQUAL "shared" OR TARGET_TYPE STREQUAL "both")
-    add_library(${PROJECT_NAME}_shared SHARED ${SRC_FILES})
-    set_target_properties(${PROJECT_NAME}_shared PROPERTIES
-            OUTPUT_NAME "${PROJECT_NAME}"
-            VERSION ${PROJECT_VERSION}
-            SOVERSION ${PROJECT_VERSION_MAJOR})
-    lsx_setup_target(${PROJECT_NAME}_shared)
-    list(APPEND LSX_TARGETS ${PROJECT_NAME}_shared)
-endif ()
+if(ENABLE_WEBSOCKET)
+    add_library(lsx_websocket_objects OBJECT src/DataTransfer/WebSocket.cpp)
+    target_include_directories(lsx_websocket_objects PRIVATE ${public_root})
+    target_include_directories(lsx_websocket_objects SYSTEM PRIVATE "${LSX_WEBSOCKET_BOOST_INCLUDE_DIR}")
+    target_compile_definitions(lsx_websocket_objects PRIVATE BOOST_ERROR_CODE_HEADER_ONLY BOOST_ALL_NO_LIB LSX_HAS_WEBSOCKET=1)
+    target_link_libraries(lsx_websocket_objects PRIVATE Threads::Threads)
+    set_target_properties(lsx_websocket_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    lsx_warnings(lsx_websocket_objects)
+endif()
 
-if (TARGET_TYPE STREQUAL "executable")
-    add_executable(${PROJECT_NAME} ${SRC_FILES})
-    lsx_setup_target(${PROJECT_NAME})
-    target_link_libraries(${PROJECT_NAME} PRIVATE pthread rt dl m)
-    list(APPEND LSX_TARGETS ${PROJECT_NAME})
-endif ()
-
-if (NOT LSX_TARGETS)
-    message(FATAL_ERROR "Invalid TARGET_TYPE: ${TARGET_TYPE} (must be both | static | shared | executable)")
-endif ()
-
-# ===================== 线程库链接 =====================
-# 库自身用到 std::thread；静态库消费者需要线程库，通过 PUBLIC 传递
-find_package(Threads REQUIRED)
-foreach (tgt ${LSX_TARGETS})
+function(lsx_library stem variant)
+    set(tgt "${stem}_${variant}")
+    string(TOUPPER "${variant}" kind)
+    add_library(${tgt} ${kind} $<TARGET_OBJECTS:${stem}_objects>)
+    target_include_directories(${tgt} PUBLIC ${public_root})
+    target_compile_features(${tgt} PUBLIC cxx_std_17)
     target_link_libraries(${tgt} PUBLIC Threads::Threads)
-    if (WIN32)
+    if(stem STREQUAL "lsx_websocket")
+        set(export_name "websocket_${variant}")
+        target_compile_definitions(${tgt} PUBLIC LSX_HAS_WEBSOCKET=1)
+        if(WIN32)
+            target_link_libraries(${tgt} PUBLIC mswsock)
+        endif()
+    else()
+        set(export_name "${variant}")
+        target_include_directories(${tgt} PUBLIC ${module_includes})
+        if(ENABLE_OPENMP)
+            target_link_libraries(${tgt} PUBLIC OpenMP::OpenMP_CXX)
+        endif()
+    endif()
+    if(WIN32)
         target_link_libraries(${tgt} PUBLIC ws2_32)
-        set_target_properties(${tgt} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-    endif ()
-endforeach ()
+    endif()
+    set_target_properties(${tgt} PROPERTIES OUTPUT_NAME "${stem}" EXPORT_NAME "${export_name}")
+    if(variant STREQUAL "shared")
+        # Both public APIs use Result<T,E> by value. The stable 0.8.4
+        # layouts must not satisfy earlier candidate binaries.
+        if(stem STREQUAL "lsx")
+            set(abi 2)
+        else()
+            set(abi 1)
+        endif()
+        set_target_properties(${tgt} PROPERTIES VERSION "${PROJECT_VERSION}" SOVERSION "${abi}")
+        if(WIN32)
+            # Avoid colliding with the static library's .lib on MSVC.
+            set_target_properties(${tgt} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON ARCHIVE_OUTPUT_NAME "${stem}_import")
+        endif()
+    endif()
+    add_library(lsx::${export_name} ALIAS ${tgt})
+    install(TARGETS ${tgt} EXPORT lsxTargets
+            ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endfunction()
+foreach(variant static shared)
+    if(TARGET_TYPE STREQUAL "both" OR TARGET_TYPE STREQUAL variant)
+        lsx_library(lsx ${variant})
+        if(ENABLE_WEBSOCKET)
+            lsx_library(lsx_websocket ${variant})
+        endif()
+    endif()
+endforeach()
 
-# ===================== OpenMP 支持（可选） =====================
-if (ENABLE_OPENMP)
-    find_package(OpenMP REQUIRED)
-    foreach (tgt ${LSX_TARGETS})
-        target_compile_options(${tgt} PRIVATE ${OpenMP_CXX_FLAGS})
-        target_link_libraries(${tgt} PUBLIC ${OpenMP_CXX_LIBRARIES})
-    endforeach ()
-endif ()
+# An OFF SDK should not advertise a module it cannot link.
+install(DIRECTORY Include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/lsx"
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+        PATTERN "SQL/SQLite3/sqlite3-*" EXCLUDE
+        PATTERN "WebSocket" EXCLUDE PATTERN "WebSocket.h" EXCLUDE)
+if(ENABLE_WEBSOCKET)
+    foreach(mod DataTransfer WebSocket)
+        install(FILES "Include/${mod}/WebSocket.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/lsx/${mod}")
+    endforeach()
+endif()
+set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/lsx")
+configure_package_config_file(cmake/lsxConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/lsxConfig.cmake"
+    INSTALL_DESTINATION "${package_dir}")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/lsxConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}" COMPATIBILITY ExactVersion)
+install(EXPORT lsxTargets NAMESPACE lsx:: DESTINATION "${package_dir}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/lsxConfig.cmake" "${CMAKE_CURRENT_BINARY_DIR}/lsxConfigVersion.cmake"
+        DESTINATION "${package_dir}")
 
-# ===================== 安装规则（make install 分发头文件与库） =====================
-include(GNUInstallDirs)
-install(TARGETS ${LSX_TARGETS}
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY Include/
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/${PROJECT_NAME}
-        FILES_MATCHING
-        PATTERN "*.h" PATTERN "*.hpp"
-        PATTERN "SQL/SQLite3/sqlite3-*" EXCLUDE)
-
-# ===================== 测试套件（可选） =====================
-option(ENABLE_TESTS "Build and register the test suite" OFF)
-option(BUILD_EXAMPLES "Build module usage examples" OFF)
-if (ENABLE_TESTS OR BUILD_EXAMPLES)
-    if (TARGET ${PROJECT_NAME}_static)
-        set(LSX_SUPPORT_LIBRARY ${PROJECT_NAME}_static)
-    elseif (TARGET ${PROJECT_NAME}_shared)
-        set(LSX_SUPPORT_LIBRARY ${PROJECT_NAME}_shared)
-    else ()
-        message(FATAL_ERROR "ENABLE_TESTS and BUILD_EXAMPLES require TARGET_TYPE=both, static, or shared")
-    endif ()
-endif ()
-
-if (ENABLE_TESTS OR BUILD_EXAMPLES)
+if(ENABLE_TESTS OR BUILD_EXAMPLES)
+    if(TARGET lsx_static)
+        set(LSX_SUPPORT_LIBRARY lsx_static)
+        set(LSX_WEBSOCKET_LIBRARY lsx_websocket_static)
+    else()
+        set(LSX_SUPPORT_LIBRARY lsx_shared)
+        set(LSX_WEBSOCKET_LIBRARY lsx_websocket_shared)
+    endif()
     enable_testing()
     add_subdirectory(tests)
-endif ()
+    if(BUILD_EXAMPLES)
+        add_subdirectory(examples)
+    endif()
+endif()
 
-# ===================== 模块使用示例（可选） =====================
-# 每个模块一个带详细注释的可运行示例，见 examples/README.md
-if (BUILD_EXAMPLES)
-    add_subdirectory(examples)
-endif ()
-
-# ===================== 构建信息汇总 =====================
-list(LENGTH SRC_FILES SRC_COUNT)
-message(STATUS "")
-message(STATUS "=========== LIBLSX 构建配置 ===========")
-message(STATUS "  项目        : ${PROJECT_NAME} v${PROJECT_VERSION}")
-message(STATUS "  目标平台    : ${COMPILER_TARGET}")
-message(STATUS "  构建类型    : ${CMAKE_BUILD_TYPE}")
-message(STATUS "  目标产物    : ${TARGET_TYPE}")
-message(STATUS "  C++ 编译器  : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
-message(STATUS "  源文件数    : ${SRC_COUNT}")
-message(STATUS "  产出目录    : ${PLATFORM_OUTPUT_DIR}")
-message(STATUS "  OpenMP      : ${ENABLE_OPENMP}")
-message(STATUS "========================================")
-message(STATUS "")
+message(STATUS "LIBLSX v${PROJECT_VERSION}: ${COMPILER_TARGET}/${TARGET_TYPE}; WebSocket=${ENABLE_WEBSOCKET}, OpenMP=${ENABLE_OPENMP}")
+message(STATUS "Outputs: ${PLATFORM_OUTPUT_DIR}")

@@ -7,7 +7,7 @@
  *
  * 面向嵌入式 Linux，特性：
  *  - RAII 管理 fd，析构自动关闭
- *  - 所有操作返回 Result（见 Result 模块），错误携带 errno 说明
+ *  - 打开、配置和收发返回 Result；系统调用出错时包含 errno
  *  - **可注入 fd**：构造时可传入已打开的 fd（测试用），也可 open() 打开设备，
  *    使 CI 无需真实硬件即可用 socketpair/pipe 验证逻辑
  *  - 线程安全（每次 ioctl 加互斥锁）
@@ -20,15 +20,18 @@
  * @code
  * #include "Bus/Bus.h"
  *
- * LSX_LIB::Bus::I2cBus i2c("/dev/i2c-1", 0x48);   // 从机地址 0x48
- * if (auto r = i2c.open()) { }
- * auto temp = i2c.readRegister8(0x00);   // Result<uint8_t>
- * if (temp.isOk()) use(temp.value());
+ * void example() {
+ *     LSX_LIB::Bus::I2cBus i2c("/dev/i2c-1", 0x48);
+ *     if (auto r = i2c.open(); r.isErr()) return; // 实际应用请记录 r.error()
+ *     auto temp = i2c.readRegister8(0x00);
+ *     if (temp.isErr()) return;
  *
- * LSX_LIB::Bus::SpiBus spi("/dev/spidev0.0");
- * spi.open();
- * spi.setMode(0); spi.setSpeedHz(1000000);
- * auto rx = spi.transfer({0x01, 0x02});   // Result<vector<uint8_t>>
+ *     LSX_LIB::Bus::SpiBus spi("/dev/spidev0.0");
+ *     if (spi.open().isErr() || spi.setMode(0).isErr() ||
+ *         spi.setSpeedHz(1000000).isErr()) return;
+ *     auto rx = spi.transfer({0x01, 0x02});
+ *     if (rx.isErr()) return;
+ * }
  * @endcode
  */
 #pragma once
@@ -70,10 +73,10 @@ public:
     I2cBus(const I2cBus&) = delete;
     I2cBus& operator=(const I2cBus&) = delete;
 
-    /// 打开设备（注入 fd 时直接返回成功）
+    /// 打开设备。注入 fd 不可重开，close 后请重新构造。
     OpResult open();
     void close();
-    bool isOpen() const { std::lock_guard<std::mutex> lock(mtx_); return fd_ >= 0; }
+    bool isOpen() const { std::lock_guard<std::mutex> lock(mtx_); return fd_ >= 0 && validAddress(); }
 
     /// 写 8 位寄存器地址 + 1 字节数据
     OpResult writeRegister8(std::uint8_t reg, std::uint8_t value);
@@ -100,9 +103,10 @@ public:
     std::uint8_t slaveAddress() const { return slave_addr_; }
 
 private:
-    /// 执行一次 I2C_RDWR；成功返回 true
-    bool doRdwr(std::vector<std::uint8_t>& write_buf,
-                std::vector<std::uint8_t>& read_buf, bool has_read);
+    bool validAddress() const { return slave_addr_ >= 0x03 && slave_addr_ <= 0x77; }
+    /// 仅所有消息完成才算成功，不自动重试。
+    OpResult transactLocked(std::vector<std::uint8_t>& write_buf,
+                            std::vector<std::uint8_t>& read_buf, bool has_read);
 
     std::string device_;
     std::uint8_t slave_addr_ = 0;
@@ -149,16 +153,18 @@ public:
     int bitsPerWord() const;
     int speedHz() const;
 
-    /// 全双工传输：发送 tx，返回等长的接收数据（tx 为空时发 0）
+    /// 全双工传输：发送 tx，返回等长的接收数据（tx 不可为空；speed_hz 为 0 时跟随设备默认值）
     Result::Result<std::vector<std::uint8_t>> transfer(
         const std::vector<std::uint8_t>& tx, std::uint32_t speed_hz = 0);
 
-    /// 半双工写（丢弃接收数据）
+    /// 半双工写（只提交发送缓冲区）
     OpResult write(const std::vector<std::uint8_t>& tx);
-    /// 半双工读（发送 0，返回 len 字节）
+    /// 半双工读（真实设备由驱动发零，返回 1~4096 字节）
     Result::Result<std::vector<std::uint8_t>> read(std::size_t len);
 
 private:
+    OpResult transferLocked(const std::uint8_t* tx, std::uint8_t* rx,
+                            std::size_t size, std::uint32_t speed_hz);
     std::string device_;
     int fd_ = -1;
     bool own_fd_ = true;

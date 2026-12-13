@@ -4,6 +4,7 @@
  */
 #ifdef __linux__
 #include "Bus/Bus.h"
+#include "Transaction.h"
 
 #include <cerrno>
 #include <limits>
@@ -19,11 +20,37 @@
 namespace LSX_LIB {
 namespace Bus {
 
+using detail::errnoMsg;
+
 namespace
 {
-std::string errnoMsg(const char* what, int e = errno)
+OpResult checkInjectedFd(int& fd)
 {
-    return std::string(what) + ": " + std::strerror(e) + " (errno=" + std::to_string(e) + ")";
+    if (fd < 0) return Result::Err(std::string("invalid or closed injected fd"));
+    if (::fcntl(fd, F_GETFD) == -1) {
+        const int e = errno;
+        if (e == EBADF) fd = -1;
+        return Result::Err(errnoMsg("invalid injected fd", e));
+    }
+    return {};
+}
+
+OpResult injectedTransfer(int fd, const std::uint8_t* tx, std::size_t txSize,
+                          std::uint8_t* rx, std::size_t rxSize)
+{
+    if (txSize) {
+        const auto n = ::write(fd, tx, txSize);
+        auto result = detail::checkCount("injected write", txSize, n);
+        if (result.isErr()) return result;
+    }
+    std::size_t got = 0;
+    while (got < rxSize) {
+        const auto n = ::read(fd, rx + got, rxSize - got);
+        if (n < 0) return Result::Err(errnoMsg("injected read failed"));
+        if (!n) return detail::checkCount("injected read EOF", rxSize, got);
+        got += static_cast<std::size_t>(n);
+    }
+    return {};
 }
 } // namespace
 
@@ -32,10 +59,10 @@ std::string errnoMsg(const char* what, int e = errno)
 OpResult I2cBus::open()
 {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (injected_) return OpResult();
+    if (!validAddress())
+        return Result::Err(std::string("I2C address must be 0x03..0x77"));
+    if (injected_) return checkInjectedFd(fd_);
     if (fd_ >= 0) return OpResult();
-    if (slave_addr_ == 0 || slave_addr_ > 0x7F)
-        return Result::Err(std::string("invalid 7-bit I2C slave address"));
     int fd = ::open(device_.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return Result::Err(errnoMsg("open i2c device failed"));
     fd_ = fd;
@@ -50,31 +77,13 @@ void I2cBus::close()
     fd_ = -1;
 }
 
-bool I2cBus::doRdwr(std::vector<std::uint8_t>& write_buf,
-                    std::vector<std::uint8_t>& read_buf, bool has_read)
+OpResult I2cBus::transactLocked(std::vector<std::uint8_t>& write_buf,
+                                 std::vector<std::uint8_t>& read_buf, bool has_read)
 {
-    if (fd_ < 0) return false;
-    // 真实设备上使用 I2C_RDWR ioctl；注入 fd（非字符设备）时回退到 write/read，
-    // 便于 CI 用 socketpair 验证上层逻辑。
+    if (!validAddress()) return Result::Err(std::string("I2C address must be 0x03..0x77"));
     if (injected_)
-    {
-        if (!write_buf.empty())
-        {
-            ssize_t n = ::write(fd_, write_buf.data(), write_buf.size());
-            if (n < 0 || static_cast<std::size_t>(n) != write_buf.size()) return false;
-        }
-        if (has_read && !read_buf.empty())
-        {
-            std::size_t got = 0;
-            while (got < read_buf.size())
-            {
-                ssize_t n = ::read(fd_, read_buf.data() + got, read_buf.size() - got);
-                if (n <= 0) return false;
-                got += static_cast<std::size_t>(n);
-            }
-        }
-        return true;
-    }
+        return injectedTransfer(fd_, write_buf.data(), write_buf.size(),
+                                read_buf.data(), has_read ? read_buf.size() : 0);
 
     struct i2c_msg msgs[2];
     int n = 0;
@@ -94,11 +103,11 @@ bool I2cBus::doRdwr(std::vector<std::uint8_t>& write_buf,
         msgs[n].buf = read_buf.data();
         ++n;
     }
-    if (n == 0) return true;
+    if (n == 0) return {};
     struct i2c_rdwr_ioctl_data data{};
     data.msgs = msgs;
     data.nmsgs = static_cast<std::uint32_t>(n);
-    return ::ioctl(fd_, I2C_RDWR, &data) >= 0;
+    return detail::checkCount("I2C_RDWR", n, ::ioctl(fd_, I2C_RDWR, &data));
 }
 
 OpResult I2cBus::writeRegister8(std::uint8_t reg, std::uint8_t value)
@@ -107,8 +116,7 @@ OpResult I2cBus::writeRegister8(std::uint8_t reg, std::uint8_t value)
     if (fd_ < 0) return Result::Err(std::string("I2C bus not open"));
     std::vector<std::uint8_t> w = {reg, value};
     std::vector<std::uint8_t> r;
-    if (!doRdwr(w, r, false)) return Result::Err(errnoMsg("writeRegister8 failed"));
-    return OpResult();
+    return transactLocked(w, r, false);
 }
 
 Result::Result<std::uint8_t> I2cBus::readRegister8(std::uint8_t reg)
@@ -117,7 +125,7 @@ Result::Result<std::uint8_t> I2cBus::readRegister8(std::uint8_t reg)
     if (fd_ < 0) return Result::Err(std::string("I2C bus not open"));
     std::vector<std::uint8_t> w = {reg};
     std::vector<std::uint8_t> r(1);
-    if (!doRdwr(w, r, true)) return Result::Err(errnoMsg("readRegister8 failed"));
+    if (auto status = transactLocked(w, r, true); status.isErr()) return Result::Err(status.error());
     return Result::Ok(r[0]);
 }
 
@@ -128,8 +136,7 @@ OpResult I2cBus::writeRegister16(std::uint16_t reg, std::uint8_t value)
     std::vector<std::uint8_t> w = {
         static_cast<std::uint8_t>(reg >> 8), static_cast<std::uint8_t>(reg & 0xFF), value};
     std::vector<std::uint8_t> r;
-    if (!doRdwr(w, r, false)) return Result::Err(errnoMsg("writeRegister16 failed"));
-    return OpResult();
+    return transactLocked(w, r, false);
 }
 
 Result::Result<std::uint8_t> I2cBus::readRegister16(std::uint16_t reg)
@@ -139,7 +146,7 @@ Result::Result<std::uint8_t> I2cBus::readRegister16(std::uint16_t reg)
     std::vector<std::uint8_t> w = {
         static_cast<std::uint8_t>(reg >> 8), static_cast<std::uint8_t>(reg & 0xFF)};
     std::vector<std::uint8_t> r(1);
-    if (!doRdwr(w, r, true)) return Result::Err(errnoMsg("readRegister16 failed"));
+    if (auto status = transactLocked(w, r, true); status.isErr()) return Result::Err(status.error());
     return Result::Ok(r[0]);
 }
 
@@ -150,7 +157,7 @@ Result::Result<std::vector<std::uint8_t>> I2cBus::readBlock(std::uint8_t reg, st
     if (len == 0 || len > 8192) return Result::Err(std::string("invalid block length"));
     std::vector<std::uint8_t> w = {reg};
     std::vector<std::uint8_t> r(len);
-    if (!doRdwr(w, r, true)) return Result::Err(errnoMsg("readBlock failed"));
+    if (auto status = transactLocked(w, r, true); status.isErr()) return Result::Err(status.error());
     return Result::Ok(std::move(r));
 }
 
@@ -164,8 +171,7 @@ OpResult I2cBus::writeBlock(std::uint8_t reg, const std::vector<std::uint8_t>& d
     w.push_back(reg);
     w.insert(w.end(), data.begin(), data.end());
     std::vector<std::uint8_t> r;
-    if (!doRdwr(w, r, false)) return Result::Err(errnoMsg("writeBlock failed"));
-    return OpResult();
+    return transactLocked(w, r, false);
 }
 
 OpResult I2cBus::writeRaw(const std::vector<std::uint8_t>& data)
@@ -175,8 +181,7 @@ OpResult I2cBus::writeRaw(const std::vector<std::uint8_t>& data)
     if (data.empty() || data.size() > 65535) return Result::Err(std::string("invalid I2C write length"));
     std::vector<std::uint8_t> w = data;
     std::vector<std::uint8_t> r;
-    if (!doRdwr(w, r, false)) return Result::Err(errnoMsg("writeRaw failed"));
-    return OpResult();
+    return transactLocked(w, r, false);
 }
 
 Result::Result<std::vector<std::uint8_t>> I2cBus::readRaw(std::size_t len)
@@ -186,14 +191,14 @@ Result::Result<std::vector<std::uint8_t>> I2cBus::readRaw(std::size_t len)
     if (len == 0 || len > 8192) return Result::Err(std::string("invalid read length"));
     std::vector<std::uint8_t> w;
     std::vector<std::uint8_t> r(len);
-    if (!doRdwr(w, r, true)) return Result::Err(errnoMsg("readRaw failed"));
+    if (auto status = transactLocked(w, r, true); status.isErr()) return Result::Err(status.error());
     return Result::Ok(std::move(r));
 }
 
 bool I2cBus::probe()
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (fd_ < 0) return false;
+    if (fd_ < 0 || !validAddress()) return false;
     if (injected_) return true;
     i2c_msg probe{};
     probe.addr = slave_addr_;
@@ -206,7 +211,7 @@ bool I2cBus::probe()
 OpResult SpiBus::open()
 {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (injected_) return OpResult();
+    if (injected_) return checkInjectedFd(fd_);
     if (fd_ >= 0) return OpResult();
     int fd = ::open(device_.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return Result::Err(errnoMsg("open spi device failed"));
@@ -227,9 +232,26 @@ OpResult SpiBus::setMode(std::uint8_t mode)
     std::lock_guard<std::mutex> lk(mtx_);
     if (fd_ < 0) return Result::Err(std::string("SPI bus not open"));
     if (mode > 3) return Result::Err(std::string("SPI mode must be 0..3"));
-    if (!injected_ && ::ioctl(fd_, SPI_IOC_WR_MODE, &mode) < 0)
+    if (injected_) {
+        mode_ = static_cast<std::uint8_t>(detail::withMode(mode_, mode));
+        return {};
+    }
+#if defined(SPI_IOC_RD_MODE32) && defined(SPI_IOC_WR_MODE32)
+    std::uint32_t flags32 = 0;
+    if (::ioctl(fd_, SPI_IOC_RD_MODE32, &flags32) >= 0) {
+        flags32 = detail::withMode(flags32, mode);
+        if (::ioctl(fd_, SPI_IOC_WR_MODE32, &flags32) < 0)
+            return Result::Err(errnoMsg("setMode failed"));
+        return {};
+    }
+    if (errno != ENOTTY) return Result::Err(errnoMsg("read SPI mode failed"));
+#endif
+    std::uint8_t flags = 0;
+    if (::ioctl(fd_, SPI_IOC_RD_MODE, &flags) < 0)
+        return Result::Err(errnoMsg("read SPI mode failed"));
+    flags = static_cast<std::uint8_t>(detail::withMode(flags, mode));
+    if (::ioctl(fd_, SPI_IOC_WR_MODE, &flags) < 0)
         return Result::Err(errnoMsg("setMode failed"));
-    mode_ = mode;
     return OpResult();
 }
 
@@ -240,7 +262,7 @@ OpResult SpiBus::setBitsPerWord(std::uint8_t bits)
     if (bits == 0) return Result::Err(std::string("bits per word must be > 0"));
     if (!injected_ && ::ioctl(fd_, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0)
         return Result::Err(errnoMsg("setBitsPerWord failed"));
-    bits_ = bits;
+    if (injected_) bits_ = bits;
     return OpResult();
 }
 
@@ -251,7 +273,7 @@ OpResult SpiBus::setSpeedHz(std::uint32_t hz)
     if (hz == 0) return Result::Err(std::string("speed must be > 0"));
     if (!injected_ && ::ioctl(fd_, SPI_IOC_WR_MAX_SPEED_HZ, &hz) < 0)
         return Result::Err(errnoMsg("setSpeedHz failed"));
-    speed_hz_ = hz;
+    if (injected_) speed_hz_ = hz;
     return OpResult();
 }
 
@@ -260,7 +282,9 @@ OpResult SpiBus::setLsbFirst(bool lsb)
     std::lock_guard<std::mutex> lk(mtx_);
     if (fd_ < 0) return Result::Err(std::string("SPI bus not open"));
     std::uint8_t v = lsb ? 1 : 0;
-    if (!injected_ && ::ioctl(fd_, SPI_IOC_WR_LSB_FIRST, &v) < 0)
+    if (injected_)
+        mode_ = static_cast<std::uint8_t>((mode_ & ~SPI_LSB_FIRST) | (lsb ? SPI_LSB_FIRST : 0));
+    else if (::ioctl(fd_, SPI_IOC_WR_LSB_FIRST, &v) < 0)
         return Result::Err(errnoMsg("setLsbFirst failed"));
     return OpResult();
 }
@@ -268,17 +292,17 @@ OpResult SpiBus::setLsbFirst(bool lsb)
 int SpiBus::mode() const
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (injected_) return mode_;
     if (fd_ < 0) return -1;
-    std::uint8_t m = 0;
-    return ::ioctl(fd_, SPI_IOC_RD_MODE, &m) >= 0 ? m : -1;
+    std::uint8_t m = mode_;
+    if (!injected_ && ::ioctl(fd_, SPI_IOC_RD_MODE, &m) < 0) return -1;
+    return m & (SPI_CPOL | SPI_CPHA);
 }
 
 int SpiBus::bitsPerWord() const
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (injected_) return bits_;
     if (fd_ < 0) return -1;
+    if (injected_) return bits_;
     std::uint8_t b = 0;
     return ::ioctl(fd_, SPI_IOC_RD_BITS_PER_WORD, &b) >= 0 ? b : -1;
 }
@@ -286,13 +310,22 @@ int SpiBus::bitsPerWord() const
 int SpiBus::speedHz() const
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (injected_) return static_cast<int>(speed_hz_);
     if (fd_ < 0) return -1;
-    std::uint32_t h = 0;
-    if (::ioctl(fd_, SPI_IOC_RD_MAX_SPEED_HZ, &h) < 0) return -1;
+    std::uint32_t h = speed_hz_;
+    if (!injected_ && ::ioctl(fd_, SPI_IOC_RD_MAX_SPEED_HZ, &h) < 0) return -1;
     // uint32 -> int 直接转换在 > INT_MAX Hz 时会变成负数，饱和到 INT_MAX
     return h > static_cast<std::uint32_t>(std::numeric_limits<int>::max())
                ? std::numeric_limits<int>::max() : static_cast<int>(h);
+}
+
+OpResult SpiBus::transferLocked(const std::uint8_t* tx, std::uint8_t* rx,
+                                std::size_t size, std::uint32_t speed_hz)
+{
+    if (injected_)
+        return injectedTransfer(fd_, tx, tx ? size : 0, rx, rx ? size : 0);
+
+    auto tr = detail::spiMessage(tx, rx, size, speed_hz);
+    return detail::checkCount("SPI_IOC_MESSAGE", size, ::ioctl(fd_, SPI_IOC_MESSAGE(1), &tr));
 }
 
 Result::Result<std::vector<std::uint8_t>> SpiBus::transfer(
@@ -300,50 +333,30 @@ Result::Result<std::vector<std::uint8_t>> SpiBus::transfer(
 {
     std::lock_guard<std::mutex> lk(mtx_);
     if (fd_ < 0) return Result::Err(std::string("SPI bus not open"));
-    if (tx.empty()) return Result::Err(std::string("empty transfer"));
+    if (!detail::validSpiLength(tx.size())) return Result::Err(std::string("invalid transfer length"));
     std::vector<std::uint8_t> rx(tx.size());
-
-    if (injected_)
-    {
-        // 注入 fd：把 tx 写出并读回等长数据（CI 用 socketpair 回显）
-        ssize_t n = ::write(fd_, tx.data(), tx.size());
-        if (n < 0 || static_cast<std::size_t>(n) != tx.size())
-            return Result::Err(errnoMsg("injected transfer write failed"));
-        std::size_t got = 0;
-        while (got < rx.size())
-        {
-            n = ::read(fd_, rx.data() + got, rx.size() - got);
-            if (n <= 0) return Result::Err(errnoMsg("injected transfer read failed"));
-            got += static_cast<std::size_t>(n);
-        }
-        return Result::Ok(std::move(rx));
-    }
-
-    struct spi_ioc_transfer tr{};
-    tr.tx_buf = reinterpret_cast<unsigned long>(tx.data());
-    tr.rx_buf = reinterpret_cast<unsigned long>(rx.data());
-    tr.len = static_cast<std::uint32_t>(tx.size());
-    tr.speed_hz = speed_hz ? speed_hz : speed_hz_;
-    tr.bits_per_word = bits_;
-    tr.delay_usecs = 0;
-    tr.cs_change = 0;
-    if (::ioctl(fd_, SPI_IOC_MESSAGE(1), &tr) < 0)
-        return Result::Err(errnoMsg("SPI transfer failed"));
+    auto status = transferLocked(tx.data(), rx.data(), tx.size(), speed_hz);
+    if (status.isErr()) return Result::Err(status.error());
     return Result::Ok(std::move(rx));
 }
 
 OpResult SpiBus::write(const std::vector<std::uint8_t>& tx)
 {
-    auto r = transfer(tx);
-    if (r.isErr()) return Result::Err(r.error());
-    return OpResult();
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (fd_ < 0) return Result::Err(std::string("SPI bus not open"));
+    if (!detail::validSpiLength(tx.size())) return Result::Err(std::string("invalid write length"));
+    return transferLocked(tx.data(), nullptr, tx.size(), 0);
 }
 
 Result::Result<std::vector<std::uint8_t>> SpiBus::read(std::size_t len)
 {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (fd_ < 0) return Result::Err(std::string("SPI bus not open"));
     if (len == 0 || len > 4096) return Result::Err(std::string("invalid read length"));
-    std::vector<std::uint8_t> zeros(len, 0);
-    return transfer(zeros);
+    std::vector<std::uint8_t> rx(len);
+    auto status = transferLocked(nullptr, rx.data(), len, 0);
+    if (status.isErr()) return Result::Err(status.error());
+    return Result::Ok(std::move(rx));
 }
 
 } // namespace Bus

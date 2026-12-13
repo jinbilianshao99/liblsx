@@ -33,12 +33,13 @@
  
  *
  * ### 线程安全 (@thread_safety)
- * IpcServer/IpcClient 内部方法互斥（mtx_），同一实例可多线程调用；多线程并发 receive 会互斥串行。
+ * 同一连接的接收、发送各自串行，可全双工。close 可中断正在等待的 accept/收发；
+ * 超时设置用于后续等待。先 close，再等待所有调用线程退出，最后销毁实例。
  */
 #pragma once
 
 #include <utility>
-#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -50,6 +51,22 @@
 
 namespace LSX_LIB {
 namespace IPC {
+
+namespace detail { struct Socket; }
+
+enum class ReceiveStatus { Data, Timeout, PeerWriteClosed, Error };
+
+struct ReceiveResult {
+    ReceiveStatus status = ReceiveStatus::Error;
+    int bytes = 0; // Data 时有效
+    int error = 0; // Error 时为系统 errno
+};
+
+struct SendResult {
+    std::size_t bytes = 0; // 仅表示本端已交给内核的字节，不表示对端已处理
+    int error = 0;         // 0 表示全部提交；超时为 ETIMEDOUT
+    bool complete() const noexcept { return error == 0; }
+};
 
 /**
  * @class IpcServer
@@ -69,14 +86,18 @@ public:
     /// @brief 在应用管理的目录绑定新路径；已有路径保留并返回失败
     bool create();
 
-    /// @brief 阻塞接受一个客户端连接（受 setReceiveTimeout 影响可超时）
+    /// @brief 已有客户端则立即返回 false 且不影响旧连接；否则等待接入（受超时设置影响）
     bool acceptClient();
 
     /// @brief 向已连接客户端发送数据
     bool send(const std::uint8_t* data, std::size_t size);
+    /// 与 send 相同的超时预算，额外返回累计进度和失败原因。
+    SendResult sendWithProgress(const std::uint8_t* data, std::size_t size);
 
     /// @brief 从已连接客户端接收数据；返回字节数（0=对端关闭/超时，<0=错误）
     int receive(std::uint8_t* buffer, std::size_t size);
+    /// 区分超时与对端结束写入。提供有效缓冲区且 size > 0。
+    ReceiveResult receiveWithStatus(std::uint8_t* buffer, std::size_t size);
 
     /// @brief 关闭客户端连接（不影响继续 accept 下一个）
     void closeClient();
@@ -84,22 +105,22 @@ public:
     /// @brief 关闭监听并清理 socket 文件
     void close();
 
-    /// @brief 设置 accept/receive 超时毫秒（<=0 表示永久阻塞）
+    /// @brief 设置 accept/receive/send 超时毫秒（<=0 表示永久阻塞）
     bool setReceiveTimeout(int timeout_ms);
 
-    bool isListening() const { std::lock_guard<std::mutex> lock(mtx_); return listen_fd_ >= 0; }
-    bool hasClient() const { std::lock_guard<std::mutex> lock(mtx_); return conn_fd_ >= 0; }
+    bool isListening() const { std::lock_guard<std::mutex> lock(mtx_); return bool(listener_); }
+    bool hasClient() const { std::lock_guard<std::mutex> lock(mtx_); return bool(connection_); }
 
 private:
     void closeClientUnlocked();
 
     std::string socket_path_;
-    int listen_fd_ = -1;
-    int conn_fd_ = -1;
+    std::shared_ptr<detail::Socket> listener_;
+    std::shared_ptr<detail::Socket> connection_;
     int timeout_ms_ = -1;               // <0 永久阻塞
     dev_t socket_device_{};
     ino_t socket_inode_{};
-    mutable std::mutex mtx_;            // 保护 fd 与 accept/send/receive
+    mutable std::mutex mtx_;            // 只保护连接状态，不跨阻塞 I/O 持锁
 };
 
 /**
@@ -121,18 +142,22 @@ public:
     bool create();
 
     bool send(const std::uint8_t* data, std::size_t size);
+    /// 与 send 相同的超时预算，额外返回累计进度和失败原因。
+    SendResult sendWithProgress(const std::uint8_t* data, std::size_t size);
     int receive(std::uint8_t* buffer, std::size_t size);
+    /// 区分超时与对端结束写入。提供有效缓冲区且 size > 0。
+    ReceiveResult receiveWithStatus(std::uint8_t* buffer, std::size_t size);
 
     bool setReceiveTimeout(int timeout_ms);
     void close();
 
-    bool isConnected() const { return fd_ >= 0; }
+    bool isConnected() const { std::lock_guard<std::mutex> lock(mtx_); return bool(connection_); }
 
 private:
     std::string socket_path_;
-    int fd_ = -1;
+    std::shared_ptr<detail::Socket> connection_;
     int timeout_ms_ = -1;
-    std::mutex mtx_;
+    mutable std::mutex mtx_;
 };
 
 } // namespace IPC

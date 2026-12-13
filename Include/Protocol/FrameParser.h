@@ -4,10 +4,10 @@
  * @details 提供 LSX_LIB::Protocol 命名空间下的流式帧提取工具：
  *  - FrameParser：可配置的"帧头/帧尾/长度字段/转义/校验"解析器，
  *    逐字节喂入（feed）即可从杂乱字节流中切出完整帧，天然处理粘包/半包。
- *  - 预置常用协议模板：Modbus RTU 风格、定长帧、带长度字段的变长帧。
+ *  - extractFrames：一次性按指定帧头、帧尾提取完整帧。
  *
- * 设计面向嵌入式串口/总线字节流：无动态分配（内部固定环形缓冲）、
- * 状态机驱动、支持帧内转义字节与校验回调。
+ * 构造时分配帧缓冲，配置时可能分配帧头前缀表等。常规逐字节解析复用缓冲；
+ * 回调重入 feed 可能再分配一个缓冲，回调自身和批量提取的分配另计。
  *
  * @author 连思鑫（jinbilianshao）
  * @date 2026-11-11
@@ -60,12 +60,13 @@ enum class CheckResult : std::uint8_t
  * @brief 通用流式帧解析器（帧头帧尾 + 可选长度/转义/校验）
  *
  * 状态机：SEEK_HEADER → IN_FRAME → (ESC) → COMPLETE。
- * 帧头匹配失败时回退一个字节重新匹配，避免"帧头中含部分匹配"被吞掉。
- * 输出帧包含帧头与帧尾（可通过 frameContent() 去掉）。
+ * 帧头匹配失败时保留最长可用前缀重新匹配，避免"帧头中含部分匹配"被吞掉。
+ * 输出帧包含帧头与帧尾（可通过 contentOf() 去掉）。
  */
 class FrameParser
 {
 public:
+    /// 历史建议值，不是硬限制。头、尾和内容合计须能放入 max_frame。
     static constexpr std::size_t kMaxHeader = 8;
     static constexpr std::size_t kMaxEnder = 8;
 
@@ -82,7 +83,8 @@ public:
     void setEscapeByte(std::uint8_t esc) { escape_ = esc; use_escape_ = true; }
     void disableEscape() { use_escape_ = false; }
 
-    /// 帧尾校验回调：入参为"帧头与帧尾之间"的内容（不含头尾）
+    /// 分隔模式传去掉头尾的内容，长度模式传帧头后的全部数据（含长度字段）。
+    /// 校验只读，不重入或修改解析器。异常时拒绝当前帧、清理状态并原样传播。
     void setCheckCallback(CheckCallback cb) { check_cb_ = std::move(cb); }
 
     /// 变长帧：长度字段从帧头之后第 len_offset 字节开始，占 len_bytes 字节（小端），
@@ -98,7 +100,11 @@ public:
         len_bytes_ = len_bytes;
     }
 
+    /// 通过校验即计入 accepted。同步回调可重入 feed/reset；视图仅在回调内有效。
+    /// 成帧回调抛出的异常原样传播；已接受的计数和嵌套输入状态保留。
+    /// 空回调保持兼容（不替换）。请在成帧回调外登记、替换或清空它。
     void onFrame(FrameCallback cb) { if (cb) on_frame_ = std::move(cb); }
+    void clearFrameCallback() { on_frame_ = nullptr; }
 
     // ---- 喂入 ----
 

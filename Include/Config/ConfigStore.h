@@ -33,12 +33,18 @@
  
  *
  * ### 线程安全 (@thread_safety)
- * ConfigStore 内部 shared_mutex 保护；但 bind 绑定的外部变量不在锁内，多线程 set 与直接读变量需自行同步。用户回调在 set 调用者线程锁外执行。
+ * 同一仓库的绑定写入与解绑由写锁串行化；直接访问外部变量仍须自行同步。
+ * 用户回调在写入调用者线程锁外执行，可并发。退出前先结束所有写入与回调。
  */
 #pragma once
 
 #include <utility>
 #include <cstdint>
+#include <cmath>
+#include <cctype>
+#include <limits>
+#include <memory>
+#include <stdexcept>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -61,6 +67,8 @@ struct ChangeEvent
     std::string key;
     std::string old_value;
     std::string new_value;
+    enum class Kind { Added, Updated, Removed };
+    Kind kind = Kind::Updated;
 };
 
 /**
@@ -117,10 +125,8 @@ public:
             return getString(section, key, std::move(default_value));
         else if constexpr (std::is_same_v<T, bool>)
             return getBool(section, key, default_value);
-        else if constexpr (std::is_floating_point_v<T>)
-            return static_cast<T>(getDouble(section, key, static_cast<double>(default_value)));
-        else if constexpr (std::is_integral_v<T>)
-            return static_cast<T>(getInt(section, key, static_cast<std::int64_t>(default_value)));
+        else if constexpr (std::is_floating_point_v<T> || std::is_integral_v<T>)
+            return parseValue<T>(getString(section, key), default_value);
         else
             static_assert(sizeof(T) == 0, "ConfigStore::get<T> unsupported type");
     }
@@ -138,7 +144,7 @@ public:
     {
         if constexpr (std::is_same_v<T, bool>) set(section, key, static_cast<bool>(value));
         else if constexpr (std::is_floating_point_v<T>) set(section, key, static_cast<double>(value));
-        else if constexpr (std::is_integral_v<T>) set(section, key, static_cast<std::int64_t>(value));
+        else if constexpr (std::is_integral_v<T>) set(section, key, std::to_string(value));
         else if constexpr (std::is_convertible_v<T, std::string>) set(section, key, std::string(value));
         else static_assert(sizeof(T) == 0, "ConfigStore::set<T> unsupported type");
     }
@@ -149,6 +155,7 @@ public:
     bool hasSection(const std::string& section) const;
     /// 删除一个键（触发变更回调）
     bool remove(const std::string& section, const std::string& key);
+    /// 静默清空所有键，保留绑定与回调。
     void clear();
     std::size_t size() const;
     /// 全部节名（用于遍历）
@@ -177,10 +184,11 @@ public:
         const auto k = makeKey(section, key);
         if (values_.find(k) == values_.end())
             values_[k] = valueToStringT<T>(default_value);
-        section_of_key_[k] = section;
+        section_of_key_[k] = ensureSection(section);
         *ptr = parseValue<T>(values_[k], default_value);
-        bindings_[k] = [ptr](const std::string& v) { *ptr = parseValue<T>(v, T{}); };
-        ensureSection(section);
+        bindings_[k] = [ptr, default_value](const std::string& v) {
+            *ptr = parseValue<T>(v, default_value);
+        };
     }
 
     /// 解绑某个键（不影响已保存的值）
@@ -195,7 +203,11 @@ public:
 
     /// 注册变更回调，返回可用于取消的句柄 id（0 表示注册失败）
     std::size_t onChange(ChangeCallback cb);
+    /// 不再接受新调用；不等待已通过检查的回调。允许回调自取消。
     void removeOnChange(std::size_t id);
+    /// 调用者必须在所有 ConfigStore 回调之外。成功移除并等在途调用结束返回 true；
+    /// id 无效、已移除，或在回调中调用时返回 false（不做移除）。
+    bool removeOnChangeAndWait(std::size_t id);
 
     // ---- 与 INIReader 互操作 ----
 
@@ -221,7 +233,7 @@ private:
         if constexpr (std::is_same_v<T, std::string>) return v;
         else if constexpr (std::is_same_v<T, bool>) return valueToString(static_cast<bool>(v));
         else if constexpr (std::is_floating_point_v<T>) return valueToString(static_cast<double>(v));
-        else return valueToString(static_cast<std::int64_t>(v));
+        else return std::to_string(v);
     }
 
     template <typename T>
@@ -236,24 +248,62 @@ private:
             if (t == "false" || t == "no" || t == "off" || t == "0") return false;
             return def;
         }
-        else if constexpr (std::is_floating_point_v<T>)
+        else
         {
-            try { return static_cast<T>(std::stod(s)); } catch (...) { return def; }
-        }
-        else if constexpr (std::is_integral_v<T>)
-        {
-            try { return static_cast<T>(std::stoll(s, nullptr, 0)); } catch (...) { return def; }
+            const auto t = trim(s);
+            if (t.empty()) return def;
+            std::size_t n = 0;
+            try
+            {
+                if constexpr (std::is_floating_point_v<T>)
+                {
+                    const auto value = std::stold(t, &n);
+                    if (n != t.size() || !std::isfinite(value) ||
+                        std::abs(value) > (std::numeric_limits<T>::max)()) return def;
+                    const auto converted = static_cast<T>(value);
+                    return converted == 0 && value != 0 ? def : converted;
+                }
+                else
+                {
+                    const std::size_t start = t.front() == '-' || t.front() == '+' ? 1 : 0;
+                    const int base = t.size() >= start + 2 && t[start] == '0' &&
+                        (t[start + 1] == 'x' || t[start + 1] == 'X') ? 16 : 10;
+                    if constexpr (std::is_unsigned_v<T>)
+                    {
+                        if (t.front() == '-') return def;
+                        const auto value = std::stoull(t, &n, base);
+                        if (n != t.size() || value > (std::numeric_limits<T>::max)()) return def;
+                        return static_cast<T>(value);
+                    }
+                    else
+                    {
+                        const auto value = std::stoll(t, &n, base);
+                        if (n != t.size() || value < (std::numeric_limits<T>::lowest)() ||
+                            value > (std::numeric_limits<T>::max)()) return def;
+                        return static_cast<T>(value);
+                    }
+                }
+            }
+            catch (const std::invalid_argument&) { return def; }
+            catch (const std::out_of_range&) { return def; }
         }
     }
 
-    void ensureSection(const std::string& section);
+    const std::string& ensureSection(const std::string& section);
+    struct CallbackSlot;
+    using SlotPtr = std::shared_ptr<CallbackSlot>;
+    using CallbackList = std::vector<SlotPtr>;
+    CallbackList snapshotCallbacks() const; // 已持有写锁
+    SlotPtr retireCallback(std::size_t id);
+    static void notify(const CallbackList& callbacks, const std::vector<ChangeEvent>& events);
 
     mutable std::shared_mutex mtx_;
     std::map<std::string, std::string> values_;       // "section.key" -> 字符串值
     std::map<std::string, std::string> section_of_key_; // key -> section（序列化保序用）
     std::vector<std::string> section_order_;            // 节的原始顺序
     std::map<std::string, std::function<void(const std::string&)>> bindings_;
-    std::map<std::size_t, ChangeCallback> callbacks_;
+    std::map<std::string, std::string> section_names_; // 规范化节名 -> 首次拼写
+    std::map<std::size_t, SlotPtr> callbacks_;
     std::size_t next_cb_id_ = 1;
 };
 

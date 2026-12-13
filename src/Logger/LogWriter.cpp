@@ -1,100 +1,214 @@
 #include "LogWriter.h"
-#include "LogCommon.h" // 主要为了调试时可能用到的 std::cerr
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <atomic>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace LSX_LIB {
 namespace Logger {
 
-// --- ConsoleWriter 实现 ---
 void ConsoleWriter::Write(const std::string& text) {
-    // 可以在此根据日志级别选择 std::cout 或 std::cerr，
-    // 但当前设计中，格式化后的字符串已包含级别信息，直接输出即可。
-    // 为简单起见，全部输出到 std::cout。
-    // std::endl 会刷新缓冲区，对于控制台是可接受的。
     std::cout << text << std::endl;
 }
 
-// --- FileWriter 实现 ---
-FileWriter::FileWriter(const std::string& filepath, int max_lines)
-    : filepath_(filepath), max_lines_(max_lines > 0 ? max_lines : 1) { // 保证 max_lines 至少为1
-    OpenFile(); // 尝试打开或创建文件
-    // 如果需要，可以在这里从现有文件中加载最后 N 行到 line_buffer_
-    // 为了简化，每次程序启动时，如果文件存在，它将被用于追加，
-    // 直到行数达到限制并发生截断/重写。
-    // 或者，如果希望总是从一个干净的 N 行文件开始，可以在 OpenFile 中处理。
-    // 当前的 RotateLogs() 采用的是覆写模式。
+namespace {
+using Lines = std::deque<std::string>;
+
+// Resolve the directory, not the last component: a snapshot must never replace a symlink.
+std::string absolutePath(const std::string& input) {
+    if (input.empty() || input.find('\0') != std::string::npos) return {};
+#ifdef _WIN32
+    std::unique_ptr<char, decltype(&std::free)> full(_fullpath(nullptr, input.c_str(), 0), &std::free);
+    return full ? full.get() : std::string{};
+#else
+    const auto pos = input.find_last_of('/');
+    const auto dir = pos == std::string::npos ? "." : input.substr(0, pos + 1);
+    const auto name = input.substr(pos == std::string::npos ? 0 : pos + 1);
+    if (name.empty() || name == "." || name == "..") return {};
+    std::unique_ptr<char, decltype(&std::free)> full(::realpath(dir.c_str(), nullptr), &std::free);
+    if (!full) return {};
+    std::string path(full.get());
+    if (path.back() != '/') path += '/';
+    return path + name;
+#endif
 }
 
-FileWriter::~FileWriter() {
-    if (file_stream_.is_open()) {
-        file_stream_.flush();
-        file_stream_.close();
-    }
+bool regularOrAbsent(const std::string& path) {
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesA(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    return !(attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+#else
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) return errno == ENOENT;
+    return S_ISREG(st.st_mode);
+#endif
 }
 
-void FileWriter::OpenFile() {
-    // 以输出模式打开文件，如果文件不存在则创建。
-    // 由于 RotateLogs 会截断并重写，这里的初始模式可以是 out 或 app。
-    // 如果是 app，则会追加到现有内容，直到 RotateLogs 被触发。
-    // 如果是 out，则每次启动会清空。
-    // 我们采用每次 Write 时判断并 rotate 的方式，所以初始打开即可。
-    file_stream_.open(filepath_, std::ios::out | std::ios::app); // 追加模式打开，RotateLogs会处理截断
-    if (!file_stream_.is_open()) {
-        std::cerr << "[LIBLSX] Error: Could not open log file: " << filepath_ << std::endl;
-    }
-}
-
-void FileWriter::Write(const std::string& text) {
-    if (!file_stream_.is_open()) {
-        OpenFile();
-        if (!file_stream_.is_open()) {
-            std::cerr << "[LIBLSX] Error: Log file " << filepath_ << " is not open. Cannot write log." << std::endl;
-            return;
+// No unchecked reopen after a rollover. Each file is closed before publishing the snapshot.
+bool writeAndClose(std::FILE* out, const Lines& lines, std::size_t first) {
+    if (!out) return false;
+    bool ok = true;
+    for (std::size_t i = first; i < lines.size(); ++i) {
+        const auto& line = lines[i];
+        if (std::fwrite(line.data(), 1, line.size(), out) != line.size() ||
+            std::fputc('\n', out) == EOF) {
+            ok = false;
+            break;
         }
     }
+    if (std::fflush(out) != 0) ok = false;
+    if (std::fclose(out) != 0) ok = false;
+    return ok;
+}
 
-    line_buffer_.push_back(text);
+bool publish(const std::string& path, const Lines& lines) {
+    if (!regularOrAbsent(path)) return false;
+#ifdef _WIN32
+    static std::atomic<unsigned long> sequence{0};
+    const auto tmp = path + ".tmp." + std::to_string(GetCurrentProcessId()) + "." +
+                     std::to_string(sequence.fetch_add(1));
+    std::FILE* out = std::fopen(tmp.c_str(), "wbx");
+    if (!out) return false;
+    if (writeAndClose(out, lines, 0) &&
+        MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+#else
+    auto tmp = path + ".tmp.XXXXXX";
+    const int fd = ::mkstemp(tmp.data());
+    if (fd < 0) return false;
+    std::FILE* out = ::fdopen(fd, "wb");
+    if (!out) ::close(fd);
+    if (writeAndClose(out, lines, 0) && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
+#endif
+    std::remove(tmp.c_str());
+    return false;
+}
+} // namespace
 
-    // 仅在缓冲区刚超过上限时才重写整个文件（丢弃最旧一行）；
-    // 未超限的行直接追加写入，避免旧实现每写一行都 trunc + 重写全部的 O(n^2) 磁盘 I/O。
-    if (line_buffer_.size() > static_cast<size_t>(max_lines_)) {
-        line_buffer_.pop_front();
-        RotateLogs();
-        return;
+struct FileWriter::State {
+    explicit State(std::string file, std::size_t limit)
+        : path(std::move(file)), capacity(limit) {}
+
+    bool push(std::string line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.emplace_back(std::move(line));
+        if (lines.size() <= capacity) return false;
+        lines.pop_front();
+        return true;
     }
-    file_stream_ << text << '\n';
-    file_stream_.flush();
+
+    bool load() {
+        if (loaded) return true;
+        lines.clear();
+        if (!regularOrAbsent(path)) return false;
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            // Exclusive creation: an existing but unreadable log must not be truncated.
+            std::FILE* fresh = std::fopen(path.c_str(), "wbx");
+            if (!fresh || std::fclose(fresh) != 0) return false;
+        } else {
+            bool rewrite = false;
+            std::string line;
+            while (std::getline(input, line)) {
+                // A final line without LF needs a delimiter before the next append.
+                if (push(std::move(line)) || input.eof()) rewrite = true;
+            }
+            if (input.bad() || !input.eof()) return false;
+            input.close();
+            if (rewrite && !publish(path, lines)) return false;
+        }
+        loaded = true;
+        return true;
+    }
+
+    bool write(const std::string& text) {
+        if (!load()) return false;
+        // On failure (even partial append), reload the physical file before the next write.
+        loaded = false;
+        const auto first = lines.size();
+        bool rotate = false;
+        std::size_t pos = 0;
+        do {
+            const auto end = text.find('\n', pos);
+            if (push(text.substr(pos, end - pos))) rotate = true;
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        } while (pos < text.size());
+        // Batch all physical lines of one call into at most one safe replacement.
+        loaded = rotate ? publish(path, lines)
+                        : regularOrAbsent(path) && writeAndClose(std::fopen(path.c_str(), "ab"), lines, first);
+        return loaded;
+    }
+
+    const std::string path;
+    const std::size_t capacity;
+    std::mutex mutex;
+    Lines lines;
+    bool loaded = false;
+    std::size_t errors = 0;
+};
+
+FileWriter::FileWriter(const std::string& filepath, int max_lines) {
+    const auto path = absolutePath(filepath);
+    if (path.empty()) return;
+    auto key = path;
+#ifdef _WIN32
+    CharLowerBuffA(key.data(), static_cast<DWORD>(key.size()));
+#endif
+    const auto limit = static_cast<std::size_t>(max_lines > 0 ? max_lines : 1);
+    {
+        static std::mutex mutex;
+        static std::map<std::string, std::weak_ptr<State>> registry;
+        std::lock_guard<std::mutex> guard(mutex);
+        for (auto it = registry.begin(); it != registry.end(); ) {
+            if (it->second.expired()) it = registry.erase(it);
+            else ++it;
+        }
+        auto& slot = registry[key];
+        auto active = slot.lock();
+        if (active && active->capacity != limit) return;
+        state_ = active ? std::move(active) : std::make_shared<State>(path, limit);
+        slot = state_;
+    }
+    std::lock_guard<std::mutex> guard(state_->mutex);
+    if (!state_->load()) ++state_->errors;
+}
+
+FileWriter::~FileWriter() = default;
+
+void FileWriter::Write(const std::string& text) {
+    if (!state_) return;
+    std::lock_guard<std::mutex> guard(state_->mutex);
+    if (!state_->write(text)) ++state_->errors;
 }
 
 void FileWriter::Flush() {
-    // 行已在 Write 时即时写入，这里只需刷新缓冲，不再截断重写整个文件。
-    if (file_stream_.is_open()) {
-        file_stream_.flush();
+    // Write already flushes and closes. Synchronize with any in-progress write.
+    if (state_) {
+        std::lock_guard<std::mutex> guard(state_->mutex);
     }
 }
 
-void FileWriter::RotateLogs() {
-    if (!file_stream_.is_open() && !filepath_.empty()) {
-        // 如果流未打开但文件路径有效，尝试打开它
-        // 这通常不应发生，因为 Write 会检查并尝试打开
-        file_stream_.open(filepath_, std::ios::out | std::ios::trunc);
-    } else if (file_stream_.is_open()) {
-        // 文件已打开，关闭并以截断模式重新打开以覆写
-        file_stream_.close();
-        file_stream_.open(filepath_, std::ios::out | std::ios::trunc);
-    }
-    
-    if (!file_stream_.is_open()) {
-        std::cerr << "[LIBLSX] Error: Could not open log file for rotation: " << filepath_ << std::endl;
-        return;
-    }
-
-    for (const auto& line : line_buffer_) {
-        file_stream_ << line << '\n'; // 使用 '\n' 而非 std::endl 以避免不必要的刷新
-    }
-    file_stream_.flush(); // 在写入所有缓冲行后手动刷新
-    // 轮转结束后切回追加模式，后续 Write 直接追加而不会覆写已有行
-    file_stream_.close();
-    file_stream_.open(filepath_, std::ios::out | std::ios::app);
+std::size_t FileWriter::ErrorCount() const {
+    if (!state_) return 1; // Invalid path or incompatible limit on a shared destination.
+    std::lock_guard<std::mutex> guard(state_->mutex);
+    return state_->errors;
 }
 
 } // namespace Logger

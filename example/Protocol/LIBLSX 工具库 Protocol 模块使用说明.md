@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_protocol lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_protocol|verify_example_protocol)$')
+(cd build/examples && ctest --output-on-failure -R '^example_protocol$')
+./build/examples/x86/bin/lsx_tests test_protocol.cpp
 ```
 
 [可运行源码](../../examples/example_protocol.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -27,7 +28,7 @@ cmake --build build/examples --target example_protocol lsx_tests
 
 Protocol 提供通用**流式帧解析**：从串口/总线收到的杂乱字节流中，按"帧头 + 帧尾"或"帧头 + 长度字段"切出完整帧，天然处理粘包与半包。
 
-命名空间：LSX_LIB::Protocol。header + 单个 .cpp，构造时按最大帧长分配内部缓冲，解析时在此缓冲中累积帧。
+命名空间：LSX_LIB::Protocol。header + 单个 .cpp，构造时按最大帧长分配内部缓冲，配置帧头还会分配前缀表。普通解析复用帧缓冲，批量提取、回调自身及嵌套输入可能另行分配。
 
 | 组件 | 用途 |
 |------|------|
@@ -71,16 +72,20 @@ for (auto b : recv_bytes) parser.feed(b);
 | 超长帧 | 丢弃、重置、rejected+1 |
 | 校验失败 | 丢弃、rejected+1 |
 
-回调在 feed() 调用者线程同步执行、**锁外分发**——回调里可安全再次 feed/reset。
+回调在 `feed()` 的调用线程同步执行，同一实例不能由多个线程同时操作。
+
+- **成帧回调**：分发前已计入 `framesAccepted()` 并重置当前帧。回调中可以再次 `feed/reset`，嵌套输入先于外层剩余字节处理，半帧会保留；当前帧的指针在本次回调返回前有效。每层嵌套输入可能新分配一个最大帧缓冲，嵌入式系统应限制递归深度。更换或清空回调请在成帧回调退出后进行。
+- **校验回调**：只读取传来的字节，不要再次调用同一解析器的 `feed/reset` 或修改配置。分隔符模式下内容长度可能为 0；长度字段模式传入帧头之后的全部数据，包含长度字段。
+- **异常处理**：校验抛异常会丢弃候选帧并增加拒绝计数；成帧回调抛异常不撤销已接受的计数，也不会回滚嵌套输入。两者的异常都传播给调用方，批量 `feed` 不会自动继续。需要精确跟踪未处理部分时逐字节提交。
 
 ## API 参考
 
 | 方法 | 说明 |
 |------|------|
-| setHeader / setEnder | 帧头帧尾（最多 8 字节） |
+| setHeader / setEnder | 帧头、帧尾各建议不超过 8 字节，并非硬限制；解码后的整帧必须放得进构造时指定的缓冲 |
 | setEscapeByte / disableEscape | 转义配置 |
 | setLengthField(offset, bytes) | 长度字段模式 |
-| setCheckCallback / onFrame | 校验与成帧回调 |
+| setCheckCallback / onFrame | 校验与成帧回调；`setCheckCallback({})` 清空校验，`clearFrameCallback()` 清空成帧回调，`onFrame({})` 不替换原回调 |
 | feed(byte) / feed(data, len) | 喂入字节流 |
 | reset / pending / framesAccepted / framesRejected | 状态与统计 |
 | static contentOf(...) | 去掉头尾取内容区间 |
@@ -90,14 +95,27 @@ for (auto b : recv_bytes) parser.feed(b);
 ## 与 Serialize / Checksum 组合
 
 ```cpp
-parser.setCheckCallback([](const std::uint8_t* d, std::size_t n) {
-    return Checksum::xor8(d, n - 1) == d[n - 1];
-});
-parser.onFrame([](const std::uint8_t* f, std::size_t n) {
-    const std::uint8_t* body; std::size_t len;
-    FrameParser::contentOf(f, n, 2, 2, &body, &len);
-    Serialize::BinaryReader r(body, len);
-});
+#include "Protocol/FrameParser.h"
+#include "Checksum/Checksum.h"
+#include "Serialize/Serialize.h"
+
+// 示例：帧头 AA 55 + 2 字节小端采样值 + 1 字节异或校验 + 帧尾 0D 0A。
+void configure(LSX_LIB::Protocol::FrameParser& parser) {
+    parser.setHeader({0xAA, 0x55});
+    parser.setEnder({0x0D, 0x0A});
+    parser.setCheckCallback([](const std::uint8_t* d, std::size_t n) {
+        return n >= 1 && LSX_LIB::Checksum::xor8(d, n - 1) == d[n - 1];
+    });
+    parser.onFrame([](const std::uint8_t* f, std::size_t n) {
+        const std::uint8_t* body; std::size_t len;
+        if (!LSX_LIB::Protocol::FrameParser::contentOf(f, n, 2, 2, &body, &len)
+            || len != 3) return;
+        LSX_LIB::Serialize::BinaryReader r(body, len - 1);  // 不含校验字节
+        const auto sample = r.readU16();
+        if (r.fail() || r.remaining() != 0) return;
+        (void)sample;  // 在这里提交给业务层
+    });
+}
 ```
 
 ## 常见错误用法与规避

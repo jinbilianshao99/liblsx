@@ -6,185 +6,300 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
-#include "miniz.h"   // vendor miniz 3.1.2
+#include "miniz.h"
 
 namespace LSX_LIB {
 namespace Compress {
 
 namespace
 {
-constexpr std::size_t kMaxInflate = 64u * 1024u * 1024u;
+using Bytes = std::vector<std::uint8_t>;
+constexpr auto maxInput = std::numeric_limits<unsigned int>::max();
 
-int toMZLevel(Level l)
+void trimExcess(Bytes& bytes)
 {
-    return std::clamp(static_cast<int>(l), 0, 10);
+    // 显著压缩且要保留较大缓冲时才复制，避免每个短消息都重新分配。
+    if (bytes.capacity() >= 4096 && bytes.size() < bytes.capacity() / 4)
+        Bytes(bytes).swap(bytes);
+}
+
+CodecResult pack(const std::uint8_t* data, std::size_t len, Level level, Format format)
+{
+    if (len > maxInput) return {Status::LimitExceeded, {}};
+    if (!data && len) return {Status::InvalidData, {}};
+    const std::uint8_t empty = 0;
+    if (!len) data = &empty; // miniz 即使输入长为 0 也会推进指针。
+    const bool gzip = format == Format::Gzip;
+    const auto bound = mz_compressBound(static_cast<mz_ulong>(len));
+    const std::size_t overhead = gzip ? 18 : 0;
+    if (bound < len || bound > maxInput || bound > Bytes{}.max_size() - overhead)
+        return {Status::LimitExceeded, {}};
+    Bytes out(static_cast<std::size_t>(bound) + overhead);
+    mz_stream stream{};
+    const int window = format == Format::Zlib ? MZ_DEFAULT_WINDOW_BITS : -MZ_DEFAULT_WINDOW_BITS;
+    if (mz_deflateInit2(&stream, std::clamp(static_cast<int>(level), 0, 10),
+                        MZ_DEFLATED, window, 9, MZ_DEFAULT_STRATEGY) != MZ_OK)
+        return {Status::CodecError, {}};
+    stream.next_in = data;
+    stream.avail_in = static_cast<unsigned int>(len);
+    stream.next_out = out.data() + (gzip ? 10 : 0);
+    stream.avail_out = static_cast<unsigned int>(bound);
+    const int rc = mz_deflate(&stream, MZ_FINISH);
+    mz_deflateEnd(&stream);
+    if (rc != MZ_STREAM_END || stream.avail_in != 0) return {Status::CodecError, {}};
+    out.resize(stream.total_out + overhead);
+    if (gzip)
+    {
+        // 10 字节固定头（mtime=0，OS=Unix），尾部按小端写 CRC32、ISIZE。
+        out[0] = 0x1f; out[1] = 0x8b; out[2] = 8; out[9] = 3;
+        const auto crc = crc32(data, len);
+        auto* tail = out.data() + out.size() - 8;
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            tail[i] = static_cast<std::uint8_t>(crc >> (8 * i));
+            tail[i + 4] = static_cast<std::uint8_t>(len >> (8 * i));
+        }
+    }
+    trimExcess(out);
+    return {Status::Ok, std::move(out)};
+}
+
+// 每次只处理一个流。pos 指向下一个未消费的输入，used 是跨成员累计的有效输出。
+Status unpackStream(const std::uint8_t* data, std::size_t len, std::size_t& pos, int window,
+                    Bytes& out, std::size_t& used, std::size_t limit)
+{
+    mz_stream stream{};
+    if (mz_inflateInit2(&stream, window) != MZ_OK) return Status::CodecError;
+    struct End { mz_stream& stream; ~End() { mz_inflateEnd(&stream); } } end{stream};
+    stream.next_in = data + pos;
+    stream.avail_in = static_cast<unsigned int>(len - pos);
+    for (;;)
+    {
+        if (used == out.size() && used < limit)
+            out.resize(std::min(limit, std::max<std::size_t>(1024, used * 2)));
+        // 达到上限后仍需允许结束标记或后续空成员，但不再向结果写入。
+        std::uint8_t probe = 0;
+        stream.next_out = used < limit ? out.data() + used : &probe;
+        const auto room = used < limit ? static_cast<unsigned int>(out.size() - used) : 1u;
+        stream.avail_out = room;
+        const auto before = stream.avail_in;
+        const auto rc = mz_inflate(&stream, MZ_NO_FLUSH);
+        const auto produced = room - stream.avail_out;
+        if (produced > limit - used) return Status::LimitExceeded;
+        used += produced;
+        if (rc == MZ_STREAM_END)
+        {
+            pos = len - stream.avail_in;
+            return Status::Ok;
+        }
+        if ((rc != MZ_OK && rc != MZ_BUF_ERROR) || (!produced && before == stream.avail_in))
+            return Status::InvalidData;
+    }
+}
+
+std::uint32_t readLE(const std::uint8_t* p, unsigned n)
+{
+    std::uint32_t result = 0;
+    for (unsigned i = 0; i < n; ++i) result |= static_cast<std::uint32_t>(p[i]) << (8 * i);
+    return result;
+}
+
+bool readGzipHeader(const std::uint8_t* data, std::size_t len, std::size_t& pos)
+{
+    const auto start = pos;
+    if (len - pos < 10 || data[pos] != 0x1f || data[pos + 1] != 0x8b || data[pos + 2] != 8)
+        return false;
+    const auto flags = data[pos + 3];
+    if (flags & 0xe0) return false;
+    pos += 10;
+    if (flags & 0x04) // FEXTRA
+    {
+        if (len - pos < 2) return false;
+        const auto extra = readLE(data + pos, 2);
+        pos += 2;
+        if (extra > len - pos) return false;
+        pos += extra;
+    }
+    for (unsigned flag : {0x08u, 0x10u}) // FNAME / FCOMMENT
+    {
+        if (!(flags & flag)) continue;
+        while (pos < len && data[pos] != 0) ++pos;
+        if (pos == len) return false;
+        ++pos;
+    }
+    if (flags & 0x02) // FHCRC 取头部 CRC32 的低 16 位。
+    {
+        if (len - pos < 2 || (crc32(data + start, pos - start) & 0xffffu) != readLE(data + pos, 2))
+            return false;
+        pos += 2;
+    }
+    return len - pos > 8;
+}
+
+CodecResult unpack(const std::uint8_t* data, std::size_t len, Format format,
+                   std::size_t limit, std::size_t hint = 0)
+{
+    if (!data || len == 0) return {Status::InvalidData, {}};
+    if (len > maxInput || hint > limit) return {Status::LimitExceeded, {}};
+    const auto initial = std::min(len, limit / 4) * 4;
+    Bytes out(hint ? hint : std::min(limit, std::max<std::size_t>(1024, initial)));
+    std::size_t pos = 0, used = 0;
+    const int window = format == Format::Zlib ? MZ_DEFAULT_WINDOW_BITS : -MZ_DEFAULT_WINDOW_BITS;
+    const bool gzip = format == Format::Gzip;
+    do
+    {
+        if (gzip && !readGzipHeader(data, len, pos)) return {Status::InvalidData, {}};
+        const auto start = used;
+        const auto status = unpackStream(data, len, pos, window, out, used, limit);
+        if (status != Status::Ok) return {status, {}};
+        if (!gzip) break;
+        if (len - pos < 8 || readLE(data + pos + 4, 4) != used - start)
+            return {Status::InvalidData, {}};
+        const auto crc = used == start ? 0u : crc32(out.data() + start, used - start);
+        if (readLE(data + pos, 4) != crc) return {Status::InvalidData, {}};
+        pos += 8;
+    } while (pos < len);
+    if (pos != len) return {Status::InvalidData, {}};
+    out.resize(used);
+    trimExcess(out);
+    return {Status::Ok, std::move(out)};
+}
+
+BufferResult rle(const std::uint8_t* data, std::size_t len, std::uint8_t* out,
+                 std::size_t capacity, bool encodeMode) noexcept
+{
+    if ((!data && len) || (!encodeMode && len % 2)) return {Status::InvalidData, 0};
+    std::size_t written = 0;
+    for (std::size_t i = 0; i < len;)
+    {
+        const auto value = data[i];
+        if (encodeMode)
+        {
+            if (capacity - written < 2) return {Status::BufferTooSmall, 0};
+            std::size_t run = 1;
+            while (run < 255 && run < len - i && data[i + run] == value) ++run;
+            if (out)
+            {
+                out[written] = value;
+                out[written + 1] = static_cast<std::uint8_t>(run);
+            }
+            written += 2;
+            i += run;
+        }
+        else
+        {
+            const auto run = data[i + 1];
+            if (!run) return {Status::InvalidData, 0};
+            if (run > MaxPlainSize - written) return {Status::LimitExceeded, 0};
+            if (run > capacity - written) return {Status::BufferTooSmall, 0};
+            if (out) std::fill_n(out + written, run, value);
+            written += run;
+            i += 2;
+        }
+    }
+    return {Status::Ok, written};
+}
+
+CodecResult rleVector(const std::uint8_t* data, std::size_t len, bool encodeMode, std::size_t limit)
+{
+    // 先确定准确大小，再一次性申请输出；不按原文预留大量未用空间。
+    auto size = rle(data, len, nullptr, limit, encodeMode);
+    if (!size.ok())
+        return {size.status == Status::BufferTooSmall ? Status::LimitExceeded : size.status, {}};
+    Bytes out(size.written);
+    const auto result = rle(data, len, out.data(), out.size(), encodeMode);
+    if (!result.ok()) return {result.status, {}};
+    return {Status::Ok, std::move(out)};
 }
 } // namespace
 
-std::vector<std::uint8_t> deflate(const std::uint8_t* data, std::size_t len, Level level)
+BufferResult rleEncodeTo(const std::uint8_t* data, std::size_t len, std::uint8_t* out,
+                         std::size_t capacity) noexcept
 {
-    if (!data || len == 0 || len > std::numeric_limits<unsigned int>::max()) return {};
-    mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(len));
-    if (bound < len || bound > std::numeric_limits<unsigned int>::max()) return {};
-    std::vector<std::uint8_t> out(static_cast<std::size_t>(bound));
-    mz_ulong out_len = static_cast<mz_ulong>(out.size());
-    int rc = mz_compress2(out.data(), &out_len, data, static_cast<mz_ulong>(len),
-                          toMZLevel(level));
-    // mz_compress2 输出 zlib 流（RFC1950）；这里要的是原始 DEFLATE（RFC1951），
-    // 去掉 2 字节头与 4 字节 Adler-32 尾
-    if (rc != MZ_OK || out_len < 6) return {};
-    out.erase(out.begin(), out.begin() + 2);
-    out.resize(static_cast<std::size_t>(out_len) - 6);
-    return out;
+    if (!out && capacity) return {Status::InvalidData, 0};
+    return rle(data, len, out, capacity, true);
 }
 
-static std::vector<std::uint8_t> decompress(const std::uint8_t* data, std::size_t len,
-                                            std::size_t hint, int window_bits)
+BufferResult rleDecodeTo(const std::uint8_t* data, std::size_t len, std::uint8_t* out,
+                         std::size_t capacity) noexcept
 {
-    if (!data || !len || len > std::numeric_limits<unsigned int>::max() ||
-        hint > kMaxInflate) return {};
-    const auto initial = std::min(len, kMaxInflate / 4) * 4;
-    std::vector<std::uint8_t> out(hint ? hint : std::max<std::size_t>(initial, 1024));
-    mz_stream stream{};
-    if (mz_inflateInit2(&stream, window_bits) != MZ_OK) return {};
-    struct End { mz_stream& stream; ~End() { mz_inflateEnd(&stream); } } end{stream};
-    stream.next_in = data;
-    stream.avail_in = static_cast<unsigned int>(len);
-    for (;;)
+    if (!out && capacity) return {Status::InvalidData, 0};
+    return rle(data, len, out, capacity, false);
+}
+
+CodecResult encode(Format format, const Bytes& data, std::size_t maxPlain, Level level)
+{
+    if (data.size() > std::min(maxPlain, MaxPlainSize)) return {Status::LimitExceeded, {}};
+    switch (format)
     {
-        const auto used = static_cast<std::size_t>(stream.total_out);
-        stream.next_out = out.data() + used;
-        stream.avail_out = static_cast<unsigned int>(out.size() - used);
-        const auto input_before = stream.avail_in;
-        const int result = mz_inflate(&stream, MZ_NO_FLUSH);
-        if (result == MZ_STREAM_END)
-        {
-            out.resize(stream.total_out);
-            return out;
-        }
-        if (result != MZ_OK && result != MZ_BUF_ERROR) return {};
-        if (stream.avail_out == 0)
-        {
-            if (out.size() == kMaxInflate) return {};
-            out.resize(std::min(out.size() * 2, kMaxInflate));
-        }
-        else if (stream.avail_in == input_before && stream.total_out == used)
-            return {};
+    case Format::RawDeflate:
+    case Format::Gzip:
+    case Format::Zlib:
+        return pack(data.data(), data.size(), level, format);
+    case Format::Rle:
+        return rleVector(data.data(), data.size(), true, Bytes{}.max_size());
     }
+    return {Status::InvalidData, {}};
 }
 
-std::vector<std::uint8_t> inflate(const std::uint8_t* data, std::size_t len, std::size_t expected_size)
+CodecResult decode(Format format, const Bytes& data, std::size_t maxPlain)
 {
-    return decompress(data, len, expected_size, -MZ_DEFAULT_WINDOW_BITS);
-}
-
-std::vector<std::uint8_t> zlibCompress(const std::vector<std::uint8_t>& data, Level level)
-{
-    if (data.empty() || data.size() > std::numeric_limits<unsigned int>::max()) return {};
-    mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(data.size()));
-    if (bound < data.size() || bound > std::numeric_limits<unsigned int>::max()) return {};
-    std::vector<std::uint8_t> out(static_cast<std::size_t>(bound));
-    mz_ulong out_len = static_cast<mz_ulong>(out.size());
-    if (mz_compress2(out.data(), &out_len, data.data(),
-                     static_cast<mz_ulong>(data.size()), toMZLevel(level)) != MZ_OK)
-        return {};
-    out.resize(static_cast<std::size_t>(out_len));
-    return out;
-}
-
-std::vector<std::uint8_t> zlibDecompress(const std::vector<std::uint8_t>& data)
-{
-    return decompress(data.data(), data.size(), 0, MZ_DEFAULT_WINDOW_BITS);
-}
-
-std::vector<std::uint8_t> gzipCompress(const std::vector<std::uint8_t>& data, Level level)
-{
-    // gzip = 10 字节头 + 原始 DEFLATE + CRC32(4) + ISIZE(4)
-    auto body = deflate(data.data(), data.size(), level);
-    if (body.empty()) return {};
-    std::vector<std::uint8_t> out;
-    out.reserve(10 + body.size() + 8);
-    const std::uint8_t hdr[10] = {0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3};  // mtime=0, OS=Unix
-    out.insert(out.end(), hdr, hdr + 10);
-    out.insert(out.end(), body.begin(), body.end());
-    std::uint32_t crc = crc32(data.data(), data.size());
-    std::uint32_t isize = static_cast<std::uint32_t>(data.size() & 0xFFFFFFFFu);
-    for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>(crc >> (i*8)));
-    for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>(isize >> (i*8)));
-    return out;
-}
-
-std::vector<std::uint8_t> gzipDecompress(const std::vector<std::uint8_t>& data)
-{
-    if (data.size() < 18) return {};
-    if (data[0] != 0x1F || data[1] != 0x8B || data[2] != 8) return {};
-    const std::uint8_t flg = data[3];
-    // 按 RFC 1952 跳过全部可选头字段（FEXTRA / FNAME / FCOMMENT / FHCRC），
-    // 否则带文件名的标准 gzip（gzip 命令默认带 FNAME）会解压错位或失败。
-    std::size_t hdr = 10;
-    if (flg & 0x04)  // FEXTRA: 2 字节长度 + 变长数据
+    const auto limit = std::min(maxPlain, MaxPlainSize);
+    switch (format)
     {
-        if (hdr + 2 > data.size()) return {};
-        std::size_t xlen = static_cast<std::size_t>(data[hdr]) |
-                           (static_cast<std::size_t>(data[hdr + 1]) << 8);
-        hdr += 2 + xlen;
+    case Format::RawDeflate:
+    case Format::Gzip:
+    case Format::Zlib:
+        return unpack(data.data(), data.size(), format, limit);
+    case Format::Rle:
+        return rleVector(data.data(), data.size(), false, limit);
     }
-    if (flg & 0x08)  // FNAME: 以 0 结尾的字符串
-    {
-        while (hdr < data.size() && data[hdr] != 0) ++hdr;
-        ++hdr;
-    }
-    if (flg & 0x10)  // FCOMMENT: 以 0 结尾的字符串
-    {
-        while (hdr < data.size() && data[hdr] != 0) ++hdr;
-        ++hdr;
-    }
-    if (flg & 0x02) hdr += 2;  // FHCRC: 2 字节头 CRC
-    if (hdr + 8 > data.size()) return {};  // 至少留出 8 字节尾部
-    auto body = inflate(data.data() + hdr, data.size() - hdr - 8);
-    if (body.empty()) return {};
-    // 尾部 CRC32 与 ISIZE 校验
-    std::uint32_t crc = 0, isize = 0;
-    const auto* tail = data.data() + data.size() - 8;
-    for (int i = 0; i < 4; ++i) crc |= static_cast<std::uint32_t>(tail[i]) << (i*8);
-    for (int i = 0; i < 4; ++i) isize |= static_cast<std::uint32_t>(tail[4+i]) << (i*8);
-    if (crc32(body.data(), body.size()) != crc) return {};
-    if (static_cast<std::uint32_t>(body.size()) != isize) return {};
-    return body;
+    return {Status::InvalidData, {}};
 }
 
-std::vector<std::uint8_t> rleEncode(const std::uint8_t* data, std::size_t len)
+Bytes deflate(const std::uint8_t* data, std::size_t len, Level level)
 {
-    std::vector<std::uint8_t> out;
-    if (len == 0) return out;
-    out.reserve(len);
-    std::size_t i = 0;
-    while (i < len)
-    {
-        std::uint8_t v = data[i];
-        std::size_t run = 1;
-        while (i + run < len && data[i + run] == v && run < 255) ++run;
-        out.push_back(v);
-        out.push_back(static_cast<std::uint8_t>(run));
-        i += run;
-    }
-    return out;
+    if (!len) return {};
+    return pack(data, len, level, Format::RawDeflate).data;
 }
 
-std::vector<std::uint8_t> rleDecode(const std::uint8_t* data, std::size_t len)
+Bytes inflate(const std::uint8_t* data, std::size_t len, std::size_t expected_size)
 {
-    if (len % 2 != 0) return {};
-    std::vector<std::uint8_t> out;
-    for (std::size_t i = 0; i < len; i += 2)
-    {
-        if (data[i+1] == 0) return {};   // count=0 非法
-        // 恶意输入（每对 count=255）可致 127.5 倍内存放大且无上限，
-        // 用与 inflate 一致的 kMaxInflate 上限约束输出，超出即判失败。
-        if (static_cast<std::size_t>(data[i+1]) > kMaxInflate - out.size()) return {};
-        out.insert(out.end(), data[i+1], data[i]);
-    }
-    return out;
+    return unpack(data, len, Format::RawDeflate, MaxPlainSize, expected_size).data;
+}
+
+Bytes zlibCompress(const Bytes& data, Level level)
+{
+    if (data.empty()) return {};
+    return pack(data.data(), data.size(), level, Format::Zlib).data;
+}
+
+Bytes zlibDecompress(const Bytes& data)
+{
+    return decode(Format::Zlib, data).data;
+}
+
+Bytes gzipCompress(const Bytes& data, Level level)
+{
+    if (data.empty()) return {};
+    return pack(data.data(), data.size(), level, Format::Gzip).data;
+}
+
+Bytes gzipDecompress(const Bytes& data)
+{
+    return decode(Format::Gzip, data).data;
+}
+
+Bytes rleEncode(const std::uint8_t* data, std::size_t len)
+{
+    return rleVector(data, len, true, Bytes{}.max_size()).data;
+}
+
+Bytes rleDecode(const std::uint8_t* data, std::size_t len)
+{
+    return rleVector(data, len, false, MaxPlainSize).data;
 }
 
 std::uint32_t crc32(const std::uint8_t* data, std::size_t len)

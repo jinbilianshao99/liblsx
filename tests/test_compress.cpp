@@ -4,6 +4,7 @@
  */
 #include "test_framework.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -127,4 +128,86 @@ LSX_TEST(Compress, Adler32StandardVector) {
     std::string s = "Wikipedia";
     LSX_EXPECT_EQ(adler32(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()),
                   std::uint32_t(0x11E60398u));
+}
+
+LSX_TEST(Compress, IndependentStreamsAndGzipOptionalHeader) {
+    // Python zlib 对 "abc" 的独立编码；gzip 头含 EXTRA、文件名、注释、头 CRC。
+    // 整个 gzip 向量可用 zlib.decompress(bytes, 31) 复核，不依赖被测编码器。
+    const std::vector<std::uint8_t> expected = {'a', 'b', 'c'};
+    const std::vector<std::uint8_t> zlib = {
+        0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27
+    };
+    std::vector<std::uint8_t> gzip = {
+        0x1f, 0x8b, 0x08, 0x1e, 0, 0, 0, 0, 0, 3,
+        5, 0, 'l', 's', 1, 0, 0, 'x', 0, 'o', 'k', 0, 0x28, 0x9b,
+        0x4b, 0x4c, 0x4a, 0x06, 0x00, 0xc2, 0x41, 0x24, 0x35, 3, 0, 0, 0
+    };
+    LSX_EXPECT_EQ(inflate(zlib.data() + 2, zlib.size() - 6, 1), expected);
+    LSX_EXPECT_EQ(zlibDecompress(zlib), expected);
+    LSX_EXPECT_EQ(gzipDecompress(gzip), expected);
+    gzip[gzip.size() - 4] = 4; // 尾部 ISIZE 必须等于实际长度。
+    LSX_EXPECT_TRUE(gzipDecompress(gzip).empty());
+}
+
+LSX_TEST(Compress, AllLevelsOnBinaryInput) {
+    std::vector<std::uint8_t> input(1024);
+    for (std::size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<std::uint8_t>(i);
+    for (auto level : {Level::NoCompression, Level::Fastest, Level::Default, Level::Best}) {
+        const auto packed = deflate(input.data(), input.size(), level);
+        LSX_EXPECT_EQ(inflate(packed, input.size()), input);
+        LSX_EXPECT_EQ(zlibDecompress(zlibCompress(input, level)), input);
+        LSX_EXPECT_EQ(gzipDecompress(gzipCompress(input, level)), input);
+    }
+    LSX_EXPECT_EQ(rleDecode(rleEncode(input.data(), input.size())), input);
+}
+
+LSX_TEST(Compress, GzipMembersSharePlainBudget) {
+    const std::vector<std::uint8_t> a{'a','p','p','l','e'}, b{'p','e','a','c','h'};
+    std::vector<std::uint8_t> file, expected;
+    const std::vector<std::uint8_t> empty;
+    for (const auto& part : {empty, a, a, empty, b, empty}) {
+        auto member = encode(Format::Gzip, part);
+        LSX_EXPECT_TRUE(member.ok() && !member.data.empty());
+        file.insert(file.end(), member.data.begin(), member.data.end());
+        expected.insert(expected.end(), part.begin(), part.end());
+    }
+    const auto full = decode(Format::Gzip, file, expected.size());
+    LSX_EXPECT_TRUE(full.ok());
+    LSX_EXPECT_EQ(full.data, expected);
+    LSX_EXPECT_EQ(gzipDecompress(file), expected);
+    const auto limited = decode(Format::Gzip, file, expected.size() - 1);
+    LSX_EXPECT_EQ(limited.status, Status::LimitExceeded);
+    LSX_EXPECT_TRUE(limited.data.empty());
+}
+
+LSX_TEST(Compress, CheckedEmptyAndPlainLimits) {
+    for (auto format : {Format::RawDeflate, Format::Zlib, Format::Gzip, Format::Rle}) {
+        const auto packed = encode(format, {}, 0);
+        LSX_EXPECT_TRUE(packed.ok());
+        const auto decoded = decode(format, packed.data, 0);
+        LSX_EXPECT_TRUE(decoded.ok() && decoded.data.empty());
+        const auto input = textData(4096);
+        LSX_EXPECT_EQ(encode(format, input, 4095).status, Status::LimitExceeded);
+        const auto encoded = encode(format, input, 4096);
+        LSX_EXPECT_TRUE(encoded.ok());
+        LSX_EXPECT_EQ(decode(format, encoded.data, 4095).status, Status::LimitExceeded);
+        for (auto limit : {4096u, 4097u}) {
+            const auto out = decode(format, encoded.data, limit);
+            LSX_EXPECT_TRUE(out.ok() && out.data == input);
+        }
+    }
+}
+
+LSX_TEST(Compress, RleCallerBuffers) {
+    const std::uint8_t input[]{1,1,1,2,2};
+    std::uint8_t packed[4], plain[5];
+    const auto result = rleEncodeTo(input, sizeof(input), packed, sizeof(packed));
+    LSX_EXPECT_TRUE(result.ok() && result.written == sizeof(packed));
+    const auto back = rleDecodeTo(packed, result.written, plain, sizeof(plain));
+    LSX_EXPECT_TRUE(back.ok() && back.written == sizeof(input));
+    LSX_EXPECT_TRUE(std::equal(input, input + sizeof(input), plain));
+    LSX_EXPECT_EQ(rleDecodeTo(packed, sizeof(packed), plain, 4).status, Status::BufferTooSmall);
+    LSX_EXPECT_EQ(rleEncodeTo(input, sizeof(input), packed, 3).status, Status::BufferTooSmall);
+    LSX_EXPECT_TRUE(rleEncodeTo(nullptr, 0, nullptr, 0).ok());
 }

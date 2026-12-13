@@ -46,10 +46,45 @@ LSX_TEST(Result, MapTransformsValue) {
 }
 
 LSX_TEST(Result, MapSkippedOnErr) {
+    int calls = 0;
     auto r = Result::Result<int>(Result::Err(std::string("skip me")))
-                 .map([](int v) { return v * 2; });
+                 .map([&](int v) { ++calls; return v * 2; });
+    LSX_EXPECT_EQ(calls, 0);
     LSX_EXPECT_TRUE(r.isErr());
     LSX_EXPECT_EQ(r.error(), std::string("skip me"));
+}
+
+LSX_TEST(Result, IdenticalValueAndErrorTypes) {
+    using Text = Result::Result<std::string>;
+    Text item = Result::Ok(std::string("value"));
+    const Text original = item;
+    item.value().append("!");
+    LSX_EXPECT_EQ(item.valueOr("fallback"), "value!");
+    LSX_EXPECT_EQ(original.value(), "value");
+    const Text failure = Result::Err(std::string("value"));
+    item = failure;
+    LSX_EXPECT_TRUE(item.isErr() && !item.isOk());
+    LSX_EXPECT_EQ(item.error(), "value");
+    LSX_EXPECT_EQ(item.valueOr("fallback"), "fallback");
+    const auto length = [](const std::string& text) { return text.size(); };
+    const auto mapped = original.map(length);
+    const auto skipped = item.map(length);
+    LSX_EXPECT_TRUE(mapped.isOk() && mapped.value() == 5u);
+    LSX_EXPECT_TRUE(skipped.isErr() && skipped.error() == "value");
+    item = Result::Result<int>(Result::Ok(42)).map([](int v) { return std::to_string(v); });
+    LSX_EXPECT_TRUE(item.isOk() && item.value() == "42");
+}
+
+LSX_TEST(Result, CustomErrorAndMoveOnlyValue) {
+    enum class Error { NotFound };
+    using Item = Result::Result<std::unique_ptr<int>, Error>;
+    Item source = Result::Ok(std::make_unique<int>(42));
+    Item dest = Result::Err(Error::NotFound);
+    LSX_EXPECT_TRUE(dest.isErr() && dest.error() == Error::NotFound);
+    dest = std::move(source);
+    LSX_EXPECT_TRUE(dest.isOk() && dest.value() && *dest.value() == 42);
+    const Result::Result<void, Error> failed = Result::Err(Error::NotFound);
+    LSX_EXPECT_TRUE(failed.isErr() && failed.error() == Error::NotFound);
 }
 
 LSX_TEST(Result, VoidSpecializationSuccess) {
@@ -98,4 +133,96 @@ LSX_TEST(Result, ChainedMapPattern) {
 
     auto failed = parse("x").map([](int v) { return v * 2; });
     LSX_EXPECT_TRUE(failed.isErr());
+}
+
+LSX_TEST(Result, BranchChangesAndAssignmentException)
+{
+    struct Risky {
+        Risky() = default;
+        Risky(const Risky&) = default;
+        Risky& operator=(const Risky&) = default;
+        Risky(Risky&&) noexcept(false) {}
+        Risky& operator=(Risky&&) = default;
+    };
+    using Unsafe = Result::Result<int, Risky>;
+    static_assert(std::is_copy_constructible_v<Unsafe> && std::is_move_constructible_v<Unsafe>);
+    static_assert(!std::is_copy_assignable_v<Unsafe>);
+    static_assert(!std::is_move_assignable_v<Unsafe>);
+    static_assert(!std::is_move_assignable_v<Result::Result<Risky, int>>);
+    struct Checked {
+        explicit Checked(int n) : n(n) {}
+        Checked(const Checked& other) : n(other.n) {
+            if (n < 0) throw std::runtime_error("copy refused");
+        }
+        Checked(Checked&&) noexcept = default;
+        Checked& operator=(const Checked&) = default;
+        Checked& operator=(Checked&&) = default;
+        int n;
+    };
+    using R = Result::Result<Checked, Checked>;
+    R ok = Result::Ok(Checked(42));
+    const R rejected = Result::Err(Checked(-1));
+    bool threw = false;
+    try { ok = rejected; } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw && ok.isOk() && ok.value().n == 42);
+    R err = Result::Err(Checked(3));
+    const R invalid = Result::Ok(Checked(-1));
+    threw = false;
+    try { err = invalid; } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw && err.isErr() && err.error().n == 3);
+    ok = err;
+    LSX_EXPECT_TRUE(ok.isErr() && ok.error().n == 3);
+}
+
+LSX_TEST(Result, VoidOnlyConstructsAnErrorWhenNeeded)
+{
+    struct Counted {
+        explicit Counted(int& count) { ++count; }
+    };
+    int count = 0;
+    Result::Result<void, Counted> ok;
+    LSX_EXPECT_TRUE(ok.isOk() && count == 0);
+    ok = Result::Err(Counted(count));
+    LSX_EXPECT_TRUE(ok.isErr() && count == 1);
+    ok = {};
+    LSX_EXPECT_TRUE(ok.isOk() && count == 1);
+    Result::Result<void, std::unique_ptr<int>> source = Result::Err(std::make_unique<int>(9));
+    Result::Result<void, std::unique_ptr<int>> dest;
+    dest = std::move(source);
+    LSX_EXPECT_TRUE(dest.isErr() && *dest.error() == 9);
+}
+
+LSX_TEST(Result, RvalueMappingAndFallbackTransferOwnership)
+{
+    using Ptr = std::unique_ptr<int>;
+    using R = Result::Result<Ptr, Ptr>;
+    R success = Result::Ok(std::make_unique<int>(41));
+    auto mapped = std::move(success).map([](Ptr p) { return *p + 1; });
+    LSX_EXPECT_TRUE(mapped.isOk() && mapped.value() == 42);
+    R failed = Result::Err(std::make_unique<int>(12));
+    const auto skipped = std::move(failed).map([](Ptr) {});
+    LSX_EXPECT_TRUE(skipped.isErr() && *skipped.error() == 12);
+    R item = Result::Ok(std::make_unique<int>(8));
+    LSX_EXPECT_EQ(*std::move(item).valueOr(nullptr), 8);
+    R empty = Result::Err(std::make_unique<int>(3));
+    LSX_EXPECT_EQ(*std::move(empty).valueOr(std::make_unique<int>(11)), 11);
+}
+
+LSX_TEST(Result, VoidAndReferenceMapAndSafeTemporaryAccess)
+{
+    using R = Result::Result<int>;
+    static_assert(std::is_same_v<decltype(std::declval<R&&>().value()), int>);
+    static_assert(std::is_same_v<decltype(std::declval<const R&&>().value()), int>);
+    static_assert(std::is_same_v<decltype(std::declval<R&&>().error()), std::string>);
+    static_assert(std::is_same_v<decltype(std::declval<Result::VoidResult&&>().error()), std::string>);
+    int calls = 0;
+    auto count = [&](int) { ++calls; };
+    R item(std::in_place, 42);
+    LSX_EXPECT_TRUE(item.map(count).isOk());
+    R err = Result::Err(std::string("skipped"));
+    LSX_EXPECT_TRUE(err.map(count).isErr() && calls == 1);
+    auto copy = item.map([](const int& n) -> const int& { return n; });
+    static_assert(std::is_same_v<decltype(copy), R>);
+    item.value() = 7;
+    LSX_EXPECT_EQ(copy.value(), 42);
 }

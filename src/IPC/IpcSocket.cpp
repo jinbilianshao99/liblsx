@@ -10,13 +10,39 @@
 #include <cstring>
 
 #include <fcntl.h>
-#include <sys/select.h>
+#include <poll.h>
+#include <chrono>
+#include <climits>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include "../DataTransfer/SocketTimeout.h"
 
 namespace LSX_LIB {
 namespace IPC {
+
+namespace detail {
+
+// 每次连接独立持有资源。close 先 shutdown，等在途调用释放快照后才 close fd，
+// 即使本实例已经重新连接，旧调用也不会操作复用后的描述符。
+struct Socket
+{
+    int fd = -1;
+    int wake[2]{-1, -1};
+    std::mutex reading;
+    std::timed_mutex writing;
+
+    Socket() = default;
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    ~Socket()
+    {
+        if (fd >= 0) ::close(fd);
+        for (int endpoint : wake)
+            if (endpoint >= 0) ::close(endpoint);
+    }
+};
+
+} // namespace detail
 
 namespace
 {
@@ -51,132 +77,266 @@ void unlinkOwnedSocket(const std::string& path, dev_t device, ino_t inode)
         ::unlink(path.c_str());
 }
 
-/// 单次 send 全量发送循环；返回是否全部发出
-bool sendAll(int fd, const std::uint8_t* data, std::size_t size)
+bool prepareSending(int fd)
 {
-    std::size_t sent = 0;
-    while (sent < size)
-    {
-        ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
-        if (n < 0)
-        {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        // send 返回 0（对端关闭/缓冲满且非阻塞）时不得视为进展，
-        // 否则 sent 不前进会形成死循环。
-        if (n == 0) return false;
-        sent += static_cast<std::size_t>(n);
+#if defined(MSG_NOSIGNAL)
+    (void)fd;
+    return true;
+#elif defined(SO_NOSIGPIPE)
+    const int enabled = 1;
+    return ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == 0;
+#else
+    // Do not change the process-wide SIGPIPE handler.
+    (void)fd;
+    errno = ENOTSUP;
+    return false;
+#endif
+}
+
+// Include time spent waiting for another writer in the same monotonic budget.
+// When bounded, use per-call nonblocking writes so a short write cannot start
+// a second full SO_SNDTIMEO interval.
+SendResult sendAll(const std::shared_ptr<detail::Socket>& socket, const std::uint8_t* data,
+                   std::size_t size, int timeout, std::chrono::steady_clock::time_point start)
+{
+    using namespace std::chrono;
+    if (!socket) return {0, ENOTCONN};
+    if (!data && size) return {0, EINVAL};
+    const auto deadline = start + milliseconds(timeout > 0 ? timeout : 0);
+    std::unique_lock<std::timed_mutex> write(socket->writing, std::defer_lock);
+    if (timeout > 0) {
+        if (!write.try_lock_until(deadline)) return {0, ETIMEDOUT};
+    } else {
+        write.lock();
     }
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    if (timeout > 0) flags |= MSG_DONTWAIT;
+#else
+    if (timeout > 0) return {0, ENOTSUP};
+#endif
+    std::size_t sent = 0;
+    while (sent < size) {
+        if (timeout > 0 && steady_clock::now() >= deadline) return {sent, ETIMEDOUT};
+        const auto n = ::send(socket->fd, data + sent, size - sent, flags);
+        if (n > 0) {
+            sent += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n == 0) return {sent, EPIPE};
+        const int error = errno;
+        if (error == EINTR) continue;
+        if (timeout <= 0 || (error != EAGAIN && error != EWOULDBLOCK)) return {sent, error};
+        const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+        if (left <= 0) return {sent, ETIMEDOUT};
+        pollfd waiter{socket->fd, POLLOUT, 0};
+        const int status = ::poll(&waiter, 1, static_cast<int>(left));
+        if (status == 0) return {sent, ETIMEDOUT};
+        if (status < 0 && errno != EINTR) return {sent, errno};
+        // Let send() report the actual socket error on hang-up.
+    }
+    return {sent, 0};
+}
+
+ReceiveResult receiveSome(const std::shared_ptr<detail::Socket>& socket,
+                          std::uint8_t* buffer, std::size_t size)
+{
+    if (!socket) return {ReceiveStatus::Error, 0, ENOTCONN};
+    if (!buffer || !size) return {ReceiveStatus::Error, 0, EINVAL};
+    std::lock_guard<std::mutex> read(socket->reading);
+    ssize_t n;
+    do {
+        n = ::recv(socket->fd, buffer, size > INT_MAX ? INT_MAX : size, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return {ReceiveStatus::Timeout};
+    if (n < 0) return {ReceiveStatus::Error, 0, errno};
+    if (!n) return {ReceiveStatus::PeerWriteClosed};
+    return {ReceiveStatus::Data, static_cast<int>(n)};
+}
+
+void disconnect(std::shared_ptr<detail::Socket>& socket)
+{
+    if (socket)
+    {
+        ::shutdown(socket->fd, SHUT_RDWR);
+        socket.reset();
+    }
+}
+
+bool setBlocking(int fd, bool blocking)
+{
+    const int flags = ::fcntl(fd, F_GETFL);
+    return flags != -1 &&
+           ::fcntl(fd, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK)) == 0;
+}
+
+// 在监听套接字之外等待唤醒管道。关闭写端令 poll 返回 POLLHUP；
+// 不能依赖从另一线程 close 一个仍在 accept 中的 fd 来唤醒它。
+bool prepareListener(detail::Socket& listener)
+{
+    if (!setBlocking(listener.fd, false)) return false;
+#ifdef __linux__
+    return ::pipe2(listener.wake, O_CLOEXEC) == 0;
+#else
+    return ::pipe(listener.wake) == 0 &&
+           ::fcntl(listener.wake[0], F_SETFD, FD_CLOEXEC) >= 0 &&
+           ::fcntl(listener.wake[1], F_SETFD, FD_CLOEXEC) >= 0;
+#endif
+}
+
+int waitForClient(const detail::Socket& listener, int timeout_ms)
+{
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+    pollfd events[] = {{listener.fd, POLLIN, 0}, {listener.wake[0], POLLIN, 0}};
+    for (;;)
+    {
+        int remaining = -1;
+        if (timeout_ms > 0)
+        {
+            const auto delta = deadline - steady_clock::now();
+            if (delta <= steady_clock::duration::zero()) return -1;
+            remaining = static_cast<int>(ceil<milliseconds>(delta).count());
+        }
+        const int status = ::poll(events, 2, remaining);
+        if (status < 0 && errno == EINTR) continue;
+        if (status <= 0 || events[1].revents || !(events[0].revents & POLLIN)) return -1;
+#ifdef __linux__
+        const int fd = ::accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+        const int fd = ::accept(listener.fd, nullptr, nullptr);
+        if (fd >= 0 && (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || !setBlocking(fd, true)))
+        {
+            ::close(fd);
+            return -1;
+        }
+#endif
+        if (fd >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return fd;
+    }
+}
+
+// Capture a relative server path before bind(), so later chdir() calls
+// cannot redirect lstat()/unlink(). Refuse paths that cannot fit sun_path.
+bool resolveServerPath(std::string& path)
+{
+    if (path.empty()) return false;
+    if (path.front() == '/') return true;
+    char directory[sizeof(sockaddr_un::sun_path)]{};
+    if (!::getcwd(directory, sizeof(directory))) return false;
+    path = std::string(directory) + (std::strcmp(directory, "/") ? "/" : "") + path;
     return true;
 }
-} // namespace
 
-// ---------- IpcServer ----------
+bool connectLocal(int fd, const sockaddr_un& address, int timeoutMs)
+{
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0)
+        return true;
+    // Linux AF_UNIX reports EAGAIN for a full queue; preserve fast failure.
+    if (errno != EINPROGRESS || timeoutMs <= 0) return false;
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(timeoutMs);
+    for (;;) {
+        const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+        if (left <= 0) return false;
+        pollfd event{fd, POLLOUT, 0};
+        const int status = ::poll(&event, 1, static_cast<int>(left));
+        if (status < 0 && errno == EINTR) continue;
+        if (status <= 0 || !(event.revents & POLLOUT)) return false;
+        int error = 0;
+        socklen_t size = sizeof(error);
+        return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && !error;
+    }
+}
+
+bool makeAddress(const std::string& path, sockaddr_un& addr)
+{
+    if (path.empty() || path.size() >= sizeof(addr.sun_path) ||
+        path.find('\0') != std::string::npos) return false;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    return true;
+}
+
+} // namespace
 
 bool IpcServer::create()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (listen_fd_ >= 0)
-    {
-        return true;   // 已在监听
-    }
-
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (listener_) return true;
     sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (socket_path_.empty() || socket_path_.size() >= sizeof(addr.sun_path) ||
-        socket_path_.find('\0') != std::string::npos)
+    if (!resolveServerPath(socket_path_) || !makeAddress(socket_path_, addr)) return false;
+    auto listener = std::make_shared<detail::Socket>();
+    listener->fd = openUnixSocket();
+    if (listener->fd < 0 || !prepareListener(*listener)) return false;
+    if (::bind(listener->fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
         return false;
-
-    int fd = openUnixSocket();
-    if (fd < 0) return false;
-    std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
-
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-    {
-        ::close(fd);
-        return false;
-    }
     struct stat bound{};
     int status;
     do { status = ::lstat(socket_path_.c_str(), &bound); } while (status < 0 && errno == EINTR);
-    if (status < 0 || !S_ISSOCK(bound.st_mode))
+    if (status < 0 || !S_ISSOCK(bound.st_mode)) return false;
+    if (::listen(listener->fd, 4) < 0)
     {
-        // 路径可能已被替换；仅在确认设备号和 inode 后才清理路径。
-        ::close(fd);
-        return false;
-    }
-    if (::listen(fd, 4) < 0)
-    {
-        ::close(fd);
         unlinkOwnedSocket(socket_path_, bound.st_dev, bound.st_ino);
         return false;
     }
     socket_device_ = bound.st_dev;
     socket_inode_ = bound.st_ino;
-    listen_fd_ = fd;
-    applySocketTimeout(listen_fd_, timeout_ms_);   // 影响 accept
+    listener_ = std::move(listener);
     return true;
 }
 
 bool IpcServer::acceptClient()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (listen_fd_ < 0)
-    {
-        return false;
-    }
-    closeClientUnlocked();
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto listener = listener_;
+    if (!listener) return false;
+    lock.unlock();
+    std::lock_guard<std::mutex> read(listener->reading); // 同一监听器串行 accept
+    lock.lock();
+    if (listener != listener_ || connection_) return false;
+    const int timeout = timeout_ms_;
+    lock.unlock();
 
-#ifdef __linux__
-    const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
-#else
-    const int fd = ::accept(listen_fd_, nullptr, nullptr);
-#endif
-    if (fd < 0)
-    {
-        return false;   // 超时（EAGAIN）或错误
-    }
-#ifndef __linux__
-    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
-    {
-        ::close(fd);
-        return false;
-    }
-#endif
-    applySocketTimeout(fd, timeout_ms_);
-    conn_fd_ = fd;
+    auto client = std::make_shared<detail::Socket>();
+    client->fd = waitForClient(*listener, timeout);
+    if (client->fd < 0) return false;
+    lock.lock();
+    if (listener != listener_ || !prepareSending(client->fd) ||
+        !applySocketTimeout(client->fd, timeout_ms_)) return false;
+    connection_ = std::move(client);
     return true;
 }
 
 bool IpcServer::send(const std::uint8_t* data, std::size_t size)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (conn_fd_ < 0)
-    {
-        return false;
-    }
-    return sendAll(conn_fd_, data, size);
+    return sendWithProgress(data, size).complete();
+}
+
+SendResult IpcServer::sendWithProgress(const std::uint8_t* data, std::size_t size)
+{
+    const auto start = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto snapshot = connection_;
+    const int timeout = timeout_ms_;
+    lock.unlock();
+    return sendAll(snapshot, data, size, timeout, start);
 }
 
 int IpcServer::receive(std::uint8_t* buffer, std::size_t size)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (conn_fd_ < 0)
-    {
-        return -1;
-    }
-    ssize_t n;
-    do { n = ::recv(conn_fd_, buffer, size, 0); } while (n < 0 && errno == EINTR);
-    if (n < 0)
-    {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-        {
-            return 0;   // 超时
-        }
-        return -1;
-    }
-    return static_cast<int>(n);   // 0 = 对端关闭
+    const auto result = receiveWithStatus(buffer, size);
+    return result.status == ReceiveStatus::Error ? -1 : result.bytes;
+}
+
+ReceiveResult IpcServer::receiveWithStatus(std::uint8_t* buffer, std::size_t size)
+{
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto snapshot = connection_;
+    lock.unlock();
+    return receiveSome(snapshot, buffer, size);
 }
 
 void IpcServer::closeClient()
@@ -187,119 +347,91 @@ void IpcServer::closeClient()
 
 void IpcServer::closeClientUnlocked()
 {
-    if (conn_fd_ >= 0)
-    {
-        ::shutdown(conn_fd_, SHUT_RDWR);
-        ::close(conn_fd_);
-        conn_fd_ = -1;
-    }
+    disconnect(connection_);
 }
 
 void IpcServer::close()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> lock(mtx_);
     closeClientUnlocked();
-    if (listen_fd_ >= 0)
+    if (listener_)
     {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+        ::close(listener_->wake[1]);
+        listener_->wake[1] = -1;
+        listener_.reset();
         unlinkOwnedSocket(socket_path_, socket_device_, socket_inode_);
     }
 }
 
 bool IpcServer::setReceiveTimeout(int timeout_ms)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (connection_ && !applySocketTimeout(connection_->fd, timeout_ms)) return false;
     timeout_ms_ = timeout_ms;
-    return applySocketTimeout(listen_fd_, timeout_ms_) &&
-           (conn_fd_ < 0 || applySocketTimeout(conn_fd_, timeout_ms_));
+    return true;
 }
-
-// ---------- IpcClient ----------
 
 bool IpcClient::create()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (fd_ >= 0)
-    {
-        return true;   // 已连接
-    }
-
-    int fd = openUnixSocket();
-    if (fd < 0)
-    {
-        return false;
-    }
-
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (connection_) return true;
     sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (socket_path_.size() >= sizeof(addr.sun_path))
-    {
-        ::close(fd);
+    if (!makeAddress(socket_path_, addr)) return false;
+    auto client = std::make_shared<detail::Socket>();
+    client->fd = openUnixSocket();
+    // 本地连接在监听队列已满时及时返回失败，而非持有状态锁无限等待。
+    if (client->fd < 0 || !setBlocking(client->fd, false) ||
+        !connectLocal(client->fd, addr, timeout_ms_) || !prepareSending(client->fd) ||
+        !setBlocking(client->fd, true) || !applySocketTimeout(client->fd, timeout_ms_))
         return false;
-    }
-    std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
-
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-    {
-        ::close(fd);
-        return false;   // 服务端未启动 / path 不存在
-    }
-
-    fd_ = fd;
-    applySocketTimeout(fd_, timeout_ms_);
+    connection_ = std::move(client);
     return true;
 }
 
 bool IpcClient::send(const std::uint8_t* data, std::size_t size)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (fd_ < 0)
-    {
-        return false;
-    }
-    return sendAll(fd_, data, size);
+    return sendWithProgress(data, size).complete();
+}
+
+SendResult IpcClient::sendWithProgress(const std::uint8_t* data, std::size_t size)
+{
+    const auto start = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto snapshot = connection_;
+    const int timeout = timeout_ms_;
+    lock.unlock();
+    return sendAll(snapshot, data, size, timeout, start);
 }
 
 int IpcClient::receive(std::uint8_t* buffer, std::size_t size)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (fd_ < 0)
-    {
-        return -1;
-    }
-    ssize_t n;
-    do { n = ::recv(fd_, buffer, size, 0); } while (n < 0 && errno == EINTR);
-    if (n < 0)
-    {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-        {
-            return 0;
-        }
-        return -1;
-    }
-    return static_cast<int>(n);
+    const auto result = receiveWithStatus(buffer, size);
+    return result.status == ReceiveStatus::Error ? -1 : result.bytes;
+}
+
+ReceiveResult IpcClient::receiveWithStatus(std::uint8_t* buffer, std::size_t size)
+{
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto snapshot = connection_;
+    lock.unlock();
+    return receiveSome(snapshot, buffer, size);
 }
 
 bool IpcClient::setReceiveTimeout(int timeout_ms)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (connection_ && !applySocketTimeout(connection_->fd, timeout_ms)) return false;
     timeout_ms_ = timeout_ms;
-    return applySocketTimeout(fd_, timeout_ms_);
+    return true;
 }
 
 void IpcClient::close()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (fd_ >= 0)
-    {
-        ::shutdown(fd_, SHUT_RDWR);
-        ::close(fd_);
-        fd_ = -1;
-    }
+    std::lock_guard<std::mutex> lock(mtx_);
+    disconnect(connection_);
 }
 
 } // namespace IPC
 } // namespace LSX_LIB
 
-#endif
+#endif // !_WIN32

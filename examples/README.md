@@ -1,17 +1,21 @@
 # LIBLSX 模块示例与验证
 
-每个模块都有一个可独立运行的 C++17 示例。示例按使用顺序展示 API，并检查实际结果。验证失败会打印步骤和原因，并返回非零值，Release 构建也会执行这些检查。
+18 个模块均有 C++17 功能示例；DataTransfer 的可选 WebSocket 另有独立回显示例。示例按使用顺序展示 API，并检查实际结果。验证失败会打印步骤和原因，并返回非零值，Release 构建也会执行这些检查。
+
+## 只想先跑通一个程序
+
+[quickstart 是独立 CMake 工程](quickstart/README.md)，专门演示如何把 liblsx 链接进你自己的程序。它从内存读取配置，没有网络和硬件依赖。已有 SDK 可直接试 `find_package`；还没有安装则从本地源码构建。下面的 `example_check` 是全套模块验收入口，不必把它当第一步。
 
 ## 从零开始
 
-在 liblsx 仓库根目录运行以下命令。需要 Linux、C++17 编译器、CMake 和一个构建工具（如 Make 或 Ninja）。这里的 `cmake -S … -B …` 写法需要 CMake 3.13 或更新版本。使用 CMake 3.10 时，可以先进入构建目录再运行 `cmake ../.. -DBUILD_EXAMPLES=ON`。
+在 liblsx 仓库根目录运行以下命令。需要 Linux、C++17 编译器、CMake 和一个构建工具（如 Make 或 Ninja）。本版要求 CMake 3.15 或更新版本。
 
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_check -j 4
 ```
 
-`example_check` 会构建并运行 18 个入门示例、18 组模块专项用例，以及一组接口和回归用例。默认构建静态库和动态库，示例链接静态库。只想构建某一种库时，可在配置命令里加上 `-DTARGET_TYPE=static` 或 `-DTARGET_TYPE=shared`。
+`example_check` 构建并运行模块示例与注册的功能、接口及回归测试。开启 WebSocket 时追加独立示例和专项测试。用 `ctest -N` 查看当前配置注册的条目。默认构建静态库和动态库，示例链接静态库。只想构建某一种库时，可在配置命令里加上 `-DTARGET_TYPE=static` 或 `-DTARGET_TYPE=shared`。
 
 ## 只学习一个模块
 
@@ -20,14 +24,14 @@ cmake --build build/examples --target example_check -j 4
 ```bash
 cmake --build build/examples --target example_timer lsx_tests
 ./build/examples/x86/bin/example_timer
-(cd build/examples && ctest --output-on-failure -R '^(example_timer|verify_example_timer)$')
+(cd build/examples && ctest --output-on-failure -R '^example_timer$')
 ```
 
-也可以直接运行指定源文件的用例，例如 `./build/examples/x86/bin/lsx_tests test_timer.cpp`。不提供文件名时会运行完整套件。 `BUILD_EXAMPLES=ON` 会构建专项验证依赖的测试程序，另加 `ENABLE_TESTS=ON` 可以把整套测试以 `lsx_deep_tests` 名称注册到 CTest。
+也可以直接运行指定源文件的用例，例如 `./build/examples/x86/bin/lsx_tests test_timer.cpp`。不提供文件名时会运行完整套件。 `BUILD_EXAMPLES=ON` 会构建专项验证依赖的测试程序，也可启用 `ENABLE_TESTS=ON`，使用 CTest 分别查看核心套件和需要独立记录结果的网络、IPC、WebSocket 专项。
 
 ## 功能验证清单
 
-表中的功能由对应示例和模块专项用例共同验证。含跨模块组合的接口与历史回归由 `verify_examples_regressions` 执行。
+表中的功能由对应示例和模块专项用例共同验证。跨模块组合和历史问题由回归用例验证。不要把同一组用例从多个入口重复执行后计作更多覆盖。
 
 | 模块 | 可运行示例 | 验证场景 |
 |---|---|---|
@@ -49,8 +53,9 @@ cmake --build build/examples --target example_timer lsx_tests
 | ConfigStore | [example_config.cpp](example_config.cpp) | INI 文件和字符串、类型与默认值、查询、绑定、回调、删除、清空、并发读写、INIReader 兼容 |
 | StateMachine | [example_statemachine.cpp](example_statemachine.cpp) | 状态表、动作、守卫、层次、通配、超时、观察、历史、DOT、重入与 TimerWheel 适配 |
 | Channel | [example_channel.cpp](example_channel.cpp) | 有界 FIFO、立即尝试、截止时间、关闭唤醒与排空、多生产者和消费者、独占消息和构造异常 |
+| DataTransfer / WebSocket（可选） | [example_websocket.cpp](example_websocket.cpp) | UTF-8 回显、客户端与监听端、关闭握手 |
 
-更多模块用法和接口说明见 [模块文档索引](../README.md#模块文档)。
+更多模块用法和接口说明见 [模块使用手册](../docs/MODULES.md)；测试与示例的对应关系、硬件条件和未验收项见 [功能覆盖清单](../docs/coverage/README.md)。
 
 ## 运行环境和硬件验证
 
@@ -66,4 +71,8 @@ cd examples
 ./bin/example_timer
 ```
 
-独立脚本生成示例程序。运行模块专项用例和跨模块回归使用上面的 CMake 验证入口。
+独立脚本生成默认模块的示例程序，不构建 WebSocket。运行模块专项用例和跨模块回归使用上面的 CMake 验证入口。
+
+## 可选 WebSocket 示例
+
+顶层配置同时启用 `BUILD_EXAMPLES=ON` 与 `ENABLE_WEBSOCKET=ON` 后，构建并运行 `example_websocket`。示例在回环地址启动临时监听端，发送 UTF-8 文本并校验回显；不连接任何外部服务。构建依赖见 [DataTransfer 使用说明](../example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。

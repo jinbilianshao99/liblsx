@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_statemachine lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_statemachine|verify_example_statemachine)$')
+(cd build/examples && ctest --output-on-failure -R '^example_statemachine$')
+./build/examples/x86/bin/lsx_tests test_statemachine.cpp
 ```
 
 [可运行源码](../../examples/example_statemachine.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -37,9 +38,9 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
 
     #include "StateMachine/StateMachine.h"
 
-    enum class S { Idle, Running, Stopped };
-    enum class E { Start, Stop };
-    struct Ctx { int ticks = 0; };
+    enum class S { Idle, Running, Stopped, Paused, Fault };
+    enum class E { Start, Stop, Error, Reset, Timeout };
+    struct Ctx { int ticks = 0; bool enabled = true; std::vector<std::string> log; };
 
     Ctx ctx;
     LSX_LIB::StateMachine::StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
@@ -80,20 +81,24 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
 
 **① 主循环 tick（确定性、无线程，嵌入式首选）**
 
+    // 逻辑时钟初值为 0。若使用绝对毫秒，先对齐时基；相对启动时间可从 0 开始。
+    fsm.tick(start_ms);
     fsm.addTransition(S::Idle, E::Timeout, S::Fault);
     fsm.addTimeout(S::Idle, 100, E::Timeout);
     fsm.tick(now_ms);        // 主循环用单调毫秒驱动；到期自动 dispatch，返回触发数
 
-进入状态即启动计时；自转换会**重新计时**（防抖语义）。
+进入状态即启动计时；自转换会**重新计时**（防抖语义）。给当前状态追加规则，只从最近一次 tick 起为新增项开始计时，不会推迟已有项。tick 先收集本轮所有到期事件，再逐条派发，因此前一事件已切换状态时后一事件可能在新状态处理。
 
 **② TimerWheel 适配器（真实时钟自动驱动）**
 
     #include "StateMachine/StateMachineTimer.h"
     LSX_LIB::Timer::TimerWheel timers; timers.start();
     LSX_LIB::StateMachine::TimerDriven<decltype(fsm), S, E> driven(fsm, timers);
-    driven.autoTimeout(S::Idle, 1000, E::Timeout);
+    if (!driven.tryAutoTimeout(S::Idle, 1000, E::Timeout)) {
+        // 检查 TimerWheel 是否已启动、延迟是否有效。
+    }
 
-定时器回调运行在 TimerWheel 工作线程；dispatch 本身线程安全，但业务 Context 若跨线程访问需自行同步。
+同一状态可登记多条独立规则。旧接口 autoTimeout 不返回结果，新代码优先使用 tryAutoTimeout。非当前状态登记成功表示已保存规则，真正进入该状态后可用 schedulingOk() 查询本次安排结果；成功并不保证定时器之后不会被取消或关闭。转换或恢复会取消旧状态尚未执行的规则，并按新状态重新装载。定时器回调运行在 TimerWheel 工作线程；dispatch 本身线程安全，但业务 Context 若跨线程访问需自行同步。
 
 ## 可观测性
 
@@ -112,7 +117,11 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
 - 动作回调里再次 dispatch(e)：事件入队，返回 Busy，由当前派发泵继续处理，**不递归**。
 - 所有公开方法由 recursive_mutex 保护；多线程 dispatch 串行执行（并发测试 4×100 事件全过）。
 
+- 外层 dispatch 返回首个事件的结果，不会被重入排队的后续事件覆盖。dispatchIf 只在入队时同步检查谓词，不保存调用方的栈引用。等待期间如果发生状态切换、自转换或强制恢复，已入队的条件事件会被丢弃；如果业务条件还会单独变化，请在 guard 中检查。
+
 ## 错误处理
+
+守卫、出口或转移动作抛出异常时，新状态尚未提交；入口和普通观察者执行前，状态、计时器和历史已经更新，抛出异常不会回退这些更新（入口异常还会跳过后续普通观察者）。异常向调用者传播，同时清空本轮未处理的重入队列。业务 Context 已产生的副作用不会自动回滚。
 
 dispatch() 返回 TransitionResult：
 
@@ -136,5 +145,5 @@ dispatch() 返回 TransitionResult：
 1. **Context 生命周期**：状态机持有 Context&，上下文必须活得比状态机久。
 2. **在动作里做重活**：动作在 dispatch 调用者线程串行执行，重逻辑请投递线程池。
 3. **通配转换遮住精确逻辑**：注册顺序上精确优先，但通配仍会捕获所有未定义事件——先用精确覆盖关键路径。
-4. **超时与状态进入不同步**：addTimeout 只对注册后进入的状态生效；forceState() 恢复状态时会重新 arm。
+4. **超时与状态进入不同步**：addTimeout 对当前状态立即生效；forceState() 恢复时同步重置手动及自动计时，不触发业务动作、普通观察者或历史。
 5. **TimerDriven 与 tick 混用**：二选一，避免同一状态被两条超时路径重复触发。

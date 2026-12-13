@@ -186,15 +186,12 @@ namespace LSX_LIB {
              */
             // Clear the queue
             void Clear() {
-                std::lock_guard<std::mutex> lock(mutex_); // Thread safe clear
-                // 使用 swap 方法高效清空队列
-                std::queue<T> empty_queue; // Create a new empty queue
-                std::swap(data_queue_, empty_queue); // Swap with the empty one to clear
-                // Alternative: loop pop (less efficient for large queues)
-                // while(!data_queue_.empty()) data_queue_.pop();
-                // std::cout << "FIFO: Cleared." << std::endl; // Use logging
-                // cv_write_.notify_all(); // Notify potential waiting writers (if blocking was enabled)
-                // cv_read_.notify_all(); // Notify potential waiting readers (if blocking was enabled)
+                // 用户对象的析构可能很慢，必须在释放队列锁后执行。
+                std::queue<T> old;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    data_queue_.swap(old);
+                }
             }
 
             // --- Data Access Functions ---

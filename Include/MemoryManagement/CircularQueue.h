@@ -313,11 +313,7 @@ namespace LSX_LIB {
 
             /**
              * @brief 查看队列头部的元素，但不移除 (非阻塞)。
-             * 返回队列头部元素的常量引用。队列保持不变。
-             * 如果队列为空，抛出 std::out_of_range 异常。
-             *
-             * @return 队列头部元素的常量引用。
-             * @throws std::out_of_range 如果队列为空。
+             * @return 队首元素的副本；空队列返回 std::nullopt。
              */
             // Get the element at the front without removing it (Peek)
             // v0.6.1：返回类型从 const T& 改为 std::optional<T>——

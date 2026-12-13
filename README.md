@@ -3,9 +3,35 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![C++17](https://img.shields.io/badge/C++-17-blue.svg)
 
-LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个功能模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
+LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17 单标准、header-only 与编译模块并存、第三方源码全部 vendor 随库编译（目标板无需额外安装动态库）、支持 x86/arm32/arm64 交叉编译，配有 **304 个深度测试用例**。当前版本 **v0.8.2**。
+特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.8.4**。WebSocket 是 DataTransfer 的可选功能，仍默认关闭。各平台注册的测试以构建目录中的 CTest 清单为准。
+
+> **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.8.4 正式版与 v0.8.3 和两个候选包不兼容。见[升级说明](RELEASE.md)及[验证记录](docs/VALIDATION.md)。
+
+## 第一次用 liblsx？先跑通一个小程序
+
+如果只是想知道“能不能编、怎么接入”，先运行 [最小 CMake 项目](examples/quickstart/README.md)。它从内存读一段配置并输出 `sample_rate_hz=1000`，用 CTest 核对结果；不需要网络、Boost、设备权限或系统安装。
+
+在**解压后的源码包根目录**打开终端，使用 CMake 3.15+ 和支持 C++17 的编译器运行：
+
+```sh
+cmake -S examples/quickstart -B build/quickstart
+cmake --build build/quickstart --config Release --parallel 2
+(cd build/quickstart && ctest -C Release -V)
+```
+
+看到 `sample_rate_hz=1000` 和 `quickstart ... Passed` 即成功。已有安装好的 SDK 时，可以用同一个示例走 `find_package`，不必再编整库，见[已安装 SDK 用法](examples/quickstart/README.md)。
+
+**下一步只选你要用的模块：**
+
+| 我想做什么 | 先看这里 |
+|---|---|
+| 读写配置或打日志 | [ConfigStore 示例](examples/example_config.cpp) / [Logger 示例](examples/example_logger.cpp) |
+| 两个线程间传递数据 | [Channel 示例](examples/example_channel.cpp) |
+| 收发 TCP、UDP、串口或 WebSocket | [原 DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)；TCP 是字节流，WebSocket 按完整消息读取 |
+| 解析数据帧或做二进制编码 | [Protocol 示例](examples/example_protocol.cpp) / [Serialize 示例](examples/example_serialize.cpp) |
+| 查所有模块的头文件、调用顺序和测试入口 | [模块使用手册](docs/MODULES.md) |
 
 ## 功能特性
 
@@ -20,21 +46,22 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 - **统一通信接口**：通过 `ICommunication` 抽象 UDP/TCP/串口等通信协议。
 - **多协议支持**：
   - **网络协议**：UDP（客户端/服务器/广播/多播）、TCP（客户端/服务器）。
-  - **串口通信**：跨平台串口读写（POSIX 下读超时由固定 VTIME=1 提供；setSendTimeout/setReceiveTimeout 为预留接口，当前不映射毫秒超时，见 SerialPort.cpp 注释）。
-- **线程安全设计**：内置锁机制保障多线程安全，RAII 管理资源。
+  - **串口通信**：跨平台串口读写（POSIX 下由 VTIME 提供读取等待，不承诺通用毫秒级超时）。
+  - **WebSocket（可选）**：客户端和监听端、文本／二进制消息、限长与超时。通过 `ENABLE_WEBSOCKET=ON` 启用，链接独立库 `liblsx_websocket`，支持 `ws://`，不实现原生 TLS。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
+- **并发与收包**：TCP 与 UDP 分开协调收发。UDP 新代码可用 `receiveDatagram` 判断报文是否完整；WebSocket 每个对象同一时间只允许一个调用者。
 - **工厂模式创建实例**：通过 `CommunicationFactory` 快速创建各类通信实例。
 
 ### 3. Memory 模块
 - **模块化设计**：包含 FIFO 队列、管道、循环队列、共享内存、内存缓冲区等组件。
-- **线程安全**：所有组件均支持多线程安全访问。
+- **线程安全**：容器按接口约定同步；原始指针、共享内存跨进程读写及对象销毁需要调用方协调。
 - **灵活的数据结构**：支持固定大小块管理和动态内存缓冲区。
-- **跨平台**：适配 Windows 和 POSIX 系统（Linux/macOS）。
+- **平台差异**：基础容器基于 C++17；设备寄存器与 BRAM 入口仅在 Linux 提供。
 
 ### 4. LockManager 模块
 - **RAII 原则封装**：基于 RAII (Resource Acquisition Is Initialization) 机制，自动管理互斥量的加锁与解锁，确保资源在作用域结束或异常抛出时被正确释放，极大提升并发代码的**安全性、可读性、健壮性和可维护性**。
 - **多种锁类型支持**：全面支持 C++ 标准库提供的各类互斥量，包括 `std::mutex` (独占)、`std::recursive_mutex` (递归)、`std::timed_mutex` (定时独占)、`std::shared_mutex` (读写锁) 和 `std::shared_timed_mutex` (定时读写锁)。
-- **死锁自动避免**：`MultiLockGuard` 类利用 C++17 的 `std::scoped_lock`，在单个原子操作中同时获取多个互斥量，内置死锁避免算法，从根本上解决多锁场景下的死锁问题。
-- **条件变量支持**：`Condition` 类封装 `std::condition_variable_any`，提供强大的线程间协作和同步机制，并通过强制使用谓词 (predicate) 有效避免“虚假唤醒”。
+- **多锁管理**：`MultiLockGuard` 以 `std::scoped_lock` 协调多个不同且满足 Lockable 要求的锁。不是一次原子操作，也不能解决调用者已经持锁或业务依赖造成的死锁。
+- **条件变量**：用已持锁的 `std::unique_lock` 配合 `Condition`。推荐带谓词的等待；不传谓词时必须自行循环检查条件，不能只凭一次唤醒取数据。
 - **C++17 标准兼容**：充分利用 `if constexpr`、`std::scoped_lock`、`std::is_same_v` 等 C++17 特性，提供更高效、更简洁的实现。
 
 ### 5. Logger 模块
@@ -43,11 +70,11 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 - **日志级别控制**：支持 DEBUG, INFO, WARNING, ERROR 四种级别，可动态调整。
 - **多种输出目标**：支持控制台 (Console) 和本地文件 (File) 输出。
 - **动态切换输出**：可在运行时动态切换日志的输出目标。
-- **文件日志轮转**：文件输出模式下，支持按最大行数限制进行日志轮转，保留最新日志。
+- **文件日志轮转**：保留末尾 N 个物理行，检查 `FileErrorCount()` 发现写入异常。超出上限时重写窗口，不适合在实时回调中直接写大文件。
 - **灵活配置**：通过 `LoggerConfig` 进行初始化配置。
 - **清晰的日志格式**：包含时间戳、线程ID、级别、代码位置 (文件、行号、函数) 和消息。
 - **便捷宏定义**：提供 `LSX_LOG_DEBUG`, `LSX_LOG_INFO` 等宏简化日志调用。
-- **库标识**：库内部直接输出到 stderr 的错误/警告（如串口打开失败、共享内存创建失败、线程任务异常等，共 174 处）统一带 `[LIBLSX]` 前缀，使用者一眼能区分是库报错还是应用自身打印；经 Logger 输出的正式日志格式不变（时间戳/线程/级别/源码位置由应用自己的 Logger 配置决定）。
+- **库标识**：库内部直接输出到 stderr 的错误/警告（如串口打开失败、共享内存创建失败、线程任务异常等）统一带 `[LIBLSX]` 前缀，使用者一眼能区分是库报错还是应用自身打印；经 Logger 输出的正式日志格式不变（时间戳/线程/级别/源码位置由应用自己的 Logger 配置决定）。
 
 ### 6. Timer 模块（v0.2.0 新增）
 - **单线程多定时器**：TimerWheel 用一个工作线程驱动任意数量的定时器（一次性 + 周期），支持回调内取消自己/再次调度。
@@ -55,25 +82,25 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 - **对比 Scheduler**：定时器数量多时选 TimerWheel；需要暂停/恢复控制选 Scheduler。
 
 ### 7. EventBus 模块（v0.2.0 新增）
-- **类型安全发布-订阅**：事件类型即路由键，publish 同步分发给全部订阅者。
+- **类型安全发布-订阅**：事件类型即路由键，publish 按顺序同步分发；回调抛出异常会中断本轮分发。
 - **RAII 订阅句柄**：Subscription 析构自动退订，支持手动退订、句柄拷贝/移动。
 - **回调内安全**：回调中可嵌套 publish、subscribe、unsubscribe（含退订自己）。
-- **线程安全**：多线程并发发布串行分发，总线销毁自动使句柄失效。
+- **线程安全**：支持多线程发布，各发布线程的回调可能同时执行，总线销毁自动使句柄失效。
 
 ### 8. Serialize 模块（v0.3.0 新增）
 - **轻量二进制编解码**：小端固定宽度 + varint（LEB128）/zigzag + 长度前缀字符串 + TLV 字段（对齐 protobuf wire format）。
-- **无异常错误处理**：读取越界/格式错误置 fail 标志，适合解析不可信网络输入。
-- **协议演化**：TLV 未知字段自动跳过，新旧版本互操作。
+- **读取状态**：格式错误按状态返回，分配失败仍可抛出异常；对变长数据设置上限，保证被借用的原始缓冲区一直有效。
+- **协议演化**：TLV 可用 `readFieldHeader` 和 `skipFieldPayload` 跳过未知标签。
 - **header-only**，与 DataTransfer 组合构成完整的设备间通信方案。
 
 ### 9. IPC 模块（v0.4.0 新增，POSIX）
 - **Unix domain socket 封装**：IpcServer/IpcClient，接口风格与 DataTransfer 一致。
 - **RAII fd**：析构自动关闭；已有路径时 create 返回失败，close 只清理本实例的 socket。
-- **超时可控**：accept/receive/send 均支持 SO_RCVTIMEO/SO_SNDTIMEO。
+- **超时与进度**：用 `receiveWithStatus` 区分超时和对端写关闭；部分发送用 `sendWithProgress` 查看进度。
 
 ### 10. Result 模块（v0.4.0 新增）
 - **Result<T, E> 统一错误处理**：值或错误的二者取一（std::expected 的 C++17 过渡方案）。
-- **RAII 语义 + fail fast**：Err 状态访问 value() 立即 assert 暴露编程错误。
+- **先判状态再取值**：只从成功状态取 `value()`，只从失败状态取 `error()`。
 - **void 特化 + valueOr + map**：覆盖"只关心成败"、默认值、链式变换三种场景。
 
 ### 11. Bus 模块（v0.5.0 新增，嵌入式 Linux）
@@ -84,11 +111,11 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 ### 12. Protocol 模块（v0.5.0 新增）
 - **流式帧解析**：帧头帧尾 / 长度字段 / 转义字节 / 校验回调四种配置。
 - **天然处理粘包半包**：逐字节 feed，状态机切帧，超长/校验失败自动丢弃。
-- **无动态分配**，与 Checksum、Serialize 直接组合。
+- **缓冲复用**：一般路径复用存储；嵌套回调可能分配独立缓冲。帧视图只在当前回调中有效。
 
 ### 13. Checksum 模块（v0.5.0 新增）
 - **CRC8 / CRC16-Modbus / CRC16-CCITT-FALSE / CRC32**，标准向量全部验证。
-- **sum8 / xor8 / Fletcher16**，增量式接口，constexpr 表驱动零依赖。
+- **sum8 / xor8 / Fletcher16** 使用一次性接口；CRC 支持增量更新。Modbus 线上字节优先使用 `wireBytes()`。
 
 ### 14. Crypto 模块（v0.5.0 新增）
 - **AES-128/192/256**（ECB/CBC/CTR，PKCS#7 填充），vendored tiny-AES-c（Unlicense）。
@@ -97,12 +124,12 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 
 ### 15. Compress 模块（v0.5.0 新增）
 - **DEFLATE / zlib / gzip**（vendored miniz，MIT）+ **RLE**。
-- 自动扩容解压、CRC32 完整性校验，失败返回空 vector 不抛异常。
+- 推荐带状态的 `encode` 和 `decode`，可区分失败和空输出。gzip 按成员校验，共享原文预算（最大 64 MiB）。
 
 ### 16. ConfigStore 模块（v0.6.0 新增）
 - **通用可读写配置**：INI 文件 load/save，类型安全 get/set（int/double/bool/string）。
 - **全局变量绑定**：bind(section, key, &globalVar)，load 或 set 时自动同步到全局变量。
-- **变更回调**：onChange 通知配置改动，配合 EventBus 做运行时重载。
+- **变更回调**：`onChange` 通知配置改动；需要等待在途通知完成时，在全部回调之外使用 `removeOnChangeAndWait` 并检查结果。
 - **Result 错误处理 + shared_mutex 线程安全**，与既有 INIReader 只读能力并存。
 
 ### 17. StateMachine 模块（v0.7.0 新增）
@@ -115,296 +142,29 @@ LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用
 ### 18. Channel 模块
 
 - `Channel<T>` 提供有界 FIFO，支持多生产者、多消费者和可移动的独占消息，例如 `std::unique_ptr<T>`。
-- 发送和接收支持阻塞、立即尝试和单调时钟截止时间三种方式。适用于采集与处理线程之间传递数据并限制积压。
+- 发送和接收支持阻塞、尝试和单调时钟截止时间三种方式。`try` 不等待队列状态，限时操作约束条件等待，锁竞争和元素构造仍可能耗时，不保证硬实时。适用于采集与处理线程之间传递数据并限制积压。
 - `close()` 唤醒等待线程，停止接收新消息，并允许消费者读完已有消息。
+
+[模块使用手册](docs/MODULES.md) · [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) · [发布与打包说明](RELEASE.md)
 
 ## 快速开始
 
 ### 前置条件
 - C++17 或更高版本的编译器。
-- 将 LIBLSX 库导入项目。
+- CMake 3.15+，以及 Make、Ninja 或生成器对应的构建工具。首次试用可以直接运行上面的最小示例，不用安装到系统。
 
-### 代码示例
+### 运行一个完整示例
 
-#### 线程任务调度
-```cpp
-#include "Thread/ThreadWrapper.h"
-#include "Thread/Scheduler.h"
+示例源码和可执行目标一一对应。下面以 Channel 为例，不需要网络或设备权限：
 
-using namespace LIBLSX::Thread;
-
-// 创建线程并绑定 Lambda 任务
-ThreadWrapper thread;
-thread.setTask([]() {
-    std::cout << "Hello from thread!" << std::endl;
-});
-thread.start();
-thread.stop();
-
-// 调度周期性任务
-Scheduler scheduler;
-scheduler.schedulePeriodic(1000, []() {
-    std::cout << "Tick every 1s" << std::endl;
-});
-std::this_thread::sleep_for(std::chrono::seconds(3));
-scheduler.shutdown();
-````
-
-#### 网络通信
-
-```cpp
-#include "DataTransfer/CommunicationFactory.h"
-
-using namespace LIBLSX;
-
-// 创建 TCP 客户端
-auto tcp = CommunicationFactory::create(CommType::TCP_CLIENT, "127.0.0.1", 8080);
-if (tcp && tcp->create()) {
-    std::vector<uint8_t> data = {0x01, 0x02, 0x03};
-    tcp->send(data.data(), data.size());
-    tcp->close();
-}
+```sh
+cmake -S . -B build/examples -DTARGET_TYPE=static -DBUILD_EXAMPLES=ON
+cmake --build build/examples --target example_channel lsx_tests -j 2
+./build/examples/x86/bin/example_channel
+./build/examples/x86/bin/lsx_tests test_channel.cpp
 ```
 
-#### 内存管理
-
-```cpp
-#include "FIFO.h"
-#include "Pipe.h"
-
-using namespace LIBLSX::Memory;
-
-// 使用 FIFO 队列
-FIFO<std::string> string_fifo;
-string_fifo.Put("Hello");
-string_fifo.Put("World");
-
-// 使用管道
-Pipe byte_pipe;
-std::vector<uint8_t> send = {'H', 'e', 'l', 'l', 'o'};
-byte_pipe.Write(send);
-std::vector<uint8_t> received = byte_pipe.Read(5);
-```
-
-#### 锁管理 (LockManager)
-
-```cpp
-#include "MultiLockGuard.h"
-#include <iostream>
-#include <thread>
-#include <mutex>
-#include <chrono> // For std::chrono::milliseconds
-
-using namespace LIBLSX::LockManager;
-
-std::mutex account_m1, account_m2;
-int account_balance1 = 100, account_balance2 = 200;
-
-void transfer_funds(int amount, int& from_balance, int& to_balance, std::mutex& m_from, std::mutex& m_to) {
-    std::cout << "Attempting transfer of " << amount << "..." << std::endl;
-    // MultiLockGuard 原子性地获取两个互斥量，自动处理死锁
-    MultiLockGuard<std::mutex, std::mutex> lock_pair(m_from, m_to);
-
-    if (from_balance >= amount) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10)); // 模拟处理时间
-        from_balance -= amount;
-        to_balance += amount;
-        std::cout << "Transfer successful. Bal1=" << from_balance << ", Bal2=" << to_balance << std::endl;
-    } else {
-        std::cout << "Transfer failed: Insufficient funds." << std::endl;
-    }
-}
-// Example usage (within main or another function):
-// std::thread t1(transfer_funds, 30, std::ref(account_balance1), std::ref(account_balance2), std::ref(account_m1), std::ref(account_m2));
-// std::thread t2(transfer_funds, 80, std::ref(account_balance2), std::ref(account_balance1), std::ref(account_m2), std::ref(account_m1)); // 演示颠倒顺序仍安全
-// t1.join(); t2.join();
-```
-
-#### 日志系统 (Logger)
-
-```cpp
-#include "Logger.h"
-
-using namespace LIBLSX::Logger;
-
-int main() { // Note: Logger instance lifecycle needs management in a real app.
-    LoggerConfig config;
-    config.level = LogLevel::DEBUG; // 设置级别为 DEBUG
-    config.mode = OutputMode::Console; // 输出到控制台
-
-    Logger logger(config); // 创建 Logger 实例
-
-    // 使用日志宏记录日志
-    LSX_LOG_DEBUG(logger, "这是一个调试信息.");
-    LSX_LOG_INFO(logger, "应用程序启动.");
-    LSX_LOG_WARNING(logger, "发现一个潜在问题.");
-    LSX_LOG_ERROR(logger, "发生严重错误!");
-
-    // logger.SetLogLevel(LogLevel::INFO); // 动态改变级别示例
-    // LSX_LOG_DEBUG(logger, "这条 DEBUG 日志不会被记录.");
-
-    return 0;
-}
-```
-
-#### 定时器（Timer）
-```cpp
-#include "Timer/Timer.h"
-
-LSX_LIB::Timer::TimerWheel timers;   // 一个线程驱动任意数量定时器
-timers.start();
-
-timers.scheduleOnce(500, []() {      // 一次性：500ms 后触发
-    std::cout << "timeout" << std::endl;
-});
-
-auto id = timers.schedulePeriodic(100, []() {   // 周期性：每 100ms
-    std::cout << "tick" << std::endl;
-});
-timers.cancel(id);                   // 随时取消
-
-LSX_LIB::Timer::Stopwatch sw;        // 计时
-std::cout << sw.elapsedMs() << "ms" << std::endl;
-
-timers.shutdown();
-```
-
-#### 事件总线（EventBus）
-```cpp
-#include "EventBus/EventBus.h"
-
-struct SensorData { int id; double value; };   // 事件类型即路由键
-
-LSX_LIB::EventBus::EventBus bus;
-auto sub = bus.subscribe<SensorData>([](const SensorData& e) {
-    std::cout << "sensor " << e.id << " = " << e.value << std::endl;
-});
-bus.publish(SensorData{1, 3.14});    // 同步分发给全部订阅者
-sub.unsubscribe();                   // 或让句柄析构自动退订
-```
-
-#### 二进制序列化（Serialize）
-```cpp
-#include "Serialize/Serialize.h"
-
-LSX_LIB::Serialize::BinaryWriter w;
-w.writeVarint(42);                           // 小数值 1 字节
-w.writeField(1, std::string("device-01"));   // TLV 字段（支持协议演化）
-w.writeF32(25.5f);
-
-LSX_LIB::Serialize::BinaryReader r(w.data().data(), w.size());
-auto v = r.readVarint();                     // 42
-auto f = r.readField();                      // tag=1 的字段
-// 读取失败不抛异常：r.fail() 统一检查
-```
-
-#### 本机进程间通信（IPC，POSIX）
-```cpp
-#include "IPC/IpcSocket.h"
-
-// 服务端
-LSX_LIB::IPC::IpcServer server("/tmp/lsx_demo.sock");
-server.create();
-server.acceptClient();                       // 阻塞等客户端
-server.send(data, len);
-
-// 客户端
-LSX_LIB::IPC::IpcClient client("/tmp/lsx_demo.sock");
-client.create();
-int n = client.receive(buf, sizeof(buf));
-```
-
-#### 统一错误处理（Result）
-```cpp
-#include "Result/Result.h"
-
-using LSX_LIB::Result::Result;
-using LSX_LIB::Result::Ok;
-using LSX_LIB::Result::Err;
-
-Result<int, std::string> parse(const std::string& s) {
-    if (s == "42") return Ok(42);
-    return Err("bad input");
-}
-
-auto r = parse("42");
-if (r.isOk()) std::cout << r.value();    // 42
-int port = parse("x").valueOr(8080);     // 失败给默认值
-```
-
-#### 板级总线（Bus，嵌入式 Linux）
-```cpp
-#include "Bus/Bus.h"
-
-LSX_LIB::Bus::I2cBus i2c("/dev/i2c-1", 0x48);
-i2c.open();
-auto temp = i2c.readRegister8(0x00);       // Result<uint8_t>
-if (temp.isOk()) use(temp.value());
-
-LSX_LIB::Bus::SpiBus spi("/dev/spidev0.0");
-spi.open(); spi.setMode(0); spi.setSpeedHz(1000000);
-auto rx = spi.transfer({0x01, 0x02});      // 全双工
-```
-
-#### 协议帧解析（Protocol）
-```cpp
-#include "Protocol/FrameParser.h"
-
-LSX_LIB::Protocol::FrameParser parser;
-parser.setHeader({0xAA, 0x55});
-parser.setEnder({0x0D, 0x0A});
-parser.onFrame([](const std::uint8_t* f, std::size_t n) { handle(f, n); });
-for (auto b : recv_bytes) parser.feed(b);  // 天然处理粘包/半包
-```
-
-#### 校验算法（Checksum）
-```cpp
-#include "Checksum/Checksum.h"
-
-auto crc = LSX_LIB::Checksum::Crc32::calc(data, len);   // 标准向量验证
-auto modbus = LSX_LIB::Checksum::Crc16Modbus::calc(frame, n);
-```
-
-#### 加解密与摘要（Crypto）
-```cpp
-#include "Crypto/lsx_crypto.h"
-
-LSX_LIB::Crypto::Aes aes(std::vector<std::uint8_t>(16, 0x2B));
-auto c = aes.encrypt(plain, LSX_LIB::Crypto::AesMode::CBC, iv);
-auto h = LSX_LIB::Crypto::sha256Hex("abc");             // ba7816bf...15ad
-auto mac = LSX_LIB::Crypto::hmacSha256Hex("key", data);
-```
-
-#### 压缩（Compress）
-```cpp
-#include "Compress/Compress.h"
-
-auto z = LSX_LIB::Compress::zlibCompress(payload);
-auto raw = LSX_LIB::Compress::zlibDecompress(z);
-auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
-```
-
-#### 通用配置（ConfigStore）
-    int g_port = 8080;
-    LSX_LIB::Config::ConfigStore cfg;
-    cfg.bind("server", "port", &g_port, 8080);
-    cfg.load("/etc/app.ini");
-    cfg.set("server", "port", 9090);
-    cfg.save("/etc/app.ini");
-
-#### Channel
-
-`Channel<T>` 是 header-only 模块，包含 `Channel/lsx_channel.h` 即可使用。
-
-| 调用方式 | 发送 | 接收 | 等待结果 |
-|----------|------|------|----------|
-| 阻塞 | `send(value)` | `receive()` | 等待空位、新消息或关闭 |
-| 立即尝试 | `trySend(value)` | `tryReceive()` | 满或空时返回 `Error::WouldBlock` |
-| 等待到截止时间 | `sendUntil(deadline, value)` | `receiveUntil(deadline)` | 截止时仍无法操作则返回 `Error::Timeout` |
-
-截止时间使用 `Channel<T>::Clock`（`std::chrono::steady_clock`）。发送和接收均返回 `Result`。关闭后发送返回 `Error::Closed`，接收会在通道读空后返回 `Error::Closed`。发送遇到这些返回状态时会保留原对象，调用方可以在超时后重试。
-
-容量必须大于零，消息类型必须具备不抛异常的移动构造函数。销毁通道前先调用 `close()`，并等待所有访问通道的线程退出。完整的生产者和消费者示例见 [example_channel.cpp](examples/example_channel.cpp)。
+其他模块的公共头文件、调用顺序、错误处理和完整示例见 [模块使用手册](docs/MODULES.md)。WebSocket 独立启用，不复用 TCP 字节流接口；见 [WebSocket 使用指南](docs/WebSocket.md)。
 
 ## 模块文档
 
@@ -414,7 +174,7 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 | 模块          | 功能说明                              | 详细文档链接                                                                       |
 |---------------|---------------------------------------|------------------------------------------------------------------------------|
 | **Thread** | 线程管理与任务调度 | [Thread 模块使用指南](example/Thread/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Thread%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
-| **DataTransfer** | 网络与串口通信 | [DataTransfer 模块使用指南](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
+| **DataTransfer** | TCP、UDP、串口、可选 WebSocket | [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md) |
 | **Memory** | 内存管理与数据结构 | [Memory 模块使用指南](example/MemoryManagement/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20Memory%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **LockManager** | RAII 锁管理与并发原语 | [LockManager 模块使用指南](example/LockManager/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20LockManager%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **Logger** | 轻量级多功能日志系统 | [Logger 模块使用指南](example/Logger/LSX_LIB%E5%B7%A5%E5%85%B7%E5%BA%93Logger%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
@@ -432,11 +192,12 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 | **StateMachine** | 通用可扩展有限状态机 | [StateMachine 模块使用指南](example/StateMachine/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20StateMachine%20%E6%A8%A1%E5%9D%97%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) |
 | **Channel** | 有界线程间消息队列与关闭排空 | [Channel 模块使用指南](example/Channel/README.md) |
 
+
 ## 项目状态与贡献
 
-- **当前版本**：v0.8.2
-- **模块数**：18 个自研模块 + Config/INIReader 等既有组件
-- **测试用例**：304 个
+- **当前版本**：v0.8.4
+- **模块数**：18 个；WebSocket 为 DataTransfer 可选功能，另附 HTTP／JSON／SQLite 等组件
+- **测试覆盖**：功能入口与限制见 [示例功能验证说明](examples/README.md)，平台不可用项不计为通过。
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
 
 ## 构建方式（v3.0 构建系统）
@@ -446,8 +207,19 @@ auto g = LSX_LIB::Compress::gzipCompress(payload);      // 带 CRC32 校验
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.2（带 SOVERSION 软链）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.4（核心 SONAME 提升为 liblsx.so.2）
 ```
+
+### 启用 WebSocket（可选）
+
+```bash
+cmake -S . -B build/ws -DENABLE_WEBSOCKET=ON -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
+cmake --build build/ws --target lsx_websocket_tests example_websocket -j 2
+(cd build/ws && ctest --output-on-failure -R '^(lsx_websocket_tests|example_websocket)$')
+```
+
+需要 Boost 1.74+ 头文件；独立产出 `liblsx_websocket`，不额外链接 Boost 动态库。默认构建仍不需要 Boost。
+一键构建可用 `./build_all.sh -p x86 --websocket --examples -j2`。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
 
 ### 交叉编译（x86 / arm32 / arm64）
 编译器选择已交给标准 toolchain 文件（`toolchains/*.cmake`），不再硬编码路径：
@@ -462,9 +234,9 @@ arm32 同理，toolchain 前缀可通过 `-DARM32_TOOLCHAIN_PREFIX=...` 覆盖�
 ### TARGET_TYPE 选项
 - `both`（默认）：同时构建 `lsx_static` 与 `lsx_shared`
 - `static` / `shared`：只构建其一
-- `executable`：把库源码编译为可执行文件（旧行为兼容）
+- 如需生成可执行示例，请启用 `BUILD_EXAMPLES=ON`；库目标不再支持缺少 `main()` 的 `TARGET_TYPE=executable`。
 
-启用 `ENABLE_TESTS` 或 `BUILD_EXAMPLES` 时，`both` 和 `static` 模式链接静态库，`shared` 模式链接动态库。
+启用 `ENABLE_TESTS` 或 `BUILD_EXAMPLES` 时，`both` 和 `static` 模式链接静态库，`shared` 模式链接动态库。v0.8.4 更改了部分 C++ 类布局，从 v0.8.3 或候选包升级请重新编译应用和所有依赖该库的组件。
 
 ### 集成到其他 CMake 项目
 
@@ -482,41 +254,57 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 ## 测试
 
-库根目录 tests/ 内置深度测试套件，覆盖全部 18 个模块。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
+库根目录 tests/ 内置深度测试套件，覆盖 18 个模块；启用 WebSocket 后追加独立专项。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
 
     mkdir -p build && cd build
     cmake .. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both -DENABLE_TESTS=ON
     make -j
     ctest --output-on-failure          # 或直接 ./x86/bin/lsx_tests
 
-覆盖内容：
+测试文件和覆盖内容（点击查看断言；实际用例数以本次构建运行结果为准）：
 
-| 测试文件 | 用例数 | 覆盖模块 |
-|----------|--------|----------|
-| test_thread.cpp | 21 | 线程生命周期/调度/线程池并发关闭 |
-| test_timer.cpp | 19 | TimerWheel/Stopwatch/Deadline |
-| test_datatransfer.cpp | 11 | TCP/UDP 回环、广播、多播、串口 |
-| test_lock.cpp | 9 | 全锁类型/Condition/MultiLockGuard |
-| test_memory.cpp | 15 | Buffer/Pipe/FIFO/队列/SharedMemory |
-| test_logger.cpp | 4 | 级别过滤/轮转/并发写入 |
-| test_eventbus.cpp | 13 | 发布订阅/嵌套分发/句柄语义 |
-| test_serialize.cpp | 21 | varint/TLV/损坏输入/协议演化 |
-| test_ipc.cpp | 10 | UDS 回环/大载荷/超时/断线 |
-| test_result.cpp | 12 | Result 全语义/void 特化/map |
-| test_bus.cpp | 17 | I2C/SPI 注入 fd 路径 |
-| test_protocol.cpp | 14 | 帧头帧尾/粘包半包/转义/校验 |
-| test_checksum.cpp | 10 | CRC8/16/32 标准向量 |
-| test_crypto.cpp | 19 | AES 标准向量/SHA-256/HMAC/编码 |
-| test_compress.cpp | 14 | DEFLATE/zlib/gzip/RLE 回环 |
-| test_config.cpp / test_configstore.cpp | 25 | INIReader 与 ConfigStore 绑定/回调 |
-| test_statemachine.cpp | 25 | 泛型 FSM/层次/超时/重入/并发 |
-| test_interfaces.cpp / test_gapfill.cpp | 15 | 头文件自包含/接口回归/补盲 |
-| test_review_fixes.cpp | 15 | 已修复问题的回归验证 |
-| test_channel.cpp | 9 | 容量/超时/关闭排空/多生产者多消费者 |
+| 测试文件 | 覆盖模块 |
+|----------|----------|
+| [test_thread.cpp](tests/test_thread.cpp) | 线程生命周期/调度/线程池并发关闭 |
+| [test_timer.cpp](tests/test_timer.cpp) | TimerWheel/Stopwatch/Deadline |
+| [test_datatransfer.cpp](tests/test_datatransfer.cpp) | TCP/UDP 回环、广播、多播、串口 |
+| [test_lock.cpp](tests/test_lock.cpp) | 全锁类型/Condition/MultiLockGuard |
+| [test_memory.cpp](tests/test_memory.cpp) | Buffer/Pipe/FIFO/队列/SharedMemory |
+| [test_logger.cpp](tests/test_logger.cpp) | 级别过滤/轮转/并发写入 |
+| [test_eventbus.cpp](tests/test_eventbus.cpp) | 发布订阅/嵌套分发/句柄语义 |
+| [test_serialize.cpp](tests/test_serialize.cpp) | varint/TLV/损坏输入/协议演化 |
+| [test_ipc.cpp](tests/test_ipc.cpp) | UDS 回环/大载荷/超时/断线 |
+| [test_result.cpp](tests/test_result.cpp) | Result 全语义/void 特化/map |
+| [test_bus.cpp](tests/test_bus.cpp) | I2C/SPI 注入 fd 路径 |
+| [test_protocol.cpp](tests/test_protocol.cpp) | 帧头帧尾/粘包半包/转义/校验 |
+| [test_checksum.cpp](tests/test_checksum.cpp) | CRC8/16/32 标准向量 |
+| [test_crypto.cpp](tests/test_crypto.cpp) | AES 标准向量/SHA-256/HMAC/编码 |
+| [test_compress.cpp](tests/test_compress.cpp) | DEFLATE/zlib/gzip/RLE 回环 |
+| [test_config.cpp](tests/test_config.cpp) / [test_configstore.cpp](tests/test_configstore.cpp) | INIReader 与 ConfigStore 绑定/回调 |
+| [test_statemachine.cpp](tests/test_statemachine.cpp) | 泛型 FSM/层次/超时/重入/并发 |
+| [test_interfaces.cpp](tests/test_interfaces.cpp) / [test_gapfill.cpp](tests/test_gapfill.cpp) | 头文件自包含/接口回归/补盲 |
+| [test_review_fixes.cpp](tests/test_review_fixes.cpp) | 已修复问题的回归验证 |
+| [test_channel.cpp](tests/test_channel.cpp) | 容量/超时/关闭排空/多生产者多消费者 |
+| [test_websocket.cpp](tests/test_websocket.cpp)（可选） | 回环、消息上限、Origin/路径校验、关闭和超时 |
 
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
 ## 更新日志
+
+### v0.8.4（正式版）
+
+- 修订 UDP 截断、I²C 事务完成计数、gzip 多成员和日志轮转；同步资源所有权、订阅退订、定时状态与协议回调重入约定。
+- 核心动态库 SONAME 为 `liblsx.so.2`，WebSocket 扩展为 `liblsx_websocket.so.1`。沿用原说明目录，详见[整改对照](docs/REMEDIATION.md)。
+
+- WebSocket 并入 DataTransfer，保留旧源码入口，并用独立扩展库避免动态库变体冲突。
+- 修订 TCP／UDP 超时、连接和空报文处理；修订线程、定时器、EventBus、IPC 和共享内存的生命周期边界。
+- 加固打包隔离，拆分 WebSocket 专项，补充示例功能核对和平台验收说明。修复同型 `Result<T,T>` 和长度帧末尾转义的边界行为。
+
+### v0.8.3
+
+- 新增可选 WebSocket 客户端与监听端，提供独立消息接口和 Boost.Beast 后端，不改动原有 DataTransfer API。
+- 新增完整模块导航、WebSocket 使用指南、回显示例、5 项专项测试和 Linux 发布打包入口。
+- 默认构建继续关闭 WebSocket；启用后支持明文 `ws://`，不包含原生 TLS。发布包、验证范围及旧系统兼容说明见 [RELEASE.md](RELEASE.md)。
 
 ### v0.8.2
 

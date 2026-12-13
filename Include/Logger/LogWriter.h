@@ -15,7 +15,7 @@
  * - **抽象输出接口**: 定义日志输出的标准接口，支持多态。
  * - **控制台输出**: ConsoleWriter 实现将日志写入控制台。
  * - **文件输出**: FileWriter 实现将日志写入文件，支持文件路径和最大行数配置。
- * - **文件轮转**: FileWriter 在达到最大行数时，会将当前文件内容清空（或进行更复杂的轮转逻辑，此处实现为清空）并重新开始写入。
+ * - **文件轮转**: FileWriter 超限时通过同目录临时快照替换，保留最近 N 个物理行。
  * - **刷新**: FileWriter 提供 Flush 方法，强制将缓冲区内容写入文件。
  *
  * ### 使用示例
@@ -31,7 +31,7 @@
  * // 示例：直接使用 ConsoleWriter
  * void use_console_writer() {
  * LSX_LIB::Logger::ConsoleWriter console_writer;
- * console_writer.Write("This message goes to the console.\n");
+ * console_writer.Write("This message goes to the console.");
  * }
  *
  * // 示例：直接使用 FileWriter
@@ -41,13 +41,13 @@
  *
  * std::cout << "Writing to file..." << std::endl;
  * for (int i = 0; i < 10; ++i) {
- * file_writer.Write("Line " + std::to_string(i) + "\n");
+ * file_writer.Write("Line " + std::to_string(i));
  * std::this_thread::sleep_for(std::chrono::milliseconds(10)); // 模拟写入间隔
  * }
  *
  * file_writer.Flush(); // 强制刷新缓冲区到文件
  * std::cout << "Finished writing to file. Check test_log.txt" << std::endl;
- * // 文件内容应该只有最后 5 行 (取决于 RotateLogs 的具体实现)
+ * // 文件内容应该只有最后 5 行
  * }
  *
  * int main() {
@@ -66,14 +66,15 @@
  * ### 注意事项
  * - **抽象基类**: LogWriter 是一个抽象基类，不能直接实例化。
  * - **Logger 内部使用**: 这些输出器通常由 Logger 类内部根据配置动态创建和管理。应用程序代码一般通过 Logger 接口进行日志记录。
- * - **线程安全**: LogWriter 接口本身不保证线程安全。具体的实现类（ConsoleWriter, FileWriter）需要在其 Write 方法内部处理线程安全问题。在 FileWriter 中，对文件流和行缓冲区的并发访问需要保护（虽然 Logger 类通常会提供外部锁）。
- * - **文件轮转实现**: 示例代码中的 FileWriter 使用 std::deque 作为行缓冲区，并在达到最大行数时调用 `RotateLogs`。`RotateLogs` 的具体实现（如清空文件、重命名旧文件等）决定了日志轮转的行为。当前示例注释中描述的是清空文件。
- * - **Flush**: Flush 方法对于文件输出很重要，确保缓冲的数据被写入磁盘。在程序正常退出前或重要事件后应考虑调用。
+ * - **线程安全**: 同进程规范化路径、相同上限的 FileWriter 共享写入锁和滚动状态，不支持外部程序同时写入。
+ * - **文件轮转实现**: 同目录临时快照写入、刷新和关闭均成功后才替换原文件；失败后查询 ErrorCount()。
+ * - **Flush**: 每次写入即刷新并关闭，Flush 等在途写入，不提供断电持久性保证。
  */
 
 #ifndef LSX_LIB_LOGGER_LOG_WRITER_H
 #define LSX_LIB_LOGGER_LOG_WRITER_H
 #pragma once
+#include <memory>
 #include <string>
 #include <fstream>
 #include <iostream>
@@ -161,7 +162,7 @@ namespace LSX_LIB {
             FileWriter(const std::string& filepath, int max_lines);
             /**
              * @brief 析构函数。
-             * 在对象销毁时自动调用 Flush()，确保所有缓冲的日志都被写入文件，并关闭文件流。
+             * 释放当前写入器持有的共享状态；每次 Write 已刷新并关闭。
              */
             ~FileWriter() override;
 
@@ -179,39 +180,15 @@ namespace LSX_LIB {
              */
             void Flush() override;
 
-        private:
-            /**
-             * @brief 日志文件的路径。
-             */
-            std::string filepath_;
-            /**
-             * @brief 日志文件的最大行数。
-             * 达到此行数时会触发文件轮转。
-             */
-            int max_lines_;
-            /**
-             * @brief 输出文件流。
-             * 用于将日志文本写入文件。
-             */
-            std::ofstream file_stream_;
-            /**
-             * @brief 行缓冲区。
-             * 使用 deque 实现一个简单的环形缓冲区，用于存储最近的日志行，以便在达到最大行数时进行轮转。
-             */
-            std::deque<std::string> line_buffer_; // 用于实现行数限制和轮转
+            /// 当前共享文件输出器自创建以来的失败次数。无效路径或配置冲突返回 1。
+            std::size_t ErrorCount() const;
 
-            /**
-             * @brief 打开日志文件。
-             * 尝试以追加模式打开日志文件。
-             */
-            void OpenFile();
-            /**
-             * @brief 轮转日志文件。
-             * 当日志行数达到 max_lines_ 时调用。
-             * 此处实现通常是将 line_buffer_ 中的内容写入文件，并可能清空文件或重命名旧文件。
-             * (具体轮转逻辑取决于实现细节，例如简单清空文件或更复杂的编号/日期轮转)。
-             */
-            void RotateLogs(); // 将缓冲区内容写入文件
+            FileWriter(const FileWriter&) = delete;
+            FileWriter& operator=(const FileWriter&) = delete;
+
+        private:
+            struct State;
+            std::shared_ptr<State> state_;
         };
 
     } // namespace Logger

@@ -57,6 +57,7 @@ namespace LSX_LIB::Thread
         });
 
         std::lock_guard<std::mutex> lock(tasks->mutex);
+        if (!tasks->stopping.empty()) return;
         tasks->active.push_back(worker);
         try
         {
@@ -71,13 +72,35 @@ namespace LSX_LIB::Thread
 
     void Scheduler::shutdown()
     {
-        std::vector<std::shared_ptr<ThreadWrapper>> active;
+        auto tasks = tasks_;
         {
-            std::lock_guard<std::mutex> lock(tasks_->mutex);
-            active.swap(tasks_->active);
+            // 工作线程不能等待正在 join 它的外部调用者，也不能相互 join。
+            std::lock_guard<std::mutex> lock(tasks->mutex);
+            const auto self = [](const auto& task) {
+                return task.get() == ThreadWrapper::current_worker_;
+            };
+            if (std::any_of(tasks->stopping.begin(), tasks->stopping.end(), self))
+                return; // 外部调用者已向整组发送停止请求。
+            if (std::any_of(tasks->active.begin(), tasks->active.end(), self))
+            {
+                for (const auto& worker : tasks->active) worker->requestStop();
+                return; // active 仍可被外部 shutdown 找到，直至回调真正退出。
+            }
         }
-        // 回调可能调用调度器，释放任务列表锁后再等待线程。
-        for (const auto& worker : active)
-            worker->stop();
+        std::vector<std::shared_ptr<ThreadWrapper>> finished;
+        std::lock_guard<std::mutex> join(tasks->join_mutex);
+        {
+            std::lock_guard<std::mutex> lock(tasks->mutex);
+            tasks->stopping.swap(tasks->active);
+            for (const auto& worker : tasks->stopping) worker->requestStop();
+        }
+        // 该批包装器只由本调度器管理，均已请求停止。仅汇合线程，
+        // 跳过尚未开始的闭包交给 finished，等 join_mutex 解锁后再析构。
+        for (const auto& worker : tasks->stopping)
+            if (worker->worker_.joinable()) worker->worker_.join();
+        {
+            std::lock_guard<std::mutex> lock(tasks->mutex);
+            finished.swap(tasks->stopping);
+        }
     }
 }

@@ -7,16 +7,17 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_compress lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_compress|verify_example_compress)$')
+(cd build/examples && ctest --output-on-failure -R '^example_compress$')
+./build/examples/x86/bin/lsx_tests test_compress.cpp
 ```
 
 [可运行源码](../../examples/example_compress.cpp) · [验证入口和环境要求](../../examples/README.md)
 
 ### 先确认收发双方约定的格式
 
-裸 DEFLATE 对应 `deflate/inflate`，zlib 封装对应 `zlibCompress/zlibDecompress`，gzip 对应 `gzipCompress/gzipDecompress`。这三个格式需要各自配对。RLE 将连续同值字节压成计数和值，适合长重复段。原始数据重复度低时，压缩结果可能更大。
+裸 DEFLATE 对应 `deflate/inflate`，zlib 封装对应 `zlibCompress/zlibDecompress`，gzip 对应 `gzipCompress/gzipDecompress`。这三个格式需要各自配对。RLE 将连续同值字节压成值和计数，适合长重复段。原始数据重复度低时，压缩结果可能更大。
 
-验证时检查解压后的字节内容。成功得到空内容和失败时都可能返回空向量，业务协议应单独约定空输入。内置解码上限为 64 MiB。 `inflate` 的 `expected_size` 用于给出初始分配大小，输出仍可增长。业务所需的更小消息上限应在读取前校验协议长度，并在解码后检查实际长度。示例验证四种回环、CRC32 和 Adler32 验证向量，以及 gzip 校验失败；专项用例还覆盖 RLE 长段、错误计数和 zlib 损坏数据。
+验证时检查解压后的字节内容。旧接口用空向量表示空结果或失败；要区分两者请用下方的 `encode/decode`。所有解码接口的原文上限为 64 MiB。`inflate` 的 `expected_size` 仅为初始分配提示，不是长度断言；协议声明的原文长度仍需核验。旧编码器允许给其他工具生成超过此原文上限的数据；同库回环请用一致的原文预算，超出时先分块。示例验证四种回环、CRC32 和 Adler32 验证向量，以及 gzip 校验失败；专项用例还覆盖 RLE 长段、错误计数和 zlib 损坏数据。
 
 
 ## 模块概述
@@ -31,13 +32,35 @@ Compress 提供 DEFLATE 系压缩与轻量 RLE。DEFLATE 基于 vendor 的 **min
 | rleEncode / rleDecode | 自定义 [value,count] | 极轻量，重复数据专用 |
 | crc32 / adler32 | 校验和 | 复用 miniz 实现 |
 
-所有接口失败返回**空 vector**（不抛异常）。压缩级别 Level：NoCompression(0) / Fastest(1) / Default(6) / Best(10)。
+旧编解码接口失败返回**空 vector**，校验和返回整数；包含容器的接口可能抛出分配或长度异常。压缩级别 Level：NoCompression(0) / Fastest(1) / Default(6) / Best(10)。
 
 ## 使用示例
+
+### 先学带状态的配对接口（v0.8.4）
 
 ```cpp
 #include "Compress/Compress.h"
 using namespace LSX_LIB::Compress;
+
+int main() {
+    constexpr std::size_t budget = 1024; // 原文最多 1024 字节，不是压缩包长度
+    const std::vector<std::uint8_t> raw{}; // 合法的空文件
+    auto packed = encode(Format::Gzip, raw, budget);
+    if (!packed.ok()) return 1;
+    auto plain = decode(Format::Gzip, packed.data, budget);
+    if (!plain.ok()) return 2;
+    return plain.data == raw ? 0 : 3;
+}
+```
+
+将 `Format::Gzip` 换为 `RawDeflate`、`Zlib` 或 `Rle` 即可使用其他格式。`maxPlain` 默认且最多 64 MiB，传 0 只允许空原文；多成员 gzip 共用这一上限。该预算限制结果长度，不是进程总内存限制。空原文生成标准空流，RLE 为空序列。`Status::LimitExceeded` 表示超限，`InvalidData` 表示格式或校验错误，`CodecError` 表示底层编解码器错误；失败不交付部分结果。
+
+### 已有向量接口
+
+```cpp
+#include "Compress/Compress.h"
+using namespace LSX_LIB::Compress;
+std::vector<std::uint8_t> data{1,2,3}, samples{7,7,7,7};
 
 // 原始 DEFLATE
 auto c = deflate(data, Level::Best);
@@ -59,9 +82,9 @@ auto s = rleDecode(r);
 
 ## 实现要点
 
-- **inflate 自动扩容**：miniz 的 MZ_FINISH 在输出缓冲扩容后无法续解，本模块用 MZ_NO_FLUSH 循环驱动，输出满自动翻倍（上限 64MB），输入耗尽才结束。
+- **inflate 自动扩容**：miniz 的 MZ_FINISH 在输出缓冲扩容后无法续解，本模块用 MZ_NO_FLUSH 循环驱动，按需增加输出空间，收到流结束标志才算成功。原始 DEFLATE 和 zlib 只接受单流，不接受流后附加数据。
 - **zlib 尾部校验**：zlib 流必须等 MZ_STREAM_END 才算完成（Adler-32 校验），不能因输入耗尽提前退出。
-- **gzip 完整性**：解压后校验 CRC32 与 ISIZE，任一不符返回空。
+- **gzip 完整性**：逐成员校验可选头 CRC、CRC32 与 ISIZE，顺序合并原文。任何成员失败均不交付部分结果。
 - **RLE 边界**：count 上限 255，count=0 或奇数长度输入拒绝；不重复数据会膨胀（最差 2 倍）。
 
 ## 选型建议
@@ -70,8 +93,20 @@ auto s = rleDecode(r);
 |------|------|
 | 与 PC/网络互操作 | zlib / gzip |
 | 板内存储、追求最小体积 | 原始 deflate |
-| MCU 无堆、重复度高的数据 | RLE |
+| MCU 无堆、重复度高的数据 | 仅 `rleEncodeTo` / `rleDecodeTo`，普通向量接口仍使用堆 |
 | 需要校验压缩完整性 | gzip（自带 CRC32）或 zlib（Adler-32） |
+
+**固定缓冲区示例**：输入和输出区域不得重叠；失败时 `written` 为 0，忽略整个输出区。预留空间不足时返回 `Status::BufferTooSmall`。
+
+```cpp
+const std::uint8_t raw[]{4, 4, 4, 4};
+std::uint8_t packed[2], restored[4];
+auto enc = LSX_LIB::Compress::rleEncodeTo(raw, sizeof raw, packed, sizeof packed);
+if (enc.ok()) {
+    auto dec = LSX_LIB::Compress::rleDecodeTo(packed, enc.written, restored, sizeof restored);
+    if (dec.ok()) { /* 使用 restored 的前 dec.written 字节 */ }
+}
+```
 
 ## 与 Serialize / DataTransfer 组合
 

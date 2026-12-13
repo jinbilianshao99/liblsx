@@ -5,6 +5,8 @@
 #include "Config/ConfigStore.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <exception>
 #include <cctype>
 #include <cstdlib>
 #include <cstdio>
@@ -33,7 +35,70 @@ std::string lowerCopy(std::string s)
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
+
+// 只有需要保护的值才用带标记的引号，普通的路径与旧版引号仍按原始文本读取。
+constexpr char quotedPrefix[] = "@lsx:\"";
+std::string encodeValue(const std::string& value)
+{
+    const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)); };
+    if (value.empty()) return {};
+    bool protect = value.rfind(quotedPrefix, 0) == 0 || space(value.front()) ||
+                   space(value.back()) || value.find_first_of("\r\n") != std::string::npos;
+    for (std::size_t i = 1; !protect && i < value.size(); ++i)
+        protect = (value[i] == '#' || value[i] == ';') && space(value[i - 1]);
+    if (!protect) return value;
+    std::string out = quotedPrefix;
+    for (char c : value)
+    {
+        switch (c)
+        {
+            case '\r': out += "\\r"; break;
+            case '\n': out += "\\n"; break;
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            default: out += c;
+        }
+    }
+    return out + '"';
+}
+
+bool decodeValue(const std::string& value, std::string& result)
+{
+    for (std::size_t i = sizeof(quotedPrefix) - 1; i < value.size(); ++i)
+    {
+        const char c = value[i];
+        if (c == '"')
+        {
+            ++i;
+            if (i == value.size()) return true;
+            if (!std::isspace(static_cast<unsigned char>(value[i]))) return false;
+            i = value.find_first_not_of(" \t\f\v", i);
+            return i == std::string::npos || value[i] == '#' || value[i] == ';';
+        }
+        if (c != '\\') { result += c; continue; }
+        if (++i == value.size()) return false;
+        switch (value[i])
+        {
+            case 'r': result += '\r'; break;
+            case 'n': result += '\n'; break;
+            case '\\': case '"': result += value[i]; break;
+            default: return false;
+        }
+    }
+    return false;
+}
+thread_local unsigned callbackDepth = 0;
 } // namespace
+
+struct ConfigStore::CallbackSlot
+{
+    explicit CallbackSlot(ChangeCallback fn) : callback(std::move(fn)) {}
+    const ChangeCallback callback;
+    std::mutex mutex;
+    std::condition_variable idle;
+    bool enabled = true;
+    std::size_t running = 0;
+};
 
 std::string ConfigStore::trim(const std::string& s)
 {
@@ -56,14 +121,15 @@ std::string ConfigStore::valueToString(std::int64_t v)
 std::string ConfigStore::valueToString(double v)
 {
     std::ostringstream oss;
-    oss << std::setprecision(15) << v;
+    oss << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
     return oss.str();
 }
 
-void ConfigStore::ensureSection(const std::string& section)
+const std::string& ConfigStore::ensureSection(const std::string& section)
 {
-    if (std::find(section_order_.begin(), section_order_.end(), section) == section_order_.end())
-        section_order_.push_back(section);
+    const auto result = section_names_.emplace(lowerCopy(section), section);
+    if (result.second) section_order_.push_back(section);
+    return result.first->second;
 }
 
 // ---------- 解析/序列化 ----------
@@ -74,6 +140,7 @@ OpResult ConfigStore::loadFromString(const std::string& content)
     std::map<std::string, std::string> parsed_values;
     std::map<std::string, std::string> parsed_section_of_key;
     std::vector<std::string> new_sections;
+    std::map<std::string, std::string> names;
     std::istringstream in(content);
     std::string line, current_section;
     int lineno = 0;
@@ -89,8 +156,9 @@ OpResult ConfigStore::loadFromString(const std::string& content)
             current_section = trim(t.substr(1, t.size() - 2));
             if (current_section.empty())
                 return Result::Err("空节名，第 " + std::to_string(lineno) + " 行");
-            if (std::find(new_sections.begin(), new_sections.end(), current_section) == new_sections.end())
-                new_sections.push_back(current_section);
+            const auto name = names.emplace(lowerCopy(current_section), current_section);
+            if (name.second) new_sections.push_back(current_section);
+            current_section = name.first->second;
             continue;
         }
 
@@ -103,56 +171,72 @@ OpResult ConfigStore::loadFromString(const std::string& content)
         if (current_section.empty())
             return Result::Err("键出现在任何节之前，第 " + std::to_string(lineno) + " 行");
 
-        // 去掉行尾注释（仅当 ; 或 # 前有空白时才视作注释，避免误伤值中的字符）
-        std::size_t comment = std::string::npos;
-        for (std::size_t i = 0; i < val.size(); ++i)
+        if (val.rfind(quotedPrefix, 0) == 0)
         {
-            if ((val[i] == ';' || val[i] == '#') && i > 0 &&
-                std::isspace(static_cast<unsigned char>(val[i - 1])))
-            {
-                comment = i;
-                break;
-            }
+            std::string decoded;
+            if (!decodeValue(val, decoded))
+                return Result::Err("无效的转义值，第 " + std::to_string(lineno) + " 行");
+            val = std::move(decoded);
         }
-        if (comment != std::string::npos) val = trim(val.substr(0, comment));
+        else
+        {
+            // 去掉行尾注释（仅当 ; 或 # 前有空白时才视作注释，避免误伤值中的字符）
+            std::size_t comment = std::string::npos;
+            for (std::size_t i = 0; i < val.size(); ++i)
+            {
+                if ((val[i] == ';' || val[i] == '#') && i > 0 &&
+                    std::isspace(static_cast<unsigned char>(val[i - 1])))
+                {
+                    comment = i;
+                    break;
+                }
+            }
+            if (comment != std::string::npos) val = trim(val.substr(0, comment));
+        }
 
         const auto k = makeKey(current_section, key);
         parsed_values[k] = val;
         parsed_section_of_key[k] = current_section;
     }
 
-    std::vector<std::pair<ChangeCallback, ChangeEvent>> notifications;
-    std::vector<std::pair<std::function<void(const std::string&)>, std::string>> pending_bindings;
+    CallbackList listeners;
+    std::vector<ChangeEvent> events;
     {
         std::unique_lock<std::shared_mutex> lock(mtx_);
-        const auto notify = [&](const std::string& composite, const std::string& section,
-                                const std::string& old_value, const std::string& new_value) {
-            const ChangeEvent event{section, composite.substr(makeKey(section, "").size()),
-                                    old_value, new_value};
-            for (const auto& entry : callbacks_)
-                if (entry.second) notifications.emplace_back(entry.second, event);
-        };
-        for (const auto& [key, value] : parsed_values)
+        listeners = snapshotCallbacks();
+        if (!listeners.empty())
         {
-            const auto old = values_.find(key);
-            if (old == values_.end() || old->second != value)
-                notify(key, parsed_section_of_key.at(key),
-                       old == values_.end() ? std::string{} : old->second, value);
-        }
-        for (const auto& [key, value] : values_)
-            if (!parsed_values.count(key)) notify(key, section_of_key_.at(key), value, {});
-
-        for (const auto& [key, binding] : bindings_)
-        {
-            const auto it = parsed_values.find(key);
-            if (it != parsed_values.end()) pending_bindings.emplace_back(binding, it->second);
+            for (const auto& [key, value] : parsed_values)
+            {
+                const auto old = values_.find(key);
+                if (old != values_.end() && old->second == value) continue;
+                const auto& section = parsed_section_of_key.at(key);
+                const bool added = old == values_.end();
+                events.push_back({section, key.substr(makeKey(section, "").size()),
+                                  added ? std::string{} : old->second, value,
+                                  added ? ChangeEvent::Kind::Added : ChangeEvent::Kind::Updated});
+            }
+            for (const auto& [key, value] : values_)
+            {
+                if (parsed_values.count(key)) continue;
+                const auto& section = section_of_key_.at(key);
+                events.push_back({section, key.substr(makeKey(section, "").size()), value, {},
+                                  ChangeEvent::Kind::Removed});
+            }
         }
         values_.swap(parsed_values);
         section_of_key_.swap(parsed_section_of_key);
         section_order_.swap(new_sections);
+        section_names_.swap(names);
+        // 绑定仅含内置数值和 std::string 赋值，不调用用户回调。
+        // 与提交、解绑使用同一把写锁，旧提交不能在解绑返回后写入。
+        for (const auto& [key, binding] : bindings_)
+        {
+            const auto it = values_.find(key);
+            if (it != values_.end()) binding(it->second);
+        }
     }
-    for (auto& [binding, value] : pending_bindings) binding(value);
-    for (auto& [callback, event] : notifications) callback(event);
+    notify(listeners, events);
     return OpResult();
 }
 
@@ -179,19 +263,12 @@ std::string ConfigStore::toString() const
         const auto key = k.substr(makeKey(sec, "").size());
         by_section[sec].push_back({key, v});
     }
-    std::vector<std::string> order = section_order_;
-    for (const auto& [sec, dummy] : by_section)
-    {
-        (void)dummy;
-        if (std::find(order.begin(), order.end(), sec) == order.end()) order.push_back(sec);
-    }
-
-    for (const auto& sec : order)
+    for (const auto& sec : section_order_)
     {
         auto it = by_section.find(sec);
         if (it == by_section.end() || it->second.empty()) continue;
         out << "[" << sec << "]" << std::endl;
-        for (const auto& [k, v] : it->second) out << k << " = " << v << std::endl;
+        for (const auto& [k, v] : it->second) out << k << " = " << encodeValue(v) << "\n";
         out << std::endl;
     }
     return out.str();
@@ -270,28 +347,19 @@ std::string ConfigStore::getString(const std::string& section, const std::string
 std::int64_t ConfigStore::getInt(const std::string& section, const std::string& key,
                                  std::int64_t default_value) const
 {
-    std::string v = getString(section, key, {});
-    if (v.empty()) return default_value;
-    try { return std::stoll(v, nullptr, 0); } catch (...) { return default_value; }
+    return parseValue<std::int64_t>(getString(section, key), default_value);
 }
 
 double ConfigStore::getDouble(const std::string& section, const std::string& key,
                               double default_value) const
 {
-    std::string v = getString(section, key, {});
-    if (v.empty()) return default_value;
-    try { return std::stod(v); } catch (...) { return default_value; }
+    return parseValue<double>(getString(section, key), default_value);
 }
 
 bool ConfigStore::getBool(const std::string& section, const std::string& key,
                           bool default_value) const
 {
-    std::string v = getString(section, key, {});
-    if (v.empty()) return default_value;
-    std::string t = lowerCopy(trim(v));
-    if (t == "true" || t == "yes" || t == "on" || t == "1") return true;
-    if (t == "false" || t == "no" || t == "off" || t == "0") return false;
-    return default_value;
+    return parseValue<bool>(getString(section, key), default_value);
 }
 
 // ---------- 写入 ----------
@@ -299,34 +367,25 @@ bool ConfigStore::getBool(const std::string& section, const std::string& key,
 void ConfigStore::set(const std::string& section, const std::string& key,
                       const std::string& value)
 {
-    std::function<void(const std::string&)> binding;
-    std::vector<ChangeCallback> cbs;
-    std::string old;
-    bool changed = false;
+    CallbackList listeners;
+    std::vector<ChangeEvent> events;
     {
-        // 锁内只改数据并收集待通知项；绑定同步与用户回调在锁外执行——
-        // 回调里调用 set/has/remove 等公开方法不会再造成 shared_mutex 重入死锁
         std::unique_lock<std::shared_mutex> lk(mtx_);
         const auto k = makeKey(section, key);
-        old = values_.count(k) ? values_[k] : std::string{};
-        values_[k] = value;
-        section_of_key_[k] = section;
-        ensureSection(section);
-        auto bit = bindings_.find(k);
-        if (bit != bindings_.end()) binding = bit->second;
-        changed = (old != value);
-        if (changed)
+        const auto old = values_.find(k);
+        const bool added = old == values_.end();
+        if (!callbacks_.empty() && (added || old->second != value))
         {
-            ChangeEvent ev{section, key, old, value};
-            for (auto& entry : callbacks_) if (entry.second) cbs.push_back(entry.second);
+            listeners = snapshotCallbacks();
+            events.push_back({section, key, added ? std::string{} : old->second, value,
+                              added ? ChangeEvent::Kind::Added : ChangeEvent::Kind::Updated});
         }
+        section_of_key_[k] = ensureSection(section);
+        values_[k] = value;
+        auto binding = bindings_.find(k);
+        if (binding != bindings_.end()) binding->second(value);
     }
-    if (binding) binding(value);            // 绑定变量同步（写外部全局变量，无锁）
-    if (changed)
-    {
-        ChangeEvent ev{section, key, old, value};
-        for (auto& cb : cbs) if (cb) cb(ev); // 用户回调锁外执行
-    }
+    notify(listeners, events);
 }
 
 void ConfigStore::set(const std::string& section, const std::string& key, std::int64_t value)
@@ -353,34 +412,26 @@ bool ConfigStore::has(const std::string& section, const std::string& key) const
 bool ConfigStore::hasSection(const std::string& section) const
 {
     std::shared_lock<std::shared_mutex> lk(mtx_);
-    const auto key = lowerCopy(section);
-    return std::any_of(section_order_.begin(), section_order_.end(),
-                       [&](const auto& entry) { return lowerCopy(entry) == key; });
+    return section_names_.count(lowerCopy(section)) != 0;
 }
 
 bool ConfigStore::remove(const std::string& section, const std::string& key)
 {
-    std::vector<ChangeCallback> cbs;
-    std::string old;
-    bool existed = false;
+    CallbackList listeners;
+    std::vector<ChangeEvent> events;
     {
         std::unique_lock<std::shared_mutex> lk(mtx_);
         const auto k = makeKey(section, key);
         auto it = values_.find(k);
         if (it == values_.end()) return false;
-        old = it->second;
+        listeners = snapshotCallbacks();
+        if (!listeners.empty())
+            events.push_back({section, key, it->second, {}, ChangeEvent::Kind::Removed});
         values_.erase(it);
         section_of_key_.erase(k);
-        existed = true;
-        ChangeEvent ev{section, key, old, {}};
-        for (auto& entry : callbacks_) if (entry.second) cbs.push_back(entry.second);
     }
-    if (existed)
-    {
-        ChangeEvent ev{section, key, old, {}};
-        for (auto& cb : cbs) if (cb) cb(ev);
-    }
-    return existed;
+    notify(listeners, events);
+    return true;
 }
 
 void ConfigStore::clear()
@@ -389,6 +440,7 @@ void ConfigStore::clear()
     values_.clear();
     section_of_key_.clear();
     section_order_.clear();
+    section_names_.clear();
     // 绑定保留：clear 后变量仍停留在上次同步值，重新 load/set 会再次同步
 }
 
@@ -409,9 +461,9 @@ std::vector<std::string> ConfigStore::keys(const std::string& section) const
     std::shared_lock<std::shared_mutex> lk(mtx_);
     std::vector<std::string> out;
     const auto prefix = makeKey(section, "");
-    for (const auto& entry : values_)
-        if (entry.first.compare(0, prefix.size(), prefix) == 0)
-            out.push_back(entry.first.substr(prefix.size()));
+    for (auto it = values_.lower_bound(prefix); it != values_.end() &&
+         it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+        out.push_back(it->first.substr(prefix.size()));
     return out;
 }
 
@@ -434,16 +486,76 @@ void ConfigStore::unbindAll()
 std::size_t ConfigStore::onChange(ChangeCallback cb)
 {
     if (!cb) return 0;
+    auto slot = std::make_shared<CallbackSlot>(std::move(cb));
     std::unique_lock<std::shared_mutex> lk(mtx_);
-    std::size_t id = next_cb_id_++;
-    callbacks_[id] = std::move(cb);
+    if (next_cb_id_ == 0) return 0;
+    const auto id = next_cb_id_++;
+    callbacks_.emplace(id, slot);
     return id;
+}
+
+ConfigStore::CallbackList ConfigStore::snapshotCallbacks() const
+{
+    CallbackList snapshot;
+    snapshot.reserve(callbacks_.size());
+    for (const auto& entry : callbacks_) snapshot.push_back(entry.second);
+    return snapshot;
+}
+
+void ConfigStore::notify(const CallbackList& callbacks, const std::vector<ChangeEvent>& events)
+{
+    std::exception_ptr failure;
+    for (const auto& event : events)
+    {
+        for (const auto& slot : callbacks)
+        {
+            {
+                std::lock_guard<std::mutex> guard(slot->mutex);
+                if (!slot->enabled) continue;
+                ++slot->running;
+            }
+            ++callbackDepth;
+            try { slot->callback(event); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+            --callbackDepth;
+            {
+                std::lock_guard<std::mutex> guard(slot->mutex);
+                if (--slot->running == 0 && !slot->enabled) slot->idle.notify_all();
+            }
+        }
+    }
+    // 数据已经提交。通知其余订阅者后，向写入方传播首个回调异常。
+    if (failure) std::rethrow_exception(failure);
+}
+
+ConfigStore::SlotPtr ConfigStore::retireCallback(std::size_t id)
+{
+    SlotPtr slot;
+    {
+        std::unique_lock<std::shared_mutex> lk(mtx_);
+        const auto it = callbacks_.find(id);
+        if (it == callbacks_.end()) return {};
+        slot = std::move(it->second);
+        callbacks_.erase(it);
+        std::lock_guard<std::mutex> guard(slot->mutex);
+        slot->enabled = false;
+    }
+    return slot;
 }
 
 void ConfigStore::removeOnChange(std::size_t id)
 {
-    std::unique_lock<std::shared_mutex> lk(mtx_);
-    callbacks_.erase(id);
+    retireCallback(id);
+}
+
+bool ConfigStore::removeOnChangeAndWait(std::size_t id)
+{
+    if (callbackDepth != 0) return false; // 防止自等待及回调间相互等待
+    auto slot = retireCallback(id);
+    if (!slot) return false;
+    std::unique_lock<std::mutex> lock(slot->mutex);
+    slot->idle.wait(lock, [&] { return slot->running == 0; });
+    return true;
 }
 
 } // namespace Config

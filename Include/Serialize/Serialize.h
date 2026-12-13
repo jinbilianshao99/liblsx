@@ -4,7 +4,7 @@
  * @details 提供 LSX_LIB::Serialize 命名空间下的轻量二进制编解码工具，
  *          面向嵌入式设备间通信协议（配合 DataTransfer 使用）：
  *  - BinaryWriter：写入固定宽度整数（小端）、varint、字符串、字节数组、TLV 字段
- *  - BinaryReader：对称读取；读取失败置 fail 标志而不抛异常，适合解析不可信输入
+ *  - BinaryReader：对称读取；格式错误置 fail 标志；内存分配异常按标准库规则传播
  *
  * ### 编码约定
  *  - 多字节整数一律**小端**（与 x86/ARM 内存布局一致，跨平台传输需统一约定）
@@ -24,12 +24,16 @@
  * LSX_LIB::Serialize::BinaryWriter w;
  * w.writeVarint(42);
  * w.writeString("hello");
- * w.writeField(1, static_cast<std::uint32_t>(7));   // TLV 字段 tag=1
+ * w.writeField(1, std::uint64_t{7});   // TLV 字段 tag=1
  *
- * LSX_LIB::Serialize::BinaryReader r(w.data(), w.size());
+ * LSX_LIB::Serialize::BinaryReader r(w.data());
  * auto v = r.readVarint();            // 42
  * auto s = r.readString();            // "hello"
- * auto [tag, val] = r.readField();    // tag=1, val=7
+ * const auto f = r.readField();
+ * if (!r.fail() && f.tag == 1 && f.type == LSX_LIB::Serialize::WireType::Varint) {
+ *     auto value = f.varint;           // 7
+ *     (void)value;
+ * }
  * @endcode
  */
 #pragma once
@@ -37,6 +41,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <limits>
+#include <functional>
+#include <stdexcept>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -44,6 +50,10 @@
 
 namespace LSX_LIB {
 namespace Serialize {
+
+static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559 &&
+              sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
+              "Serialize requires IEEE-754 binary32 float and binary64 double");
 
 /// TLV 线路类型（对齐 protobuf wire format，便于互操作与未知字段跳过）
 enum class WireType : std::uint8_t
@@ -61,7 +71,8 @@ enum class ReadError : std::uint8_t
     OutOfBounds,     ///< 读取超出缓冲区
     LengthOverflow,  ///< varint 长度超限（>64 位或 > 预留上限）
     BadWireType,     ///< TLV 字段线路类型未知
-    FieldTooLarge    ///< TLV 长度前缀超过缓冲区剩余
+    FieldTooLarge,   ///< 长度前缀字段超过调用者设置的字节上限
+    TagOverflow      ///< TLV 字段编号无法用 uint32_t 表示
 };
 
 /**
@@ -142,7 +153,7 @@ public:
     void writeVarintZZ(std::int64_t v)
     {
         std::uint64_t zz = (static_cast<std::uint64_t>(v) << 1) ^
-                           static_cast<std::uint64_t>(v >> 63);
+                           (v < 0 ? ~std::uint64_t{0} : std::uint64_t{0});
         writeVarint(zz);
     }
 
@@ -157,8 +168,16 @@ public:
 
     void writeBytes(const std::uint8_t* data, std::size_t len)
     {
+        if (len && !data) throw std::invalid_argument("Null byte source");
+        // 写入长度前缀也可能引起扩容，因此别名必须先复制。
+        if (len && aliasesBuffer(data))
+        {
+            const std::vector<std::uint8_t> snapshot(data, data + len);
+            writeBytes(snapshot);
+            return;
+        }
         writeVarint(len);
-        buf_.insert(buf_.end(), data, data + len);
+        if (len) buf_.insert(buf_.end(), data, data + len);
     }
 
     void writeBytes(const std::vector<std::uint8_t>& v)
@@ -168,22 +187,53 @@ public:
 
     // ---- TLV 字段（对齐 protobuf wire format） ----
 
-    /// @brief 写入一个 TLV 字段：varint(tag<<3 | wire_type) + payload
-    /// @note LengthDelimited 载荷带 varint 长度前缀；Fixed32/Fixed64 为定长无前缀
+    /// 原始载荷：定宽为小端字节；Varint 为已编码的单个无符号 LEB128；
+    /// LengthDelimited 不含长度前缀。无效参数在写入键之前抛 invalid_argument。
     void writeField(std::uint32_t tag, WireType type, const std::uint8_t* payload,
                     std::size_t len)
     {
-        writeVarint((static_cast<std::uint64_t>(tag) << 3) |
-                    static_cast<std::uint64_t>(type));
-        if (type == WireType::LengthDelimited)
+        if (len && !payload) throw std::invalid_argument("Null TLV payload");
+        switch (type)
         {
-            writeBytes(payload, len);   // 长度前缀 + 数据
+        case WireType::Fixed32:
+        case WireType::Fixed64:
+            if (len != (type == WireType::Fixed32 ? 4u : 8u))
+                throw std::invalid_argument("Wrong fixed-width TLV size");
+            break;
+        case WireType::LengthDelimited:
+            break;
+        case WireType::Varint:
+            if (len == 0 || len > 10 || payload[len - 1] >= 0x80 ||
+                (len == 10 && payload[9] > 1))
+                throw std::invalid_argument("Expected one encoded TLV varint");
+            for (std::size_t i = 0; i + 1 < len; ++i)
+                if (payload[i] < 0x80)
+                    throw std::invalid_argument("Extra bytes after TLV varint");
+            break;
+        default:
+            throw std::invalid_argument("Unknown TLV wire type");
         }
-        else
+        if (len && aliasesBuffer(payload))
         {
-            // Fixed32/Fixed64：定长载荷，无长度前缀（对齐 protobuf wire format）
-            buf_.insert(buf_.end(), payload, payload + len);
+            const std::vector<std::uint8_t> snapshot(payload, payload + len);
+            writeField(tag, type, snapshot);
+            return;
         }
+        writeKey(tag, type);
+        if (type == WireType::LengthDelimited) writeVarint(len);
+        if (len) buf_.insert(buf_.end(), payload, payload + len);
+    }
+
+    void writeFixed32Field(std::uint32_t tag, std::uint32_t value)
+    {
+        writeKey(tag, WireType::Fixed32);
+        writeU32(value);
+    }
+
+    void writeFixed64Field(std::uint32_t tag, std::uint64_t value)
+    {
+        writeKey(tag, WireType::Fixed64);
+        writeU64(value);
     }
 
     void writeField(std::uint32_t tag, WireType type,
@@ -194,15 +244,13 @@ public:
 
     void writeField(std::uint32_t tag, std::uint64_t varint_value)
     {
-        writeVarint((static_cast<std::uint64_t>(tag) << 3) |
-                    static_cast<std::uint64_t>(WireType::Varint));
+        writeKey(tag, WireType::Varint);
         writeVarint(varint_value);
     }
 
     void writeField(std::uint32_t tag, std::int64_t varint_value)
     {
-        writeVarint((static_cast<std::uint64_t>(tag) << 3) |
-                    static_cast<std::uint64_t>(WireType::Varint));
+        writeKey(tag, WireType::Varint);
         writeVarintZZ(varint_value);
     }
 
@@ -219,23 +267,41 @@ public:
     void clear() { buf_.clear(); }
 
 private:
+    void writeKey(std::uint32_t tag, WireType type)
+    {
+        writeVarint((static_cast<std::uint64_t>(tag) << 3) |
+                    static_cast<std::uint64_t>(type));
+    }
+
+    bool aliasesBuffer(const std::uint8_t* p) const
+    {
+        const std::less<const std::uint8_t*> less;
+        return !buf_.empty() && !less(p, buf_.data()) && less(p, buf_.data() + buf_.size());
+    }
+
     std::vector<std::uint8_t> buf_;
 };
 
 /**
  * @class BinaryReader
- * @brief 二进制读取器：与 BinaryWriter 对称；失败置 fail 标志不抛异常
+ * @brief 借用缓冲区的二进制读取器：格式错误置 fail 标志。
  * @details 面向解析不可信输入（网络对端）：任何越界/格式错误只置 fail，
- * 后续读取返回零值。调用方只需最后检查 fail()/error()。
+ * 后续读取返回零值。使用字段前检查 fail()/error()。内存分配失败仍可抛异常。
  */
 class BinaryReader
 {
 public:
     BinaryReader(const std::uint8_t* data, std::size_t size)
-        : data_(data), size_(size) {}
+        : data_(data), size_(data ? size : 0)
+    {
+        if (!data && size) err_ = ReadError::OutOfBounds;
+    }
 
     explicit BinaryReader(const std::vector<std::uint8_t>& v)
         : data_(v.data()), size_(v.size()) {}
+
+    // 避免从临时容器借用内存。读取完成前保持原容器存活且不修改。
+    BinaryReader(const std::vector<std::uint8_t>&&) = delete;
 
     // ---- 状态 ----
 
@@ -350,8 +416,14 @@ public:
     /// 读取 zigzag 编码的 varint，还原为有符号数
     std::int64_t readVarintZZ()
     {
-        std::uint64_t zz = readVarint();
-        return static_cast<std::int64_t>((zz >> 1) ^ (~(zz & 1) + 1));
+        return decodeZigZag(readVarint());
+    }
+
+    /// 解码已经读取的有符号 TLV 值，不再推进游标。
+    static std::int64_t decodeZigZag(std::uint64_t zz) noexcept
+    {
+        const auto magnitude = static_cast<std::int64_t>(zz >> 1);
+        return (zz & 1) ? -1 - magnitude : magnitude;
     }
 
     // ---- 字符串与字节数组 ----
@@ -391,37 +463,94 @@ public:
         std::vector<std::uint8_t> bytes;               ///< LengthDelimited 载荷
     };
 
-    /// @brief 读取一个 TLV 字段（对齐 protobuf wire format）
+    struct FieldHeader
+    {
+        std::uint32_t tag = 0;
+        WireType type = WireType::Varint;
+    };
+
+    /// 私有 TLV 保留全部 uint32_t 编号；只读键，随后须读取或跳过一次载荷。
+    FieldHeader readFieldHeader()
+    {
+        const auto key = readVarint();
+        if (fail()) return {};
+        if ((key >> 3) > std::numeric_limits<std::uint32_t>::max())
+        {
+            err_ = ReadError::TagOverflow;
+            return {};
+        }
+        const auto type = static_cast<WireType>(key & 0x07);
+        if (type != WireType::Varint && type != WireType::Fixed32 &&
+            type != WireType::Fixed64 && type != WireType::LengthDelimited)
+        {
+            err_ = ReadError::BadWireType;
+            return {};
+        }
+        return {static_cast<std::uint32_t>(key >> 3), type};
+    }
+
+    /// max_bytes 只限制 LengthDelimited 载荷。格式错误或超限后检查 fail()。
+    Field readFieldPayload(FieldHeader header,
+                           std::size_t max_bytes = std::numeric_limits<std::size_t>::max())
+    {
+        return consumeField(header, max_bytes, true);
+    }
+
+    /// 跳过载荷，不为未知字段复制数据。成功返回 true。
+    bool skipFieldPayload(FieldHeader header,
+                          std::size_t max_bytes = std::numeric_limits<std::size_t>::max())
+    {
+        consumeField(header, max_bytes, false);
+        return !fail();
+    }
+
     Field readField()
     {
+        return readFieldPayload(readFieldHeader());
+    }
+
+    Field readFieldLimited(std::size_t max_bytes)
+    {
+        return readFieldPayload(readFieldHeader(), max_bytes);
+    }
+
+private:
+    Field consumeField(FieldHeader header, std::size_t max_bytes, bool copy_bytes)
+    {
         Field f;
-        std::uint64_t key = readVarint();
         if (fail()) return f;
-        f.tag = static_cast<std::uint32_t>(key >> 3);
-        auto wt = static_cast<WireType>(key & 0x07);
-        f.type = wt;
-        switch (wt)
+        f.tag = header.tag;
+        f.type = header.type;
+        switch (header.type)
         {
-        case WireType::Varint:
-            f.varint = readVarint();
-            break;
-        case WireType::Fixed64:
-            if (check(8)) { f.varint = readU64(); }
-            break;
-        case WireType::Fixed32:
-            if (check(4)) { f.varint = readU32(); }
-            break;
+        case WireType::Varint: f.varint = readVarint(); break;
+        case WireType::Fixed64: f.varint = readU64(); break;
+        case WireType::Fixed32: f.varint = readU32(); break;
         case WireType::LengthDelimited:
-            f.bytes = readBytes();
+        {
+            const auto len = readVarint();
+            if (fail()) break;
+            if (len > std::numeric_limits<std::size_t>::max())
+            {
+                err_ = ReadError::LengthOverflow;
+                break;
+            }
+            const auto n = static_cast<std::size_t>(len);
+            if (n > max_bytes)
+            {
+                err_ = ReadError::FieldTooLarge;
+                break;
+            }
+            if (!check(n)) break;
+            if (copy_bytes && n) f.bytes.assign(data_ + pos_, data_ + pos_ + n);
+            pos_ += n;
             break;
-        default:
-            err_ = ReadError::BadWireType;   // wire type 3/4/6/7 未定义
-            break;
+        }
+        default: err_ = ReadError::BadWireType; break;
         }
         return f;
     }
 
-private:
     /// 确认还有 n 字节可读；不足置 OutOfBounds
     bool check(std::size_t n)
     {

@@ -36,7 +36,10 @@
 #pragma once
 
 #include <cassert>
+#include <functional>
+#include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -48,7 +51,8 @@ template <typename T>
 struct OkTag
 {
     T value;
-    explicit OkTag(T v) : value(std::move(v)) {}
+    explicit OkTag(const T& v) : value(v) {}
+    explicit OkTag(T&& v) : value(std::move(v)) {}
 };
 
 /// 构造失败分支的标签类型
@@ -56,7 +60,8 @@ template <typename E>
 struct ErrTag
 {
     E error;
-    explicit ErrTag(E e) : error(std::move(e)) {}
+    explicit ErrTag(const E& e) : error(e) {}
+    explicit ErrTag(E&& e) : error(std::move(e)) {}
 };
 
 /// Ok(value) 辅助函数（推导 T）
@@ -73,93 +78,147 @@ ErrTag<E> Err(E e)
     return ErrTag<E>(std::move(e));
 }
 
+namespace detail {
+// 保持“值或错误”二态。分支切换时，variant 可先拷贝临时值再无异常地移动。
+// 若不能保证移动构造不抛出，则仅允许构造新结果，避免赋值产生失值状态。
+template <bool Safe>
+struct AssignmentGuard {};
+
+template <>
+struct AssignmentGuard<false>
+{
+    AssignmentGuard() = default;
+    AssignmentGuard(const AssignmentGuard&) = default;
+    AssignmentGuard(AssignmentGuard&&) = default;
+    AssignmentGuard& operator=(const AssignmentGuard&) = delete;
+    AssignmentGuard& operator=(AssignmentGuard&&) = delete;
+};
+} // namespace detail
+
 /**
  * @class Result
- * @brief 值或错误的二者取一
+ * @brief 值或错误的二者取一，成功值与错误可同型。只访问当前分支。
  * @tparam T 成功值类型
  * @tparam E 错误类型（默认 std::string）
  */
 template <typename T, typename E = std::string>
-class Result
+class [[nodiscard]] Result
+    : private detail::AssignmentGuard<std::is_nothrow_move_constructible_v<T> &&
+                                      std::is_nothrow_move_constructible_v<E>>
 {
 public:
-    Result(OkTag<T> ok) : storage_(std::move(ok.value)), has_value_(true) {}
-    Result(ErrTag<E> err) : storage_(std::move(err.error)), has_value_(false) {}
+    Result(OkTag<T> ok) : storage_(std::in_place_index<0>, std::move(ok.value)) {}
+    Result(ErrTag<E> err) : storage_(std::in_place_index<1>, std::move(err.error)) {}
 
-    Result(const Result&) = default;
-    Result& operator=(const Result&) = default;
-    Result(Result&&) = default;
-    Result& operator=(Result&&) = default;
-    ~Result() = default;
+    /// 直接构造成功值，无需经过标签或额外移动。
+    template <typename... Args>
+    explicit Result(std::in_place_t, Args&&... args)
+        : storage_(std::in_place_index<0>, std::forward<Args>(args)...) {}
 
-    bool isOk() const { return has_value_; }
-    bool isErr() const { return !has_value_; }
+    bool isOk() const noexcept { return storage_.index() == 0; }
+    bool isErr() const noexcept { return storage_.index() == 1; }
 
-    /// @brief 访问成功值（Err 状态访问视为编程错误，assert fail fast）
-    const T& value() const
+    const T& value() const &
     {
-        assert(has_value_ && "Result::value() called on Err state");
-        return std::get<T>(storage_);
+        assert(isOk() && "Result::value() called on Err state");
+        return std::get<0>(storage_);
     }
 
-    T& value()
+    T& value() &
     {
-        assert(has_value_ && "Result::value() called on Err state");
-        return std::get<T>(storage_);
+        assert(isOk() && "Result::value() called on Err state");
+        return std::get<0>(storage_);
     }
 
-    /// @brief 访问错误（Ok 状态访问视为编程错误，assert fail fast）
-    const E& error() const
+    // 临时对象按值返回，避免把内部成员的引用带出完整表达式。
+    T value() && { return std::move(this->value()); }
+    T value() const && { return this->value(); }
+
+    const E& error() const &
     {
-        assert(!has_value_ && "Result::error() called on Ok state");
-        return std::get<E>(storage_);
+        assert(isErr() && "Result::error() called on Ok state");
+        return std::get<1>(storage_);
     }
 
-    /// @brief 取值；Err 时返回 fallback（不改变状态，不 assert）
-    T valueOr(T fallback) const
+    E error() &&
     {
-        return has_value_ ? std::get<T>(storage_) : std::move(fallback);
+        assert(isErr() && "Result::error() called on Ok state");
+        return std::move(std::get<1>(storage_));
+    }
+    E error() const && { return this->error(); }
+
+    T valueOr(T fallback) const &
+    {
+        if (isOk()) return value();
+        return fallback;
     }
 
-    /// @brief 单调操作：Ok 时以 fn 映射值，Err 时原样传递错误
+    T valueOr(T fallback) &&
+    {
+        if (isOk()) return std::move(*this).value();
+        return fallback;
+    }
+
+    /// 左值借用成功值并复制错误，右值支持转移所有权。
     template <typename Fn>
-    auto map(Fn fn) const -> Result<decltype(fn(std::declval<const T&>())), E>
+    auto map(Fn&& fn) const &
     {
-        using U = decltype(fn(std::declval<const T&>()));
-        if (has_value_)
-        {
-            return Result<U, E>(OkTag<U>(fn(std::get<T>(storage_))));
-        }
-        return Result<U, E>(ErrTag<E>(std::get<E>(storage_)));
+        return mapImpl(*this, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    auto map(Fn&& fn) &&
+    {
+        return mapImpl(std::move(*this), std::forward<Fn>(fn));
     }
 
 private:
+    template <typename Self, typename Fn>
+    static auto mapImpl(Self&& self, Fn&& fn)
+    {
+        using Arg = decltype(std::get<0>(std::forward<Self>(self).storage_));
+        // 引用结果保存为独立的值；显式借用可让回调返回 std::reference_wrapper。
+        using U = std::decay_t<std::invoke_result_t<Fn, Arg>>;
+        if (self.isErr())
+            return Result<U, E>(ErrTag<E>(std::get<1>(std::forward<Self>(self).storage_)));
+        if constexpr (std::is_void_v<U>) {
+            std::invoke(std::forward<Fn>(fn), std::get<0>(std::forward<Self>(self).storage_));
+            return Result<void, E>();
+        } else {
+            return Result<U, E>(std::in_place, std::invoke(std::forward<Fn>(fn),
+                               std::get<0>(std::forward<Self>(self).storage_)));
+        }
+    }
+
     std::variant<T, E> storage_;
-    bool has_value_;
 };
 
-/**
- * @brief Result<void, E> 特化：只关心成败与错误信息
- */
+/// 无值特化：成功时不构造 E，错误时才占用该槽位。
 template <typename E>
-class Result<void, E>
+class [[nodiscard]] Result<void, E>
 {
 public:
-    Result() : has_value_(true) {}
-    Result(ErrTag<E> err) : storage_(std::move(err.error)), has_value_(false) {}
+    Result() noexcept = default;
+    Result(ErrTag<E> err) : storage_(std::in_place, std::move(err.error)) {}
 
-    bool isOk() const { return has_value_; }
-    bool isErr() const { return !has_value_; }
+    bool isOk() const noexcept { return !storage_; }
+    bool isErr() const noexcept { return storage_.has_value(); }
 
-    const E& error() const
+    const E& error() const &
     {
-        assert(!has_value_ && "Result::error() called on Ok state");
-        return storage_;
+        assert(isErr() && "Result::error() called on Ok state");
+        return storage_.value();
     }
 
+    E error() &&
+    {
+        assert(isErr() && "Result::error() called on Ok state");
+        return std::move(storage_).value();
+    }
+    E error() const && { return this->error(); }
+
 private:
-    E storage_;
-    bool has_value_;
+    std::optional<E> storage_;
 };
 
 /// Result<void> 便利别名（默认 string 错误）

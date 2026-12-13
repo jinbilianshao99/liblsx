@@ -9,8 +9,8 @@
  *
  * 关键点：
  *   - ThreadWrapper 绑定的任务执行完就退出；周期任务要在任务函数内部循环，
- *     并配合外部标志响应停止（stop() 会 join，任务不退出则一直等）。
- *   - Scheduler 为每个任务开一个线程，适合"任务少、要暂停/恢复"；
+ *     并配合 isStopRequested() 响应停止（stop() 会 join，任务不退出则一直等）。
+ *   - Scheduler 为每个任务开一个线程，适合少量独立延迟或周期任务；
  *     定时器数量多时用 Timer 模块的 TimerWheel（一个线程驱动所有定时器）。
  */
 
@@ -36,41 +36,33 @@ static void demo_thread_wrapper()
 {
     std::cout << "\n===== 演示 1：ThreadWrapper 线程生命周期 =====\n";
 
-    // 共享标志：任务循环据此退出；stop() 前先置位，保证任务能结束。
-    std::atomic<bool> stop{false};
-    std::atomic<int> counter{0};
-
+    using namespace std::chrono_literals;
+    std::atomic<int> runs{0}, counter{0};
+    std::promise<void> entered, restarted;
+    auto first = entered.get_future();
+    auto second = restarted.get_future();
     th::ThreadWrapper worker;
-
-    // 绑定任务：周期任务必须自带循环，并在循环里检查停止标志。
-    // ThreadWrapper 的 stopFlag_ 是私有成员，任务函数无法直接读到，
-    // 所以这里用外部原子变量做协作式停止。
-    worker.setTask([&stop, &counter]() {
-        while (!stop.load()) {
-            std::cout << "  [worker] 工作一次，计数 " << ++counter << "\n";
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // pause/resume 不会强行挂起正在执行的代码，在循环检查点协作暂停和退出。
+    worker.setTask([&] {
+        if (++runs == 1) entered.set_value();
+        else restarted.set_value();
+        while (!worker.isStopRequested()) {
+            if (worker.getState() != th::ThreadState::PAUSED) ++counter;
+            std::this_thread::sleep_for(2ms);
         }
     });
-
-    worker.start();                       // 启动线程（默认可 join）
-    std::this_thread::sleep_for(std::chrono::milliseconds(550));
-
-    // pause/resume：ThreadWrapper 会在 threadFunc 的任务循环前后检查暂停标志，
-    // 但任务自身若在 sleep 中，要等 sleep 结束才真正挂起——协作式语义。
+    worker.start();
+    example::check(first.wait_for(2s) == std::future_status::ready, "首次进入任务");
     worker.pause();
     const auto paused = worker.getState();
-    std::cout << "  [main] 已请求暂停\n";
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
     worker.resume();
     const auto resumed = worker.getState();
-    std::cout << "  [main] 已恢复\n";
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-    stop.store(true);                     // 先让任务循环退出
+    worker.restart(); // 先请求停止并等待旧任务退出，再运行同一任务
+    example::check(second.wait_for(2s) == std::future_status::ready, "重启任务");
     worker.stop();
     example::check(paused == th::ThreadState::PAUSED && resumed == th::ThreadState::RUNNING &&
-                   worker.getState() == th::ThreadState::STOPPED && counter.load() > 0,
-                   "线程启动、暂停、恢复和停止");                        // 再停止并 join，等线程真正结束
+                   worker.getState() == th::ThreadState::STOPPED && runs == 2,
+                   "线程启动、暂停、恢复、重启和停止");
     std::cout << "  [main] 线程已停止，最终计数 " << counter.load() << "\n";
 }
 
@@ -81,22 +73,27 @@ static void demo_scheduler()
 {
     std::cout << "\n===== 演示 2：Scheduler 任务调度 =====\n";
 
-    th::Scheduler sched;
-
     // 一次性任务：延迟 200ms 执行一次，内部起一个独立线程。
     std::atomic<int> once{0}, periodic{0};
+    std::promise<void> ready, twice;
+    auto done = ready.get_future();
+    auto repeated = twice.get_future();
+    th::Scheduler sched;
     sched.scheduleOnce(200, [&] {
         ++once;
+        ready.set_value();
         std::cout << "  [once] 200ms 后执行了一次\n";
     });
 
     // 周期任务：每 300ms 执行一次。任务函数无需自己写循环，
     // Scheduler 会反复调用，直到 shutdown()。
     sched.schedulePeriodic(300, [&] {
-        std::cout << "  [periodic] 第 " << ++periodic << " 次触发\n";
+        if (++periodic == 2) twice.set_value();
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    example::check(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+                   repeated.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                   "调度任务按期完成");
     sched.shutdown();
     example::check(once == 1 && periodic >= 2, "一次性与周期调度");                     // 停止所有任务并等待线程退出
     std::cout << "  [main] 调度器已关闭\n";
@@ -109,6 +106,7 @@ static void demo_thread_pool()
 {
     std::cout << "\n===== 演示 3：ThreadPool 并发任务 =====\n";
 
+    std::atomic<bool> delivered{false};
     th::ThreadPool pool(4);               // 4 个工作线程
 
     // 提交带参数、带返回值的任务，返回 std::future
@@ -117,13 +115,20 @@ static void demo_thread_pool()
                            std::string("hello"));
 
     auto report = pool.enqueue([]() { std::cout << "  [pool] 一个无返回值的任务\n"; });
+    th::IThreadPool& direct = pool;
+    direct.enqueue([&] { delivered = true; });
+    auto failed = pool.enqueue([] { throw std::logic_error("任务异常通过 future 传递"); });
     pool.requestStop();                    // 停止接收新任务，已提交任务继续执行
 
     report.get();
+    bool caught = false;
+    try { failed.get(); } catch (const std::logic_error&) { caught = true; }
+    example::check(caught, "future 取回任务异常");
     example::check(f1.get() == 7 && f2.get() == 5, "线程池任务返回值");
     example::check(!pool.enqueue([] { return 0; }).valid(), "停止请求后拒绝新任务");
 
     pool.shutdown();                      // 等待所有工作线程退出
+    example::check(delivered.load(), "直接任务也已排空");
 }
 
 int main() try

@@ -155,14 +155,13 @@
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
 #include <cstddef> // For size_t
+#include <cstdint>
 #include <string> // For std::string
 #include <vector> // For convenience read/write methods
 #include <mutex> // For thread safety (std::mutex, std::lock_guard)
 
 
-#ifdef _WIN32
-#include <windows.h> // For HANDLE, LPVOID etc.
-#else // POSIX
+#ifndef _WIN32
 #include <sys/ipc.h> // For IPC_CREAT, IPC_EXCL, IPC_RMID, IPC_STAT
 #include <sys/shm.h> // For shmget, shmat, shmdt, shmctl
 #include <sys/types.h> // For key_t
@@ -192,6 +191,7 @@ namespace LSX_LIB {
         private:
             void DetachLocked();
             bool IsAttachedLocked() const;
+            bool IsOwnerLocked() const;
             void* GetAddressLocked() const;
             // OS-specific identifiers and handles - opaque in header
             // 使用 void* 来避免在头文件中包含 Windows.h，保持跨平台兼容性
@@ -219,12 +219,8 @@ namespace LSX_LIB {
              * 初始化为 nullptr。
              */
             void *shm_address_ = nullptr;
-            /**
-             * @brief POSIX 共享内存段的 System V IPC 键。
-             * 通常通过 ftok 生成，用于在不同进程中引用同一个共享内存段。
-             * 初始化为 -1。
-             */
-            key_t shm_key_ = -1; // Use -1 for invalid key initially
+            // fork 后子进程只继承映射，不能代替创建者执行 IPC_RMID。
+            pid_t creator_pid_ = -1;
 #endif
             /**
              * @brief 共享内存段的大小（字节）。
@@ -262,9 +258,9 @@ namespace LSX_LIB {
              * 在对象销毁时自动调用 Detach()，如果此实例是创建者，还可能尝试调用 Destroy()。
              * 确保释放与共享内存相关的 OS 资源。
              */
-            /// @note 析构默认不销毁共享内存段（仅 Detach）；IsOwner() 时调用 Destroy()
-    ///       才会 IPC_RMID。多进程共享时请勿轻易 Destroy。
-    ~SharedMemory(); // Destructor handles cleanup (detach only, not destroy)
+            /// @note 析构执行 Detach；若仍为所有者则继续调用 Destroy()
+            ///       POSIX 单线程 fork 后，子进程继承的副本只分离映射，不删除段。
+            ~SharedMemory();
 
             // Prevent copying and assignment as managing OS resources is complex
             /**
@@ -312,7 +308,7 @@ namespace LSX_LIB {
             /**
              * @brief 从进程的地址空间分离共享内存段。
              * 解除共享内存段在当前进程地址空间中的映射。分离后，此 SharedMemory 对象将不再有效，不能进行读写操作。
-             * 多次调用是安全的。
+             * 多次调用是安全的。所有者仍负责销毁该段，须先 Destroy() 再复用实例。
              */
             // Detach the shared memory segment from the process's address space
             void Detach();

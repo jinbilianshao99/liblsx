@@ -2,40 +2,66 @@
 
 #include <chrono>
 #include <cstdint>
-#include <limits>
-
+#include <climits>
+#include "SocketSession.h"
 #include "SocketTimeout.h"
 
 namespace LSX_LIB::DataTransfer::detail {
 
-template <typename Socket>
-bool sendTcp(Socket socket, const std::uint8_t* data, std::size_t size, const char* caller)
+// Separate directions and hold a snapshot: blocked reads cannot stall a reply;
+// shutdown wakes outstanding calls without racing fd reuse.
+inline int receiveTcp(const std::shared_ptr<SocketSession>& session,
+                      std::uint8_t* buffer, std::size_t size)
 {
-    if (size == 0) return true;
-    if (!data || size > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
-
+    if (!session || !buffer || !size || size > INT_MAX) return -1;
+    std::lock_guard<std::mutex> read(session->reading);
+    while (!session->cancelled.load()) {
+        const auto received = ::recv(session->handle, reinterpret_cast<char*>(buffer),
+                                     static_cast<int>(size), 0);
+        if (received >= 0) return static_cast<int>(received);
 #ifdef _WIN32
-    DWORD timeout{};
-    int option_size = sizeof(timeout);
+        const int error = WSAGetLastError();
+        if (error == WSAEINTR) continue;
+        if (error == WSAEWOULDBLOCK || error == WSAETIMEDOUT) return 0;
 #else
-    timeval timeout{};
-    socklen_t option_size = sizeof(timeout);
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
 #endif
-    if (::getsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
-                     reinterpret_cast<char*>(&timeout), &option_size) != 0) return false;
+        return -1;
+    }
+    return -1;
+}
 
+// SO_SNDTIMEO controls a single syscall. Reduce it to the remaining send budget
+// after queueing or partial progress, and restore the configured value on exit.
+inline bool sendTcp(const std::shared_ptr<SocketSession>& session,
+                    const std::uint8_t* data, std::size_t size, int timeoutMs,
+                    std::chrono::steady_clock::time_point started)
+{
     using namespace std::chrono;
-#ifdef _WIN32
-    const auto duration = milliseconds(timeout);
-#else
-    const auto duration = seconds(timeout.tv_sec) + microseconds(timeout.tv_usec);
-#endif
-    const auto deadline = steady_clock::now() + duration;
-    bool timeout_changed = false;
+    if (!session || (!data && size) || size > INT_MAX) return false;
+    const auto deadline = started + milliseconds(timeoutMs > 0 ? timeoutMs : 0);
+    std::unique_lock<std::timed_mutex> write(session->writing, std::defer_lock);
+    if (timeoutMs > 0) {
+        if (!write.try_lock_until(deadline)) return false;
+    } else {
+        write.lock();
+    }
+    if (session->cancelled.load()) return false;
+    const auto socket = session->handle;
+    int current = session->sendTimeoutMs;
     std::size_t total = 0;
-    int error = 0;
-    do
-    {
+    while (total < size && !session->cancelled.load()) {
+        int remaining = 0;
+        if (timeoutMs > 0) {
+            const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+            if (left <= 0) break;
+            remaining = static_cast<int>(left);
+        }
+        if (remaining != current) {
+            if (!setSocketTimeout(socket, SO_SNDTIMEO, remaining)) break;
+            current = remaining;
+        }
 #ifdef MSG_NOSIGNAL
         constexpr int flags = MSG_NOSIGNAL;
 #else
@@ -43,48 +69,39 @@ bool sendTcp(Socket socket, const std::uint8_t* data, std::size_t size, const ch
 #endif
         const auto sent = ::send(socket, reinterpret_cast<const char*>(data + total),
                                  static_cast<int>(size - total), flags);
-        if (sent > 0)
-        {
+        if (sent > 0) {
             total += static_cast<std::size_t>(sent);
-            if (total == size) break;
-        }
-        else if (sent == 0)
-        {
+        } else if (sent == 0) {
             break;
-        }
-        else
-        {
+        } else {
 #ifdef _WIN32
-            const int interrupted = WSAEINTR;
-            error = WSAGetLastError();
+            if (WSAGetLastError() != WSAEINTR) break;
 #else
-            const int interrupted = EINTR;
-            error = errno;
+            if (errno != EINTR) break;
 #endif
-            if (error != interrupted) break;
-            error = 0;
-        }
-
-        if (duration.count() > 0)
-        {
-            const auto remaining = ceil<milliseconds>(deadline - steady_clock::now());
-            if (remaining.count() <= 0) break;
-            if (!setSocketTimeout(socket, SO_SNDTIMEO, static_cast<int>(remaining.count()))) break;
-            timeout_changed = true;
         }
     }
-    while (total < size);
-
-    if (timeout_changed)
-    {
-        if (::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
-                         reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) return false;
+    if (current != session->sendTimeoutMs &&
+        !setSocketTimeout(socket, SO_SNDTIMEO, session->sendTimeoutMs)) {
+        // Don't assume the socket still has the requested value on the next send.
+        session->sendTimeoutMs = current;
+        return false;
     }
-    if (total == size) return true;
-    std::lock_guard<std::mutex> lock(g_error_mutex);
-    std::cerr << "[LIBLSX] " << caller << ": send incomplete (sent " << total
-              << " of " << size << " bytes, socket error " << error << ").\n";
-    return false;
+    return total == size;
 }
 
+// Called with the object lock held. A live writer may be adjusting SO_SNDTIMEO;
+// refuse a concurrent change rather than hold the state lock across blocked I/O.
+inline bool configureTcpSend(const std::shared_ptr<SocketSession>& session,
+                             int timeoutMs, int& saved) {
+    if (!session) {
+        saved = timeoutMs > 0 ? timeoutMs : 0;
+        return true;
+    }
+    std::unique_lock<std::timed_mutex> write(session->writing, std::try_to_lock);
+    if (!write || !configureTimeout(session->handle, SO_SNDTIMEO, timeoutMs, saved)) return false;
+    session->sendTimeoutMs = saved;
+    return true;
 }
+
+} // namespace LSX_LIB::DataTransfer::detail

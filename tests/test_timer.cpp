@@ -49,18 +49,26 @@ LSX_TEST(TimerWheel, OnceDoesNotFireBeforeDeadline) {
 }
 
 LSX_TEST(TimerWheel, PeriodicFiresRepeatedly) {
+    std::promise<void> fifth, release;
+    auto done = fifth.get_future();
+    auto gate = release.get_future();
+    std::atomic<int> ticks{0};
     Timer::TimerWheel timers;
     timers.start();
-    std::atomic<int> ticks{0};
-    auto id = timers.schedulePeriodic(40, [&ticks]() { ++ticks; });
-    std::this_thread::sleep_for(350ms);
-    LSX_EXPECT_TRUE(ticks.load() >= 5);
-    LSX_EXPECT_TRUE(ticks.load() <= 15);  // 不失控
-    timers.cancel(id);
-    int frozen = ticks.load();
-    std::this_thread::sleep_for(120ms);
-    LSX_EXPECT_EQ(frozen, ticks.load());  // 取消后不再增长
+    auto id = timers.schedulePeriodic(10, [&] {
+        if (++ticks == 5) {
+            fifth.set_value();
+            gate.wait_for(3s);
+        }
+    });
+    const auto reached = done.wait_for(2s);
+    const bool cancelled = timers.cancel(id); // 已开始的第 5 次回调还未退出
+    const bool active = timers.isActive(id);
+    release.set_value();
     timers.shutdown();
+    LSX_EXPECT_EQ(reached, std::future_status::ready);
+    LSX_EXPECT_TRUE(cancelled && !active);
+    LSX_EXPECT_EQ(ticks.load(), 5);
 }
 
 LSX_TEST(TimerWheel, CancelBeforeFirePreventsTrigger) {
@@ -76,21 +84,55 @@ LSX_TEST(TimerWheel, CancelBeforeFirePreventsTrigger) {
 }
 
 LSX_TEST(TimerWheel, CancelFromInsideCallback) {
+    std::promise<Timer::TimerId> registered;
+    auto id = registered.get_future().share();
+    std::promise<bool> result;
+    auto done = result.get_future();
+    int ticks = 0;
     Timer::TimerWheel timers;
     timers.start();
-    std::atomic<int> ticks{0};
-    Timer::TimerId self;
-    self = timers.schedulePeriodic(30, [&]() {
-        ++ticks;
-        if (ticks.load() >= 3)
-        {
-            timers.cancel(self);  // 回调里取消自己（v0.1.2 设计保证支持）
-        }
-    });
-    std::this_thread::sleep_for(300ms);
-    LSX_EXPECT_TRUE(ticks.load() >= 3);
-    LSX_EXPECT_TRUE(ticks.load() <= 6);  // 取消后停止
+    registered.set_value(timers.schedulePeriodic(10, [&, id] {
+        if (id.wait_for(0ms) != std::future_status::ready) return;
+        if (++ticks == 3) result.set_value(timers.cancel(id.get()));
+    }));
+    const auto status = done.wait_for(2s);
     timers.shutdown();
+    LSX_EXPECT_EQ(status, std::future_status::ready);
+    LSX_EXPECT_TRUE(done.get());
+    LSX_EXPECT_EQ(ticks, 3);
+}
+
+LSX_TEST(TimerWheel, EarliestTaskPreemptsDistantDeadline) {
+    std::promise<void> fired;
+    auto signal = fired.get_future();
+    Timer::TimerWheel timers;
+    timers.start();
+    timers.scheduleOnce(60000, [] {});
+    auto late = timers.scheduleOnce(65000, [] {});
+    LSX_EXPECT_TRUE(timers.cancel(late));
+    timers.scheduleOnce(2, [&] { fired.set_value(); });
+    const auto status = signal.wait_for(2s);
+    timers.shutdown();
+    LSX_EXPECT_EQ(status, std::future_status::ready);
+}
+
+LSX_TEST(Stopwatch, ConcurrentRestartAndSnapshot) {
+    Timer::Stopwatch sw;
+    std::atomic<bool> ready{false};
+    std::thread writer([&] {
+        while (!ready) std::this_thread::yield();
+        for (int i = 0; i < 10000; ++i) sw.restart();
+    });
+    ready = true;
+    bool good = true;
+    for (int i = 0; i < 10000; ++i) {
+        auto snapshot = sw;
+        snapshot = sw;
+        if (sw.elapsedMs() < 0 || sw.elapsedUs() < 0 || sw.elapsedSeconds() < 0 ||
+            snapshot.elapsedUs() < 0) good = false;
+    }
+    writer.join();
+    LSX_EXPECT_TRUE(good);
 }
 
 LSX_TEST(TimerWheel, ScheduleFromInsideCallback) {
@@ -232,4 +274,38 @@ LSX_TEST(TimerWheel, CallbackShutdownAndExternalJoin) {
     timers.start(); // 关闭后不能重新启动
     LSX_EXPECT_EQ(result, std::future_status::ready);
     LSX_EXPECT_TRUE(!timers.scheduleOnce(0, [] {}).isValid());
+}
+
+LSX_TEST(TimerWheel, CancelReleasesCaptureOutsideLock) {
+    std::atomic<bool> released{false};
+    Timer::TimerWheel wheel;
+    wheel.start();
+    auto owner = std::shared_ptr<int>(new int(1), [&](int* p) {
+        delete p;
+        released = wheel.size() == 0; // 析构时允许再次查询同一定时器
+    });
+    const auto id = wheel.scheduleOnce(60000, [owner] {});
+    owner.reset();
+    LSX_EXPECT_TRUE(wheel.cancel(id));
+    LSX_EXPECT_TRUE(released.load());
+    LSX_EXPECT_TRUE(!wheel.cancel(id));
+    wheel.shutdown();
+}
+
+LSX_TEST(TimerWheel, PeriodicMutableStateSurvivesRequeue) {
+    std::promise<void> reached;
+    auto done = reached.get_future();
+    std::promise<Timer::TimerId> registered;
+    auto id = registered.get_future().share();
+    int calls = 0;
+    Timer::TimerWheel wheel;
+    wheel.start();
+    registered.set_value(wheel.schedulePeriodic(10, [&, index = 0]() mutable {
+        ++calls;
+        if (++index == 3 && wheel.cancel(id.get())) reached.set_value();
+    }));
+    const auto result = done.wait_for(2s);
+    wheel.shutdown();
+    LSX_EXPECT_EQ(result, std::future_status::ready);
+    LSX_EXPECT_EQ(calls, 3);
 }

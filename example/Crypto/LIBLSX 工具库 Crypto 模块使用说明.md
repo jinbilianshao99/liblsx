@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_crypto lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_crypto|verify_example_crypto)$')
+(cd build/examples && ctest --output-on-failure -R '^example_crypto$')
+./build/examples/x86/bin/lsx_tests test_crypto.cpp
 ```
 
 [可运行源码](../../examples/example_crypto.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -21,7 +22,7 @@ cmake --build build/examples --target example_crypto lsx_tests
 | 让字节能放进文本 | `base64Encode/Decode`、`hexEncode/Decode` | 可逆文本表示 |
 | 比较等长候选字节 | `constantTimeEquals()` | 返回相等与否 |
 
-先运行固定向量验证。示例里的固定密钥和 IV 用于复现输出。应用应管理独立密钥和符合模式要求的 IV，并使用带认证的方案保护敏感消息。原始 AES-CBC/CTR 接口只完成加解密。失败或空输入可能得到空向量，协议需规定允许的消息长度。示例及专项用例覆盖三种 AES 模式、密钥长度、填充、摘要、HMAC 和两种编码。
+先运行固定向量验证。示例里的固定密钥和 IV 用于复现输出。应用应管理独立密钥和符合模式要求的 IV，并使用带认证的方案保护敏感消息。原始 AES-CBC/CTR 接口只完成加解密。兼容接口在失败或空输入时可能得到空向量。接入新代码时用 `encryptChecked`、`decryptChecked`、`base64DecodeChecked`、`hexDecodeChecked`：`std::nullopt` 表示校验失败，存在的空向量表示成功处理空内容。容器分配异常仍可能抛出。示例及专项用例覆盖三种 AES 模式、密钥长度、填充、摘要、HMAC 和两种编码。
 
 
 ## 模块概述
@@ -43,18 +44,21 @@ Crypto 提供嵌入式设备常用的对称加密、摘要、消息认证与编�
 #include "Crypto/Aes.h"
 using namespace LSX_LIB::Crypto;
 
+// 复现用测试数据。这里的固定密钥、IV 和计数器不能照抄到生产环境。
+std::vector<std::uint8_t> plaintext{1, 2, 3}, data{4, 5}, block16(16, 0);
 std::vector<std::uint8_t> key(16, 0x2B);   // 16/24/32 字节 → AES-128/192/256
 std::vector<std::uint8_t> iv(16, 0x00);
 Aes aes(key);
 if (!aes.valid()) { /* 密钥长度非法 */ }
 
-// CBC（推荐）：自动 PKCS#7 填充，任意长度输入
+// CBC（用于兼容）：自动 PKCS#7 填充，任意长度输入
 auto cipher = aes.encrypt(plaintext, AesMode::CBC, iv);
 auto plain  = aes.decrypt(cipher,   AesMode::CBC, iv);
 
 // CTR：流加密，无需填充，任意长度
-auto stream = aes.encrypt(data, AesMode::CTR, iv);
-auto back   = aes.decrypt(stream, AesMode::CTR, iv);  // 同一函数
+std::vector<std::uint8_t> counter(16, 1);
+auto stream = aes.encrypt(data, AesMode::CTR, counter);
+auto back   = aes.decrypt(stream, AesMode::CTR, counter);
 
 // ECB：仅用于兼容旧协议（不安全），输入必须 16 字节对齐
 auto blk = aes.ecbEncrypt(block16);
@@ -62,16 +66,17 @@ auto blk = aes.ecbEncrypt(block16);
 
 ### 安全须知
 
-- **ECB 不具备语义安全性**，相同明文块产生相同密文块，新设计一律用 CBC/CTR。
-- **IV 对同一密钥绝不可复用**；CBC 的 IV 应随机，CTR 的 IV/计数器应唯一。
-- 本模块只提供加密原语，**不提供认证加密**（如 GCM）。需要防篡改请配合 HMAC：密文 + HMAC-SHA256(key_mac, 密文)，接收端先验 MAC 再解密。
-- CBC 解密带 PKCS#7 填充校验，篡改末块会返回空 vector（但不等于认证，仍应验 MAC）。
+- **ECB 不具备语义安全性**，相同明文块产生相同密文块，新协议优先选择经过审查的认证加密实现。
+- **IV 对同一密钥绝不可复用**；CBC 每条消息使用新生成且不可预测的 IV，CTR 同一密钥下各消息占用的计数器块范围不得重叠。
+- 本模块只提供加密原语，**不提供认证加密**（如 GCM）。兼容旧协议需单独做消息认证时，使用与加密密钥独立的 MAC 密钥，按协议无歧义编码相关头字段、IV 或计数器以及密文，对其整体计算 HMAC；接收端先验证 MAC，再解密。
+- CBC 解密带 PKCS#7 填充校验，只判断填充格式，不能保证检测到消息被改动。
 
 ### AES API 参考
 
 | 方法 | 说明 |
 |------|------|
-| Aes(key) / valid() | 构造与有效性 |
+| Aes(key) / valid() | 构造与有效性；移动后源对象无效，可重新赋值 |
+| encryptChecked / decryptChecked | 统一入口，返回 `std::optional<std::vector<std::uint8_t>>` |
 | ecbEncrypt / ecbDecrypt | 16 字节对齐块 |
 | cbcEncrypt / cbcDecrypt | 自动 PKCS#7 填充 |
 | ctrXcrypt | 流加密（加解密同函数） |
@@ -82,25 +87,34 @@ auto blk = aes.ecbEncrypt(block16);
 
 ```cpp
 #include "Crypto/Hash.h"
+using namespace LSX_LIB::Crypto;
 
 std::string h = sha256Hex("abc");       // ba7816bf...15ad
 std::string mac = hmacSha256Hex("key", "what do ya want for nothing?");
 ```
 
-SHA-256 支持任意长度输入（已用 100 万字节标准向量验证）；HMAC 密钥超 64 字节自动先哈希。constantTimeEquals(a, an, b, bn) 用于比较 MAC/标签，避免时序侧信道。
+SHA-256 支持任意长度输入（已用 100 万字节标准向量验证）；HMAC 密钥超 64 字节自动先哈希。constantTimeEquals(a, an, b, bn) 用于比较 MAC/标签，对等长数据逐字节比较；功能测试不能证明其在特定硬件和编译参数下是常量时间。
 
 ## Base64 / Hex
 
 ```cpp
-auto enc = base64Encode(raw_bytes);     // 二进制安全
-auto dec = base64Decode(enc);           // 空 = 输入非法
-auto hx = hexEncode(bytes);             // 小写
-auto raw = hexDecode(hx);               // 大小写输入均可
+#include "Crypto/Hash.h"
+using namespace LSX_LIB::Crypto;
+
+const std::string raw_bytes("A\0B", 3);
+auto enc = base64Encode(raw_bytes);
+auto dec = base64DecodeChecked(enc, Base64Policy::Canonical);
+if (dec) {                              // 有值才可使用 *dec
+    auto hx = hexEncode(*dec);          // 输出小写
+    auto raw = hexDecodeChecked(hx);    // 大小写输入均可
+}
 ```
+
+`Base64Policy::AllowWhitespace` 是默认兼容模式，允许空格、TAB、CR、LF。`Canonical` 要求无空白且末组未用位为零。两者均只接受一个完整的 Base64 值，填充只能出现在最后一组。
 
 ## 与 Serialize / Protocol 组合
 
-典型安全帧：FrameParser 切帧 → HMAC 验签 → AES 解密 → Serialize 解码载荷。
+典型安全帧：FrameParser 切帧 → 核验整个消息的 HMAC → AES 解密 → Serialize 解码载荷。
 
 ## 第三方许可
 

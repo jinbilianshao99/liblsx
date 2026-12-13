@@ -14,7 +14,7 @@
  * int main() {
  *     RegisterAccess regAccess(0x4000000C); // 初始化寄存器地址
  *     int value = regAccess.readRegister(); // 读取寄存器的值
- *     if (value == static_cast<unsigned int>(-1)) return -1;
+ *     // 命令失败或输出解析失败会抛出 std::runtime_error。
  *     std::cout << "Original Value: " << std::hex << value << std::endl;
  *     int inverted_value = ~value; // 对值取反
  *     std::cout << "Inverted Value: " << std::hex << inverted_value << std::endl;
@@ -29,12 +29,43 @@
 #pragma once
 #include <iostream>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#include <cctype>
+#include <limits>
+#include <sys/wait.h>
 #include <string>
 #include <stdexcept>
 /**
  * @brief LSX 库的根命名空间。
  */
 namespace LSX_LIB::Memory {
+    namespace detail {
+        // Both system() and pclose() return an encoded wait status.
+        inline void checkRegisterStatus(int status) {
+            if (status == -1) throw std::runtime_error("devmem: command execution failed");
+            if (!WIFEXITED(status)) throw std::runtime_error("devmem: abnormal termination");
+            if (WEXITSTATUS(status) != 0)
+                throw std::runtime_error("devmem: exit code " + std::to_string(WEXITSTATUS(status)));
+        }
+
+        inline unsigned int checkedRegisterValue(const char* line, int status) {
+            checkRegisterStatus(status);
+            if (!line || line[0] != '0' || (line[1] != 'x' && line[1] != 'X') ||
+                !std::isxdigit(static_cast<unsigned char>(line[2])))
+                throw std::runtime_error("devmem: missing hexadecimal output");
+            char* end = nullptr;
+            errno = 0;
+            const auto value = std::strtoul(line, &end, 16);
+            if (errno == ERANGE || value > std::numeric_limits<unsigned int>::max())
+                throw std::runtime_error("devmem: output out of range");
+            while (std::isspace(static_cast<unsigned char>(*end))) ++end;
+            if (*end) throw std::runtime_error("devmem: unexpected output");
+            return static_cast<unsigned int>(value);
+        }
+    } // namespace detail
+
 /**
  * @class RegisterAccess
  * @brief 用于读写寄存器地址的类。
@@ -70,23 +101,14 @@ namespace LSX_LIB::Memory {
          * @endcode
          */
         unsigned int readRegister() {
-            FILE *pipe = popen(devmem_command.c_str(), "r");
-
-            if (!pipe) {
-                perror("Error executing command");
-                throw std::runtime_error("Error executing command");
-            }
-
-            unsigned int value;
-            if (fscanf(pipe, "0x%x", &value) != 1) {
-                std::cerr << "Error reading value\n";
-                pclose(pipe);
-                throw std::runtime_error("Error reading value");
-            }
-
-            pclose(pipe);
-
-            return value;
+            FILE* pipe = ::popen(devmem_command.c_str(), "r");
+            if (!pipe) throw std::runtime_error("devmem: cannot open pipe");
+            char line[128]{};
+            const auto n = std::fread(line, 1, sizeof(line) - 1, pipe);
+            const bool valid = std::feof(pipe) && !std::ferror(pipe) &&
+                               !std::memchr(line, 0, n);
+            const int status = ::pclose(pipe);
+            return detail::checkedRegisterValue(valid ? line : nullptr, status);
         }
 
         /**
@@ -104,11 +126,7 @@ namespace LSX_LIB::Memory {
          */
         void writeRegister(unsigned int value) {
             std::string write_command = devmem_command + " 32 " + std::to_string(value);
-            int result = system(write_command.c_str());
-            if (result == -1) {
-                perror("Error executing command");
-                throw std::runtime_error("Error executing command");
-            }
+            detail::checkRegisterStatus(std::system(write_command.c_str()));
         }
     };
 }

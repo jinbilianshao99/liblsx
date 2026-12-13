@@ -9,6 +9,9 @@
 
 // Include OS-specific headers here for implementation
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else // POSIX
 #include <sys/ipc.h>
@@ -31,9 +34,7 @@ SharedMemory::~SharedMemory() {
     // Detach if still attached
     Detach();
     // Destroy only if this instance created it and it's not already marked for deletion
-    if (is_owner_) {
-        Destroy(); // Call Destroy here
-    }
+    if (IsOwner()) Destroy();
 }
 
 bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
@@ -43,8 +44,8 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
         std::cerr << "[LIBLSX] SharedMemory: Create failed. Size must be greater than 0." << std::endl;
         return false;
     }
-    if (IsAttachedLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
-         std::cerr << "[LIBLSX] SharedMemory: Create failed. Already managing a segment ('" << key_name_ << "'). Detach first." << std::endl;
+    if (IsAttachedLocked() || IsOwnerLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
+         std::cerr << "[LIBLSX] SharedMemory: Create failed. Already managing a segment ('" << key_name_ << "'). Detach first; owners must Destroy before reuse." << std::endl;
          return false;
     }
 
@@ -55,11 +56,11 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
     // Windows specific implementation
     LPCSTR win_name = key_or_name.c_str();
 
-    hMapFile_ = CreateFileMapping(
+    hMapFile_ = CreateFileMappingA(
         INVALID_HANDLE_VALUE, // Use paging file
         NULL,                 // Default security
         PAGE_READWRITE,       // Read/write access
-        (DWORD)(size >> 32),  // High-order DWORD of size
+        static_cast<DWORD>(static_cast<std::uint64_t>(size) >> 32),  // High-order DWORD of size
         (DWORD)(size & 0xFFFFFFFF), // Low-order DWORD of size
         win_name); // Object name
 
@@ -96,30 +97,31 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
     return true;
 
 #else // POSIX specific implementation
-    shm_key_ = ftok(key_or_name.c_str(), 'R');
-    if (shm_key_ == -1) {
+    const key_t key = ftok(key_or_name.c_str(), 'R');
+    if (key == -1) {
         std::cerr << "[LIBLSX] SharedMemory [POSIX]: ftok failed for '" << key_or_name << "' (" << errno << ": " << strerror(errno) << ")." << std::endl;
         key_name_ = ""; size_ = 0; // Reset state
         return false;
     }
-    // std::cout << "SharedMemory [POSIX]: Generated key: " << shm_key_ << " from '" << key_or_name << "'" << std::endl; // Use logging
+    // std::cout << "SharedMemory [POSIX]: Generated key: " << key << " from '" << key_or_name << "'" << std::endl; // Use logging
 
 
-    shm_id_ = shmget(shm_key_, size, IPC_CREAT | IPC_EXCL | 0600); // Try creating exclusively
+    shm_id_ = shmget(key, size, IPC_CREAT | IPC_EXCL | 0600); // Try creating exclusively
 
     if (shm_id_ == -1) {
          if (errno == EEXIST) {
              // Creation failed because it exists. Fail the 'Create' call as per its purpose.
-             std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to create segment with key " << shm_key_ << " because it already exists." << std::endl;
+             std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to create segment with key " << key << " because it already exists." << std::endl;
          } else {
             std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to create segment (" << errno << ": " << strerror(errno) << ")." << std::endl;
          }
-         shm_key_ = -1; key_name_ = ""; size_ = 0; // Reset state
+         key_name_ = ""; size_ = 0; // Reset state
          return false; // Creation failed
     } else {
-        // Successfully created the segment
+        // Only the creating process may remove this segment.
+        creator_pid_ = ::getpid();
         is_owner_ = true;
-        // std::cout << "SharedMemory [POSIX]: Created segment ID: " << shm_id_ << " key: " << shm_key_ << " size: " << size << std::endl; // Use logging
+        // std::cout << "SharedMemory [POSIX]: Created segment ID: " << shm_id_ << " key: " << key << " size: " << size << std::endl; // Use logging
     }
 
     // Attach the shared memory segment
@@ -128,7 +130,7 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
         std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to attach segment ID " << shm_id_ << " (" << errno << ": " << strerror(errno) << ")." << std::endl;
         // If we created it, clean up the segment ID as we couldn't attach
         shmctl(shm_id_, IPC_RMID, nullptr); // Mark for deletion
-        shm_id_ = -1; shm_address_ = nullptr; shm_key_ = -1; key_name_ = ""; size_ = 0; is_owner_ = false; // Reset state
+        shm_id_ = -1; shm_address_ = nullptr; key_name_ = ""; size_ = 0; is_owner_ = false; // Reset state
         return false; // Attachment failed
     }
 
@@ -147,8 +149,8 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
          return false;
      }
 #endif
-      if (IsAttachedLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
-         std::cerr << "[LIBLSX] SharedMemory: Open failed. Already managing a segment ('" << key_name_ << "'). Detach first." << std::endl;
+      if (IsAttachedLocked() || IsOwnerLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
+         std::cerr << "[LIBLSX] SharedMemory: Open failed. Already managing a segment ('" << key_name_ << "'). Detach first; owners must Destroy before reuse." << std::endl;
          return false;
       }
 
@@ -158,7 +160,7 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
 #ifdef _WIN32
      // Windows specific: Use OpenFileMapping to open an existing one
      LPCSTR win_name = key_or_name.c_str();
-     hMapFile_ = OpenFileMapping(
+     hMapFile_ = OpenFileMappingA(
         FILE_MAP_ALL_ACCESS, // Read/write access
         FALSE,               // Do not inherit the handle
         win_name); // Object name
@@ -186,37 +188,37 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
      return true;
 
 #else // POSIX specific: Opening an existing segment
-     shm_key_ = ftok(key_or_name.c_str(), 'R');
-     if (shm_key_ == -1) {
+     const key_t key = ftok(key_or_name.c_str(), 'R');
+     if (key == -1) {
          std::cerr << "[LIBLSX] SharedMemory [POSIX]: ftok failed for opening '" << key_or_name << "' (" << errno << ": " << strerror(errno) << ")." << std::endl;
          key_name_ = ""; size_ = 0; // Reset state
          return false;
      }
-     // std::cout << "SharedMemory [POSIX]: Generated key for opening: " << shm_key_ << std::endl; // Use logging
+     // std::cout << "SharedMemory [POSIX]: Generated key for opening: " << key << std::endl; // Use logging
 
      // Get the shared memory segment ID (do not create)
-     shm_id_ = shmget(shm_key_, 0, 0); // Size 0 and flags 0 to just get the ID
+     shm_id_ = shmget(key, 0, 0); // Size 0 and flags 0 to just get the ID
 
      if (shm_id_ == -1) {
-          std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to get segment ID for key " << shm_key_ << " (" << errno << ": " << strerror(errno) << "). Segment might not exist or permissions are wrong." << std::endl;
-          shm_key_ = -1; key_name_ = ""; size_ = 0; // Reset state
+          std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to get segment ID for key " << key << " (" << errno << ": " << strerror(errno) << "). Segment might not exist or permissions are wrong." << std::endl;
+          key_name_ = ""; size_ = 0; // Reset state
           return false;
      }
      struct shmid_ds segment{};
      if (shmctl(shm_id_, IPC_STAT, &segment) != 0) {
-         shm_id_ = -1; shm_key_ = -1; key_name_.clear(); size_ = 0;
+         shm_id_ = -1; key_name_.clear(); size_ = 0;
          return false;
      }
      const auto capacity = static_cast<std::size_t>(segment.shm_segsz);
      size_ = size == 0 || size > capacity ? capacity : size;
      is_owner_ = false; // We are not the creator
-     // std::cout << "SharedMemory [POSIX]: Opened segment with key " << shm_key_ << ", ID: " << shm_id_ << std::endl; // Use logging
+     // std::cout << "SharedMemory [POSIX]: Opened segment with key " << key << ", ID: " << shm_id_ << std::endl; // Use logging
 
      // Attach the shared memory segment
      shm_address_ = shmat(shm_id_, nullptr, 0);
      if (shm_address_ == (void*)-1) {
          std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to attach segment ID " << shm_id_ << " during open (" << errno << ": " << strerror(errno) << ")." << std::endl;
-         shm_id_ = -1; shm_address_ = nullptr; shm_key_ = -1; key_name_ = ""; size_ = 0; // Reset state
+         shm_id_ = -1; shm_address_ = nullptr; key_name_ = ""; size_ = 0; // Reset state
          return false;
      }
      // std::cout << "SharedMemory [POSIX]: Attached to segment ID " << shm_id_ << " during open at address: " << shm_address_ << std::endl; // Use logging
@@ -276,7 +278,7 @@ void SharedMemory::DetachLocked() {
 bool SharedMemory::Destroy() {
     LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect instance state
 
-    if (!is_owner_) { // Check locked by lock_guard
+    if (!IsOwnerLocked()) { // Check locked by lock_guard
          // std::cout << "SharedMemory: Not owner, cannot destroy." << std::endl; // Use logging
          return false;
     }
@@ -311,7 +313,7 @@ bool SharedMemory::Destroy() {
         } else {
             // std::cout << "SharedMemory [POSIX]: Marked segment ID " << shm_id_ << " for destruction." << std::endl; // Use logging
             shm_id_ = -1; // Reset state after marking for deletion
-            shm_key_ = -1; // Reset key state
+            creator_pid_ = -1;
             is_owner_ = false; // No longer the owner
             return true;
         }
@@ -396,10 +398,10 @@ size_t SharedMemory::Read(size_t offset, uint8_t* buffer, size_t size) const {
 }
 
 std::vector<uint8_t> SharedMemory::Read(size_t offset, size_t size) const {
-    std::vector<uint8_t> buffer(size);
-    size_t bytes_read = Read(offset, buffer.data(), size);
-    buffer.resize(bytes_read);
-    return buffer;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!size || !IsAttachedLocked() || offset >= size_) return {};
+    const auto* begin = static_cast<const uint8_t*>(GetAddressLocked()) + offset;
+    return {begin, begin + (std::min)(size, size_ - offset)};
 }
 
 
@@ -423,14 +425,22 @@ bool SharedMemory::IsAttachedLocked() const {
 
 bool SharedMemory::IsOwner() const {
      LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect access to is_owner_
+    return IsOwnerLocked();
+}
+
+bool SharedMemory::IsOwnerLocked() const {
+#ifdef _WIN32
     return is_owner_;
+#else
+    return is_owner_ && creator_pid_ == ::getpid();
+#endif
 }
 
 // Conceptual Exists implementation (platform dependent)
 // static bool SharedMemory::Exists(const std::string& key_or_name) {
 // #ifdef _WIN32
 //     // Windows: Try to open the mapping object without full access
-//     HANDLE hMapFile = OpenFileMapping(FILE_MAP_READ, FALSE, key_or_name.c_str());
+//     HANDLE hMapFile = OpenFileMappingA(FILE_MAP_READ, FALSE, key_or_name.c_str());
 //     if (hMapFile == NULL) {
 //         return GetLastError() != ERROR_FILE_NOT_FOUND;
 //     } else {

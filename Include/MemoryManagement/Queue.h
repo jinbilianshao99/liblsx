@@ -187,11 +187,12 @@ namespace LSX_LIB {
              */
             // Clear the queue
             void Clear() {
-                std::lock_guard<std::mutex> lock(mutex_); // Thread safe clear
-                data_deque_.clear(); // std::deque::clear()
-                // std::cout << "Queue: Cleared." << std::endl; // Use logging
-                // cv_write_.notify_all(); // Notify potential waiting writers (if blocking was enabled)
-                // cv_read_.notify_all(); // Notify potential waiting readers (if blocking was enabled)
+                // 用户对象的析构可能很慢，必须在释放队列锁后执行。
+                std::deque<T> old;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    data_deque_.swap(old);
+                }
             }
 
             // --- Data Access Functions ---

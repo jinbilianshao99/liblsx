@@ -7,7 +7,8 @@
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_eventbus lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^(example_eventbus|verify_example_eventbus)$')
+(cd build/examples && ctest --output-on-failure -R '^example_eventbus$')
+./build/examples/x86/bin/lsx_tests test_eventbus.cpp
 ```
 
 [可运行源码](../../examples/example_eventbus.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -17,7 +18,7 @@ cmake --build build/examples --target example_eventbus lsx_tests
 1. 为需要区分的事件定义结构体，例如 `struct SensorData { int value; };`。
 2. 用 `auto subscription = bus.subscribe<SensorData>(handler);` 保存句柄。
 3. 调用 `bus.publish(SensorData{42})`。本次发布在当前线程完成回调。
-4. 用 `subscription.unsubscribe()` 立即退订，或在句柄作用域结束时自动退订。
+4. 用 `subscription.unsubscribe()` 停止接受新分发，或在句柄作用域结束时自动退订。
 
 复制句柄会共享同一次订阅，任一副本析构也会让其余副本失效。移动句柄会转移订阅。多个线程发布时，同一回调可能并发执行，捕获的共享数据应使用互斥锁或原子变量。发布使用订阅快照，回调中可以再次发布或退订。示例验证嵌套转发、自退订、作用域退订和订阅计数。
 
@@ -46,7 +47,7 @@ EventBus 提供类型安全的发布-订阅（pub/sub）机制，用于模块间
 核心特性：
 
 * **类型即路由键**：事件类型（任意可拷贝 C++ 类型）决定分发目标，编译期类型安全。
-* **RAII 订阅句柄**：Subscription 析构自动退订，杜绝忘记退订导致的悬垂回调。
+* **RAII 订阅句柄**：Subscription 析构自动退订，不等待在途回调。
 * **回调内安全**：回调中可嵌套 publish、subscribe、unsubscribe（含退订自己）。
 * **线程安全**：publish/subscribe/unsubscribe 均可多线程并发调用。
 * **header-only**：整个模块只有一个头文件，直接 include 即可使用。
@@ -84,7 +85,7 @@ struct ShutdownRequested {};
 
 subscribe 返回一个 Subscription 句柄，它是退订的唯一凭据：
 
-* **RAII**：句柄析构自动退订，离开作用域即安全解除
+* **RAII**：句柄析构自动退订，不会等待已通过检查的调用
 * **手动退订**：sub.unsubscribe()，幂等，可随时调用
 * **拷贝共享**：拷贝出的句柄与原句柄共享退订标志，任意一份退订全部失效
 * **移动接续**：移动后的新句柄接管原订阅
@@ -96,6 +97,7 @@ subscribe 返回一个 Subscription 句柄，它是退订的唯一凭据：
 
 ```cpp
 #include "EventBus/EventBus.h"
+#include <iostream>
 
 // 1. 定义事件类型（struct 字段即事件数据）
 struct SensorData { int id; double value; };
@@ -121,8 +123,8 @@ sub.unsubscribe();   // 手动退订
 
 | 方法 | 说明 |
 |------|------|
-| `template<class T> Subscription subscribe(std::function<void(const T&)>)` | 订阅 T 类型事件，返回句柄 |
-| `template<class T> void publish(const T& event)` | 发布事件，同步分发给全部 T 订阅者 |
+| `template<class T> Subscription subscribe(std::function<void(const T&)>)` | 订阅 T 类型事件，返回句柄；空处理器返回无效句柄 |
+| `template<class T> void publish(const T& event)` | 依次分发；某回调抛出异常时终止本次分发并向上传播 |
 | `template<class T> size_t subscriberCount()` | 当前 T 类型的订阅者数量 |
 
 无订阅者时 publish 是安全的空操作，不会分配或报错。
@@ -157,11 +159,15 @@ unsubscribe/isValid 均安全（不会回访已销毁的总线）——这是测
 
 ### 分发语义
 
-publish 在**调用者线程**同步分发给全部订阅者——回调与 publish 调用方
+publish 在**调用者线程**分发给本次快照内尚未取消的订阅者——回调与 publish 调用方
 在同一线程执行。这带来两个推论：
 
 * 只在同一个线程发布时，同一回调不会被多个发布线程同时调用。多个发布线程需要同步回调访问的共享数据。
 * publish 的耗时 = 全部订阅回调耗时之和，重回调会拖慢发布方
+
+发布时取得同类型共享快照。订阅关系发生改变后，下次发布才重建列表；正在分发的快照不接收新订阅。每次调用前检查退订标志。**退订不会等待已通过检查的回调**，它们甚至可能在退订返回后才进入。应优先用按值捕获或在回调中将 weak_ptr 提升为临时强引用；若捕获裸引用，需先停止并回收发布线程，再释放对象。
+
+同一句柄初始化后，允许多个线程共同调用 `isValid()` 和 `unsubscribe()`。赋值、移动及析构期间不能再并发访问该句柄。自退订要在句柄赋值完成后才允许其他线程发布。总线本身也不能与正在使用它的线程并发析构。
 
 ### 多线程并发发布
 
@@ -175,6 +181,7 @@ for (int t = 0; t < 4; ++t) {
         for (int i = 0; i < 100; ++i) bus.publish(EvData{"ab"});
     });
 }
+for (auto& worker : publishers) worker.join();
 ```
 
 ### 需要异步分发时
@@ -182,7 +189,7 @@ for (int t = 0; t < 4; ++t) {
 EventBus 本身不提供异步队列，推荐与 ThreadPool 组合——订阅回调只做投递：
 
 ```cpp
-bus.subscribe<SensorData>([&pool](const SensorData& e) {
+auto queued = bus.subscribe<SensorData>([&pool](const SensorData& e) {
     pool.enqueue([e]() { heavy_process(e); });   // 按值捕获，投递到线程池
 });
 ```
@@ -195,18 +202,26 @@ bus.subscribe<SensorData>([&pool](const SensorData& e) {
 
 ```cpp
 // 配置高频变更时，停止变更 100ms 后才真正重载（防抖）
-bus.subscribe<ConfigChanged>([&timers](const ConfigChanged&) {
-    static LSX_LIB::Timer::TimerId pending;
-    timers.cancel(pending);
-    pending = timers.scheduleOnce(100, []() { reload_config(); });
+// timers 已启动。每次订阅持有自己的状态，不在不同订阅间共用静态变量。
+struct Debounce {
+    std::mutex mutex;
+    LSX_LIB::Timer::TimerId pending{};
+};
+auto state = std::make_shared<Debounce>();
+auto reload = bus.subscribe<ConfigChanged>([state, &timers](const ConfigChanged&) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    timers.cancel(state->pending); // 不会撤销已开始的任务
+    state->pending = timers.scheduleOnce(100, []() { reload_config(); });
 });
 ```
+
+以上展示取消尚未分发的任务。若计时轮尚未启动或已关闭，应检查 `state->pending.isValid()`（在锁内检查）并按业务策略处理失败。退出前停发并回收发布线程，退订、取消剩余任务后再关闭定时器。线程池与日志示例也要让被捕获对象活到最后一次回调结束。
 
 ### EventBus + ThreadPool：异步事件处理
 
 ```cpp
 // 事件投递线程池，发布方不被重回调阻塞
-bus.subscribe<FrameArrived>([&pool](const FrameArrived& f) {
+auto frames = bus.subscribe<FrameArrived>([&pool](const FrameArrived& f) {
     pool.enqueue([f]() { decode_and_render(f); });
 });
 ```
@@ -215,7 +230,7 @@ bus.subscribe<FrameArrived>([&pool](const FrameArrived& f) {
 
 ```cpp
 // 统一事件日志切面：所有事件类型都可包一层记录
-bus.subscribe<SensorData>([&logger](const SensorData& e) {
+auto audit = bus.subscribe<SensorData>([&logger](const SensorData& e) {
     LSX_LOG_INFO(logger, "sensor " + std::to_string(e.id) + " = " + std::to_string(e.value));
 });
 ```
@@ -228,7 +243,7 @@ bus.subscribe<SensorData>([&logger](const SensorData& e) {
 
 ```cpp
 // 会阻塞发布方线程（同步分发）——重活请投递线程池（见上文组合模式）
-bus.subscribe<FrameArrived>([](const FrameArrived& f) {
+auto blocking = bus.subscribe<FrameArrived>([](const FrameArrived& f) {
     blocking_decode(f);   // 阻塞数秒，发布方跟着卡住
 });
 ```

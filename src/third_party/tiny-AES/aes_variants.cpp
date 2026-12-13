@@ -10,12 +10,11 @@
 #include <cstdint>
 #include <cstring>
 
-// 每个实例展开前清理：include guard 与所有按密钥长度变化的宏
-#define LSX_AES_RESET() \
-    _Pragma("GCC diagnostic push") \
-    _Pragma("GCC diagnostic ignored "-Wpragmas"")
-// 说明：下游宏全部在展开前 #undef，GCC 不会产生重定义警告，无需 diagnostic 包装。
-#undef LSX_AES_RESET
+// 此源文件专用于三种密钥长度，隔离上层工程的 tiny-AES 开关。
+#undef ECB
+#undef CBC
+#undef CTR
+#include "Crypto/Aes.h"
 
 #undef _AES_H_
 #undef AES_KEYLEN
@@ -24,10 +23,14 @@
 #undef Nk
 #undef Nr
 #undef Nb
+#undef AES128
+#undef AES192
+#undef AES256
 #define AES128 1
 namespace lsx_aes128 {
 #include "aes.h"
 #include "aes.c"
+static_assert(AES_KEYLEN == 16 && sizeof(AES_ctx) == 192, "unexpected AES-128 layout");
 }
 #undef AES128
 
@@ -38,10 +41,14 @@ namespace lsx_aes128 {
 #undef Nk
 #undef Nr
 #undef Nb
+#undef AES128
+#undef AES192
+#undef AES256
 #define AES192 1
 namespace lsx_aes192 {
 #include "aes.h"
 #include "aes.c"
+static_assert(AES_KEYLEN == 24 && sizeof(AES_ctx) == 224, "unexpected AES-192 layout");
 }
 #undef AES192
 
@@ -52,9 +59,61 @@ namespace lsx_aes192 {
 #undef Nk
 #undef Nr
 #undef Nb
+#undef AES128
+#undef AES192
+#undef AES256
 #define AES256 1
 namespace lsx_aes256 {
 #include "aes.h"
 #include "aes.c"
+static_assert(AES_KEYLEN == 32 && sizeof(AES_ctx) == 256, "unexpected AES-256 layout");
 }
 #undef AES256
+
+#undef ECB
+#undef CBC
+#undef CTR
+
+namespace LSX_LIB {
+namespace Crypto {
+namespace
+{
+// 直接构造正确类型的上下文；按实参关联查找对应变体的 C 函数。
+template<class Fn>
+void withContext(int bits, const Fn& fn)
+{
+    switch (bits)
+    {
+    case 128: { lsx_aes128::AES_ctx ctx{}; fn(ctx); break; }
+    case 192: { lsx_aes192::AES_ctx ctx{}; fn(ctx); break; }
+    case 256: { lsx_aes256::AES_ctx ctx{}; fn(ctx); break; }
+    }
+}
+} // namespace
+
+void Aes::cryptEcb(std::uint8_t* buf, std::size_t len, bool enc) const
+{
+    withContext(key_bits_, [&](auto& ctx) {
+        AES_init_ctx(&ctx, key_.data());
+        for (std::size_t i = 0; i < len; i += 16)
+            enc ? AES_ECB_encrypt(&ctx, buf + i) : AES_ECB_decrypt(&ctx, buf + i);
+    });
+}
+
+void Aes::cryptCbc(std::uint8_t* buf, std::size_t len, const std::uint8_t* iv, bool enc) const
+{
+    withContext(key_bits_, [&](auto& ctx) {
+        AES_init_ctx_iv(&ctx, key_.data(), iv);
+        enc ? AES_CBC_encrypt_buffer(&ctx, buf, len) : AES_CBC_decrypt_buffer(&ctx, buf, len);
+    });
+}
+
+void Aes::cryptCtr(std::uint8_t* buf, std::size_t len, const std::uint8_t* iv) const
+{
+    withContext(key_bits_, [&](auto& ctx) {
+        AES_init_ctx_iv(&ctx, key_.data(), iv);
+        AES_CTR_xcrypt_buffer(&ctx, buf, len);
+    });
+}
+} // namespace Crypto
+} // namespace LSX_LIB

@@ -122,10 +122,10 @@ size_t Buffer::ReadAt(size_t offset, uint8_t* buffer, size_t size) const {
 }
 
 std::vector<uint8_t> Buffer::ReadAt(size_t offset, size_t size) const {
-    std::vector<uint8_t> buffer(size);
-    size_t bytes_read = ReadAt(offset, buffer.data(), size);
-    buffer.resize(bytes_read);
-    return buffer;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!size || offset >= data_vector_.size()) return {};
+    const auto* begin = data_vector_.data() + offset;
+    return {begin, begin + std::min(size, data_vector_.size() - offset)};
 }
 
 

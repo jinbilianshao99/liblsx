@@ -1,4 +1,10 @@
 #include "TcpServer.h"
+#include "SocketSession.h"
+#include <chrono>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#endif
 #include <cstring> // 包含 memset
 #include <limits> // 包含 numeric_limits
 #include <algorithm> // 包含 std::min
@@ -13,18 +19,77 @@
 
 namespace LSX_LIB::DataTransfer
 {
+    namespace
+    {
+        // The listening socket must remain nonblocking even after readiness:
+        // a pending connection may disappear before accept(). Restore blocking
+        // mode on each client (inheritance differs by platform).
+        template<class Socket>
+        bool setBlocking(Socket fd, bool blocking)
+        {
+#ifdef _WIN32
+            u_long nonblocking = blocking ? 0 : 1;
+            return ::ioctlsocket(fd, FIONBIO, &nonblocking) == 0;
+#else
+            const int flags = ::fcntl(fd, F_GETFL, 0);
+            return flags != -1 &&
+                   ::fcntl(fd, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK)) != -1;
+#endif
+        }
+
+        template<class Socket>
+        bool waitReadable(Socket fd, int timeoutMs)
+        {
+#ifdef _WIN32
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(fd, &readSet);
+            timeval timeout{0, timeoutMs * 1000};
+            return ::select(0, &readSet, nullptr, nullptr, &timeout) >= 0 ||
+                   WSAGetLastError() == WSAEINTR;
+#else
+            pollfd ready{fd, POLLIN, 0};
+            const int result = ::poll(&ready, 1, timeoutMs);
+            return result < 0 ? errno == EINTR : !(ready.revents & (POLLNVAL | POLLERR | POLLHUP));
+#endif
+        }
+    }
+
     TcpServer::TcpServer(uint16_t port)
     {
+#ifdef _WIN32
+        // 明确引用初始化符号，避免静态链接器丢弃独立初始化单元。
+        (void)detail::ensureWinsock();
+#endif
         std::memset(&localAddr, 0, sizeof(localAddr));
         localAddr.sin_family = AF_INET;
         localAddr.sin_port = htons(port);
         localAddr.sin_addr.s_addr = htonl(INADDR_ANY); // 使用 htonl for INADDR_ANY
     }
 
+    uint16_t TcpServer::port() const
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        sockaddr_in bound{};
+#ifdef _WIN32
+        if (listenFd == INVALID_SOCKET) return 0;
+        int len = sizeof(bound);
+#else
+        if (listenFd < 0) return 0;
+        socklen_t len = sizeof(bound);
+#endif
+        return ::getsockname(listenFd, reinterpret_cast<sockaddr*>(&bound), &len) == 0
+            ? ntohs(bound.sin_port) : 0;
+    }
+
     bool TcpServer::create()
     {
+#ifdef _WIN32
+        if (!detail::ensureWinsock()) return false;
+#endif
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
+        if (closing_) return false;
         // 创建监听 socket
 #ifdef _WIN32
         if (listenFd != INVALID_SOCKET) return true;
@@ -83,7 +148,7 @@ namespace LSX_LIB::DataTransfer
         }
 
         // 监听连接
-        if (listen(listenFd, 5) < 0)
+        if (listen(listenFd, 5) < 0 || !setBlocking(listenFd, false))
         {
             // 5 是待处理连接队列的大小
 #ifdef _WIN32
@@ -106,216 +171,104 @@ namespace LSX_LIB::DataTransfer
 
     bool TcpServer::acceptConnection()
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (listenFd == INVALID_SOCKET)
-#else
-        if (listenFd < 0)
-#endif
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::acceptConnection: Listen socket not created or closed." << std::endl;
-            return false;
-        }
-
-        // 在接受新连接前关闭任何现有连接 (单客户端行为)
-        closeClientConnectionUnlocked(); // 本方法已持有 mtx，直接走不加锁内部实现（原实现此处重复加锁导致死锁）
-
-        struct sockaddr_in clientAddr;
-        socklen_t len = sizeof(clientAddr);
-
-        // 接受连接 - 此调用将阻塞直到一个客户端连接，或者监听 socket 超时（如果设置了超时）
-        connFd = accept(listenFd,
-                        reinterpret_cast<struct sockaddr*>(&clientAddr), &len);
-
-#ifdef _WIN32
-        if (connFd == INVALID_SOCKET)
-#else
-        if (connFd < 0)
-#endif
-        {
-#ifdef _WIN32
-        int err = WSAGetLastError();
-        // 处理非阻塞或超时 accept 的情况
-        if (err == WSAEWOULDBLOCK) {
-            // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            // std::cerr << "TcpServer::acceptConnection: accept would block." << std::endl;
-            return false; // 没有待处理连接，返回 false
-        }
-        if (err == WSAETIMEDOUT) {
-            // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            // std::cerr << "TcpServer::acceptConnection: accept timed out." << std::endl;
-             return false; // accept 超时
-        }
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-        std::cerr << "[LIBLSX] TcpServer::acceptConnection: accept failed. Error: " << err << std::endl;
-#else
-            // 在 POSIX 上，如果在监听 socket 上设置了 SO_RCVTIMEO，accept 也会超时并返回 -1，errno 为 EAGAIN 或 EWOULDBLOCK。
-            // 即使没有设置超时，如果监听 socket 被设置为非阻塞，也会立即返回 -1 并设置 errno 为 EAGAIN/EWOULDBLOCK。
-            int err = errno; // 保存 errno
-            // 处理非阻塞或超时 accept 的情况
-            if (err == EAGAIN || err == EWOULDBLOCK)
-            {
-                // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-                // std::cerr << "TcpServer::acceptConnection: accept would block/EAGAIN." << std::endl;
-                return false; // 没有待处理连接，返回 false
-            }
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::acceptConnection: accept failed. Error: " << strerror(err) << std::endl;
-#endif
-            return false;
-        }
-
-        // 成功接受连接
-        // {
-        //     std::lock_guard<std::mutex> lock_out(g_error_mutex); // 锁定输出
-        //     char client_ip[INET_ADDRSTRLEN];
-        //     inet_ntop(AF_INET, &(clientAddr.sin_addr), client_ip, INET_ADDRSTRLEN);
-        //     std::cout << "TcpServer: Accepted connection from " << client_ip
-        //           << ":" << ntohs(clientAddr.sin_port) << std::endl;
-        // }
-
-
-        return true;
+        return acceptConnection(-1);
     }
 
-
-    int TcpServer::receive(uint8_t* buffer, size_t size)
+    bool TcpServer::acceptConnection(int timeout_ms)
     {
-        // 修改了函数签名
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+        std::unique_lock<std::mutex> lock(mtx);
+        if (accepting_ || closing_) return false;
 #ifdef _WIN32
-        if (connFd == INVALID_SOCKET)
+        if (listenFd == INVALID_SOCKET) return false;
 #else
-        if (connFd < 0)
+        if (listenFd < 0) return false;
 #endif
+        auto pending = std::make_shared<detail::SocketSession>();
+        closePeerLocked();
+        for (;;)
         {
-            // 注意: 在这个单客户端设计中，如果没接受客户端，这是一个错误。
-            // 用户必须先调用 acceptConnection()。
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::receive: No client connection accepted." << std::endl;
-            return -1; // 指示错误
-        }
-
-        // TCP 接收读取当前可用的数据，最多读取 size 字节到缓冲区。
-        // 不保证读取到一个完整的“消息”。
-        // 返回值约定：>0 成功（读取字节数），0 连接关闭，<0 错误。
-        // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
-        int intSize = static_cast<int>(size);
-        if (intSize < 0 || static_cast<size_t>(intSize) != size)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] TcpServer::receive: Buffer size too large for recv chunk size." << std::endl;
-            return -1;
-        }
-
-        int received;
-        do {
-            received = ::recv(connFd, reinterpret_cast<char*>(buffer),
-                              intSize, 0);
+            connFd = ::accept(listenFd, nullptr, nullptr);
 #ifdef _WIN32
-        } while (received < 0 && WSAGetLastError() == WSAEINTR);
+            if (connFd != INVALID_SOCKET) break;
+            const auto error = WSAGetLastError();
+            if (error != WSAEWOULDBLOCK && error != WSAEINTR) return false;
 #else
-        } while (received < 0 && errno == EINTR);
+            if (connFd >= 0) break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
 #endif
-
-        if (received < 0)
-        {
-#ifdef _WIN32
-        int err = WSAGetLastError();
-        // 处理超时/非阻塞错误
-        if (err == WSAEWOULDBLOCK) {
-            // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            // std::cerr << "TcpServer::receive: recv would block." << std::endl; // 非阻塞模式下当前无数据
-            return 0; // 将无可读数据视为读取 0 字节
-        }
-        if (err == WSAETIMEDOUT) {
-            // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            // std::cerr << "TcpServer::receive: Timed out." << std::endl; // 超时可能不是错误
-            return 0; // 将超时视为读取 0 字节
-        }
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::receive: recv failed. Error: " << err << std::endl;
-        }
-#else
-            // 处理超时/非阻塞错误
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            // No lock across a blocking wait. close() waits for this bounded
+            // slice before closing the descriptor, avoiding descriptor reuse.
+            int sliceMs = 32;
+            if (timeout_ms >= 0)
             {
-                // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-                // std::cerr << "TcpServer::receive: recv would block/EAGAIN." << std::endl; // 非阻塞模式下当前无数据
-                return 0; // 将无可读数据视为读取 0 字节
+                const auto remaining = ceil<milliseconds>(deadline - steady_clock::now()).count();
+                if (remaining <= 0) return false;
+                if (remaining < sliceMs) sliceMs = static_cast<int>(remaining);
             }
-            {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] TcpServer::receive: recv failed. Error: " << strerror(errno) << std::endl;
-            }
-#endif
-            return -1; // 指示错误
+            const auto fd = listenFd;
+            accepting_ = true;
+            lock.unlock();
+            const bool ok = waitReadable(fd, sliceMs);
+            lock.lock();
+            accepting_ = false;
+            acceptDone_.notify_all();
+            if (closing_ || !ok) return false;
         }
-        // received == 0 表示连接被对端优雅关闭。
-        return received; // 返回读取到的字节数 (>= 0)
+        if (!setBlocking(connFd, true) ||
+            !detail::applyTimeouts(connFd, sendTimeoutMs_, receiveTimeoutMs_))
+        {
+            closePeerLocked();
+            return false;
+        }
+        pending->handle = connFd;
+        pending->sendTimeoutMs = sendTimeoutMs_ > 0 ? sendTimeoutMs_ : 0;
+        session_ = std::move(pending);
+        return true;
     }
 
     bool TcpServer::send(const uint8_t* data, size_t size)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (connFd == INVALID_SOCKET)
-#else
-        if (connFd < 0)
-#endif
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::send: No client connection accepted." << std::endl;
-            return false;
-        }
-
-        return detail::sendTcp(connFd, data, size, "TcpServer::send");
+        const auto started = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(mtx);
+        const auto session = session_;
+        const int timeout = sendTimeoutMs_;
+        lock.unlock();
+        return detail::sendTcp(session, data, size, timeout, started);
     }
 
-    // 供已持有 mtx 锁的内部路径（如 acceptConnection）调用；
-    // 对外仍走 closeClientConnection()，那里加锁后转发到这里
+    int TcpServer::receive(uint8_t* buffer, size_t size)
+    {
+        std::unique_lock<std::mutex> lock(mtx);
+        const auto session = session_;
+        lock.unlock();
+        return detail::receiveTcp(session, buffer, size);
+    }
+
+    void TcpServer::closePeerLocked()
+    {
+        detail::detach(session_, connFd, true);
+    }
+
     void TcpServer::closeClientConnectionUnlocked()
     {
-#ifdef _WIN32
-        if (connFd != INVALID_SOCKET)
-#else
-        if (connFd >= 0)
-#endif
-        {
-#ifdef _WIN32
-        // 先关闭发送和接收 (可选，但好的实践)
-        shutdown(connFd, SD_BOTH); // 忽略错误
-        closesocket(connFd);
-        connFd = INVALID_SOCKET; // 设置句柄为无效状态
-#else
-            shutdown(connFd, SHUT_RDWR); // 忽略错误
-            ::close(connFd);
-            connFd = -1; // 设置句柄为无效状态
-#endif
-            // {
-            //     std::lock_guard<std::mutex> lock_out(g_error_mutex); // 锁定输出
-            //     std::cout << "TcpServer: Client connection closed." << std::endl;
-            // }
-        }
+        closeClientConnection();
     }
 
-    // 对外接口：加锁后转调不加锁实现（保持原 API 行为）
     void TcpServer::closeClientConnection()
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-        closeClientConnectionUnlocked();
+        std::lock_guard<std::mutex> lock(mtx);
+        closePeerLocked();
     }
 
     void TcpServer::close()
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-        closeClientConnectionUnlocked(); // 本方法已持有 mtx，直接走不加锁内部实现
+        std::unique_lock<std::mutex> lock(mtx);
+        ++closing_;
+        acceptDone_.wait(lock, [this] { return !accepting_; });
+        --closing_;
+        closePeerLocked(); // 本方法已持有 mtx，直接走不加锁内部实现
 
 #ifdef _WIN32
         if (listenFd != INVALID_SOCKET)
@@ -346,37 +299,13 @@ namespace LSX_LIB::DataTransfer
 
     bool TcpServer::setSendTimeout(int timeout_ms)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-        // 将超时应用于已接受的连接 socket
-#ifdef _WIN32
-        if (connFd == INVALID_SOCKET)
-#else
-        if (connFd < 0)
-#endif
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::setSendTimeout: No client connection accepted." << std::endl;
-            return false; // 只能在连接的 socket 上设置超时
-        }
-        return detail::setSocketTimeout(connFd, SO_SNDTIMEO, timeout_ms);
+        std::lock_guard<std::mutex> lock(mtx);
+        return detail::configureTcpSend(session_, timeout_ms, sendTimeoutMs_);
     }
 
     bool TcpServer::setReceiveTimeout(int timeout_ms)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-        // 将超时应用于已接受的连接 socket
-#ifdef _WIN32
-        if (connFd == INVALID_SOCKET)
-#else
-        if (connFd < 0)
-#endif
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] TcpServer::setReceiveTimeout: No client connection accepted." << std::endl;
-            return false; // 只能在连接的 socket 上设置超时
-        }
-        return detail::setSocketTimeout(connFd, SO_RCVTIMEO, timeout_ms);
+        std::lock_guard<std::mutex> lock(mtx);
+        return detail::configureTimeout(connFd, SO_RCVTIMEO, timeout_ms, receiveTimeoutMs_);
     }
 } // namespace LSX_LIB

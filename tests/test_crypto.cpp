@@ -5,6 +5,7 @@
 #include "test_framework.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Crypto/Aes.h"
@@ -37,7 +38,7 @@ LSX_TEST(Aes, EcbStandardVectorAes128) {
     LSX_EXPECT_EQ(cipher.size(), 16u);
     for (int i = 0; i < 16; ++i) LSX_EXPECT_EQ(cipher[i], exp[i]);
     auto back = aes.ecbDecrypt(cipher);
-    for (int i = 0; i < 16; ++i) LSX_EXPECT_EQ(back[i], plain[i]);
+    LSX_EXPECT_EQ(back, plain);
 }
 
 LSX_TEST(Aes, EcbStandardVectorAes192) {
@@ -51,6 +52,7 @@ LSX_TEST(Aes, EcbStandardVectorAes192) {
     auto cipher = aes.ecbEncrypt(plain);
     LSX_EXPECT_EQ(cipher.size(), 16u);
     for (int i = 0; i < 16; ++i) LSX_EXPECT_EQ(cipher[i], exp[i]);
+    LSX_EXPECT_EQ(aes.ecbDecrypt(cipher), plain);
 }
 
 LSX_TEST(Aes, EcbStandardVectorAes256) {
@@ -65,7 +67,7 @@ LSX_TEST(Aes, EcbStandardVectorAes256) {
     LSX_EXPECT_EQ(cipher.size(), 16u);
     for (int i = 0; i < 16; ++i) LSX_EXPECT_EQ(cipher[i], exp[i]);
     auto back = aes.ecbDecrypt(cipher);
-    for (int i = 0; i < 16; ++i) LSX_EXPECT_EQ(back[i], plain[i]);
+    LSX_EXPECT_EQ(back, plain);
 }
 
 LSX_TEST(Aes, CbcRoundtripAllKeySizes) {
@@ -138,6 +140,7 @@ LSX_TEST(Aes, TamperedCbcDetectedByPadding) {
     std::vector<std::uint8_t> plain(30, 0xAB);
     Aes aes(key);
     auto c = aes.cbcEncrypt(plain, iv);
+    LSX_EXPECT_EQ(c.size(), 32u);
     c[c.size() - 1] ^= 0xFF;               // 篡改最后一个密文块
     auto back = aes.cbcDecrypt(c, iv);
     LSX_EXPECT_TRUE(back.empty());          // 填充校验失败 → 返回空
@@ -163,12 +166,9 @@ LSX_TEST(Hash, HmacRfc4231Vector) {
 }
 
 LSX_TEST(Hash, HmacKeyLongerThanBlock) {
-    // 超 64 字节密钥走 hash 分支，与短密钥结果不同但可稳定复现
-    std::string longkey(100, 'k');
-    auto h1 = hmacSha256(longkey, "data");
-    auto h2 = hmacSha256(longkey, "data");
-    LSX_EXPECT_TRUE(h1 == h2);
-    LSX_EXPECT_TRUE(h1 != hmacSha256("k", "data"));
+    // 独立参考值：Python hmac.digest(b'k' * 100, b'data', 'sha256').hex()
+    LSX_EXPECT_EQ(hmacSha256Hex(std::string(100, 'k'), "data"),
+                  "09380ee4b802da2363bc96e8e0d133ba275458ea8ddbc564f986fc12b31f8cb1");
 }
 
 // ---------- Base64 / Hex ----------
@@ -213,4 +213,129 @@ LSX_TEST(Hash, ConstantTimeEquals) {
                                        reinterpret_cast<const std::uint8_t*>("abd"), 3));
     LSX_EXPECT_TRUE(!constantTimeEquals(reinterpret_cast<const std::uint8_t*>("abc"), 3,
                                        reinterpret_cast<const std::uint8_t*>("ab"), 2));
+}
+
+LSX_TEST(Aes, CtrStandardVectorAndPartialBlock) {
+    // NIST SP 800-38A F.5.1：跨越计数器进位的前两块，第二块只取前 5 个字节。
+    const Aes aes(hexDecode("2b7e151628aed2a6abf7158809cf4f3c"));
+    const auto counter = hexDecode("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+    const auto input = hexDecode("6bc1bee22e409f96e93d7e117393172aae2d8a571e");
+    const auto expected = hexDecode("874d6191b620e3261bef6864990db6ce9806f66b79");
+    LSX_EXPECT_EQ(expected.size(), 21u);
+    LSX_EXPECT_EQ(aes.encrypt(input, AesMode::CTR, counter), expected);
+    LSX_EXPECT_EQ(aes.decrypt(expected, AesMode::CTR, counter), input);
+}
+
+LSX_TEST(Aes, StringKeysAndDispatchAllModes) {
+    const std::vector<std::uint8_t> plain(32, 0x5A);
+    for (std::size_t n : {16u, 24u, 32u}) {
+        std::string key(n, 'a');
+        key[2] = '\0';
+        const Aes aes(key);
+        LSX_EXPECT_TRUE(aes.valid());
+        const auto ecb = aes.encrypt(plain, AesMode::ECB);
+        LSX_EXPECT_EQ(aes.decrypt(ecb, AesMode::ECB), plain);
+        const std::vector<std::uint8_t> iv(16, 0x5B);
+        const auto cbc = aes.encrypt(plain, AesMode::CBC, iv);
+        LSX_EXPECT_EQ(cbc.size(), 48u);
+        LSX_EXPECT_EQ(aes.decrypt(cbc, AesMode::CBC, iv), plain);
+        const std::vector<std::uint8_t> counter(16, 0x5C);
+        const auto ctr = aes.encrypt(plain, AesMode::CTR, counter);
+        LSX_EXPECT_EQ(aes.decrypt(ctr, AesMode::CTR, counter), plain);
+        LSX_EXPECT_TRUE(aes.ecbEncrypt({1, 2}).empty() && aes.ecbDecrypt({1}).empty());
+    }
+}
+
+LSX_TEST(Aes, PaddingFullBlockAndInvalidBlockSizes) {
+    const std::vector<std::uint8_t> input(8, 0xAA);
+    auto padded = pkcs7Pad(input, 8);
+    LSX_EXPECT_EQ(padded.size(), 16u);
+    LSX_EXPECT_EQ(padded.back(), 8);
+    LSX_EXPECT_TRUE(pkcs7Unpad(padded, 8));
+    LSX_EXPECT_EQ(padded, input);
+    for (auto block : {0u, 256u}) {
+        LSX_EXPECT_TRUE(pkcs7Pad(input, block).empty());
+        LSX_EXPECT_TRUE(!pkcs7Unpad(padded, block));
+        LSX_EXPECT_EQ(padded, input);
+    }
+}
+
+LSX_TEST(Hash, EmbeddedZerosInMessageAndKey) {
+    const std::string key("k\0x", 3), text("a\0b", 3);
+    const std::vector<std::uint8_t> data(text.begin(), text.end());
+    const auto hash = sha256(data);
+    const auto mac = hmacSha256(key, text);
+    LSX_EXPECT_EQ(sha256(text), hash);
+    LSX_EXPECT_EQ(hexEncode(hash.data(), hash.size()),
+                  "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138");
+    LSX_EXPECT_EQ(hexEncode(mac.data(), mac.size()),
+                  "28db1d163e7cafc27bc037eed42a34abe45dc14ea7b3ca7e21f43eeb4cf158f4");
+}
+
+LSX_TEST(Aes, MoveCopyAndReassignment) {
+    const auto key = hexDecode("000102030405060708090a0b0c0d0e0f");
+    const auto pt = hexDecode("00112233445566778899aabbccddeeff");
+    const auto ct = hexDecode("69c4e0d86a7b0430d8cdb78070b4c55a");
+    Aes original(key);
+    const auto copy = original;
+    Aes moved(std::move(original));
+    LSX_EXPECT_TRUE(!original.valid() && moved.valid() && copy.valid());
+    LSX_EXPECT_EQ(moved.ecbEncrypt(pt), ct);
+    original = std::move(moved);
+    LSX_EXPECT_TRUE(!moved.valid() && original.valid());
+    LSX_EXPECT_EQ(original.ecbEncrypt(pt), ct);
+    moved = copy;
+    LSX_EXPECT_EQ(moved.ecbEncrypt(pt), ct);
+}
+
+LSX_TEST(Aes, CheckedEmptyMessage) {
+    const Aes aes(std::string(16, 'k'));
+    const std::vector<std::uint8_t> iv(16, 1);
+    const auto cipher = aes.encryptChecked({}, AesMode::CBC, iv);
+    LSX_EXPECT_TRUE(cipher && cipher->size() == 16);
+    const auto empty = aes.decryptChecked(*cipher, AesMode::CBC, iv);
+    LSX_EXPECT_TRUE(empty && empty->empty());
+    const auto counter = aes.encryptChecked({}, AesMode::CTR, iv);
+    LSX_EXPECT_TRUE(counter && counter->empty());
+    LSX_EXPECT_TRUE(!aes.encryptChecked({}, AesMode::CBC));
+}
+
+LSX_TEST(Aes, IndependentCbcAndCtrTwoBlocksAllKeys) {
+    // SP 800-38A 前两块；CBC 还包括第三块 PKCS#7。参考值用 OpenSSL enc 独立核对。
+    const auto input = hexDecode("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+    const auto iv = hexDecode("000102030405060708090a0b0c0d0e0f");
+    const auto counter = hexDecode("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+    struct Vector { const char* key; const char* cbc; const char* ctr; };
+    const Vector vectors[] = {
+        {"2b7e151628aed2a6abf7158809cf4f3c",
+         "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b255e21d7100b988ffec32feeafaf23538",
+         "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff"},
+        {"8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+         "4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145ac81ca99c3a1e883fa8d834316a2275ec",
+         "1abc932417521ca24f2b0459fe7e6e0b090339ec0aa6faefd5ccc2c6f4ce8e94"},
+        {"603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+         "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d3a3aa5e0213db1a9901f9036cf5102d2",
+         "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c5"}
+    };
+    for (const auto& v : vectors) {
+        const Aes aes(hexDecode(v.key));
+        const auto cbc = hexDecode(v.cbc), ctr = hexDecode(v.ctr);
+        LSX_EXPECT_EQ(aes.cbcEncrypt(input, iv), cbc);
+        LSX_EXPECT_EQ(aes.cbcDecrypt(cbc, iv), input);
+        LSX_EXPECT_EQ(aes.ctrXcrypt(input, counter), ctr);
+        LSX_EXPECT_EQ(aes.ctrXcrypt(ctr, counter), input);
+    }
+}
+
+LSX_TEST(Hash, CheckedEncodingsAndLineFolding) {
+    const auto empty = base64DecodeChecked("");
+    const auto hex = hexDecodeChecked("");
+    LSX_EXPECT_TRUE(empty && empty->empty() && hex && hex->empty());
+    const auto folded = base64DecodeChecked("SGVs\nbG8=\t");
+    LSX_EXPECT_TRUE(folded && *folded == V({'H','e','l','l','o'}));
+    LSX_EXPECT_TRUE(!base64DecodeChecked("SGVs\nbG8=", Base64Policy::Canonical));
+    for (const std::string& plain : {std::string("f"),std::string("fo"),std::string("foo")}) {
+        const auto decoded = base64DecodeChecked(base64Encode(plain), Base64Policy::Canonical);
+        LSX_EXPECT_TRUE(decoded && std::string(decoded->begin(), decoded->end()) == plain);
+    }
 }

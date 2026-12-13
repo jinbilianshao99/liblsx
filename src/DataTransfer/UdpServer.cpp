@@ -1,4 +1,5 @@
 #include "UdpServer.h"
+#include "UdpRead.h"
 #include <cstring>
 #include <limits>
 
@@ -8,14 +9,36 @@ namespace LSX_LIB::DataTransfer
 {
     UdpServer::UdpServer(uint16_t port)
     {
+#ifdef _WIN32
+        // 明确引用初始化符号，避免静态链接器丢弃独立初始化单元。
+        (void)detail::ensureWinsock();
+#endif
         std::memset(&localAddr, 0, sizeof(localAddr));
         localAddr.sin_family = AF_INET;
         localAddr.sin_port = htons(port);
         localAddr.sin_addr.s_addr = htonl(INADDR_ANY); // 使用 htonl for INADDR_ANY
     }
 
+    uint16_t UdpServer::port() const
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        sockaddr_in bound{};
+#ifdef _WIN32
+        if (sockfd == INVALID_SOCKET) return 0;
+        int len = sizeof(bound);
+#else
+        if (sockfd < 0) return 0;
+        socklen_t len = sizeof(bound);
+#endif
+        return ::getsockname(sockfd, reinterpret_cast<sockaddr*>(&bound), &len) == 0
+            ? ntohs(bound.sin_port) : 0;
+    }
+
     bool UdpServer::create()
     {
+#ifdef _WIN32
+        if (!detail::ensureWinsock()) return false;
+#endif
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
 #ifdef _WIN32
@@ -23,6 +46,7 @@ namespace LSX_LIB::DataTransfer
 #else
         if (sockfd >= 0) return true;
 #endif
+        auto pending = std::make_shared<detail::SocketSession>();
 
 #ifdef _WIN32
   sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -56,21 +80,24 @@ namespace LSX_LIB::DataTransfer
 
         if (bind(sockfd,
                  reinterpret_cast<struct sockaddr*>(&localAddr),
-                 sizeof(localAddr)) < 0)
+                 sizeof(localAddr)) < 0 ||
+            !detail::applyTimeouts(sockfd, sendTimeoutMs_, receiveTimeoutMs_))
         {
 #ifdef _WIN32
     LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpServer::create: bind failed. Error: " << WSAGetLastError() << std::endl;
+    std::cerr << "[LIBLSX] UdpServer::create: bind or timeout configuration failed. Error: " << WSAGetLastError() << std::endl;
     closesocket(sockfd); // 清理套接字
     sockfd = INVALID_SOCKET;
 #else
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpServer::create: bind failed. Error: " << strerror(errno) << std::endl;
+            std::cerr << "[LIBLSX] UdpServer::create: bind or timeout configuration failed. Error: " << strerror(errno) << std::endl;
             ::close(sockfd); // 清理套接字
             sockfd = -1;
 #endif
             return false;
         }
+        pending->handle = sockfd;
+        session_ = std::move(pending);
         return true;
     }
 
@@ -122,111 +149,28 @@ namespace LSX_LIB::DataTransfer
     int UdpServer::receive(uint8_t* buffer, size_t size)
     {
         sockaddr_in peer{};
-        return receiveFrom(buffer, size, peer);
+        return receiveDatagram(buffer, size, peer).legacyCount();
     }
 
     int UdpServer::receiveFrom(uint8_t* buffer, size_t size, sockaddr_in& peer)
     {
-        peer = {};
-        // 修改了函数签名
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-            std::cerr << "[LIBLSX] UdpServer::receive: Socket not created or closed." << std::endl;
-            return -1; // 指示错误
-        }
-
-        struct sockaddr_in clientAddr{};
-        socklen_t addrLen = sizeof(clientAddr);
-        // 接收一个数据报，并保存发送者的地址
-        // 将 size 转换为 int，如果 size 过大可能溢出，此处假定 size 在 int 范围内
-        int intSize = static_cast<int>(size);
-        if (intSize < 0 || static_cast<size_t>(intSize) != size)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] UdpServer::receive: Buffer size too large for recvfrom chunk size." << std::endl;
-            return -1;
-        }
-
-        int received;
-        do {
-            received = ::recvfrom(sockfd, reinterpret_cast<char*>(buffer),
-                                  intSize, 0,
-                                  reinterpret_cast<struct sockaddr*>(&clientAddr), &addrLen);
-#ifdef _WIN32
-        } while (received < 0 && WSAGetLastError() == WSAEINTR);
-#else
-        } while (received < 0 && errno == EINTR);
-#endif
-
-        if (received < 0)
-        {
-#ifdef _WIN32
-    int err = WSAGetLastError();
-    // 处理超时/非阻塞情况
-    if (err == WSAETIMEDOUT) {
-      // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-      // std::cerr << "UdpServer::receive: recvfrom timed out." << std::endl; // 超时可能不是错误
-      return 0; // 将超时视为读取 0 字节
+        return receiveDatagram(buffer, size, peer).legacyCount();
     }
-    if (err == WSAEWOULDBLOCK) {
-            // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-      // std::cerr << "UdpServer::receive: recvfrom would block." << std::endl; // 非阻塞模式下当前无数据
-            return 0; // 将无可读数据视为读取 0 字节
-        }
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-      std::cerr << "[LIBLSX] UdpServer::receive: recvfrom failed. Error: " << err << std::endl;
-        }
-#else
-            // 处理超时/非阻塞情况
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-            {
-                // LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-                // std::cerr << "UdpServer::receive: recvfrom would block/EAGAIN." << std::endl; // 非阻塞模式下当前无数据
-                return 0; // 将无可读数据视为读取 0 字节
-            }
-            {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-                std::cerr << "[LIBLSX] UdpServer::receive: recvfrom failed. Error: " << strerror(errno) << std::endl;
-            }
-#endif
-            return -1; // 指示错误
-        }
 
-        peer = clientAddr;
-        return received;
+    UdpReceive UdpServer::receiveDatagram(uint8_t* buffer, size_t size, sockaddr_in& peer)
+    {
+        std::unique_lock<std::mutex> lock(mtx);
+        const auto session = session_;
+        const int timeout = receiveTimeoutMs_;
+        lock.unlock();
+        return detail::readDatagram(session, buffer, size, peer, timeout);
     }
 
     void UdpServer::close()
     {
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
-#ifdef _WIN32
-        if (sockfd != INVALID_SOCKET)
-#else
-        if (sockfd >= 0)
-#endif
-        {
-#ifdef _WIN32
-    closesocket(sockfd);
-    sockfd = INVALID_SOCKET; // 设置句柄为无效状态
-#else
-            ::close(sockfd);
-            sockfd = -1; // 设置句柄为无效状态
-#endif
-            // WSACleanup 由 WinsockManager 处理
-            // {
-            //     std::lock_guard<std::mutex> lock_out(g_error_mutex); // 锁定输出
-            //     std::cout << "UdpServer: Socket closed." << std::endl;
-            // }
-        }
+        detail::detach(session_, sockfd, false);
     }
 
     UdpServer::~UdpServer()
@@ -236,29 +180,13 @@ namespace LSX_LIB::DataTransfer
 
     bool UdpServer::setSendTimeout(int timeout_ms)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
-            return false;
-
-        return detail::setSocketTimeout(sockfd, SO_SNDTIMEO, timeout_ms);
+        std::lock_guard<std::mutex> lock(mtx);
+        return detail::configureTimeout(sockfd, SO_SNDTIMEO, timeout_ms, sendTimeoutMs_);
     }
 
     bool UdpServer::setReceiveTimeout(int timeout_ms)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
-            return false;
-
-        return detail::setSocketTimeout(sockfd, SO_RCVTIMEO, timeout_ms);
+        std::lock_guard<std::mutex> lock(mtx);
+        return detail::configureTimeout(sockfd, SO_RCVTIMEO, timeout_ms, receiveTimeoutMs_);
     }
 } // namespace LSX_LIB

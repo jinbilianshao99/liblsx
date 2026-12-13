@@ -15,6 +15,7 @@ namespace LSX_LIB::Channel {
 
 /// 有界 FIFO 通道，支持多个生产者和消费者。
 /// 关闭后禁止发送，已有消息仍可读取。销毁前须关闭通道并等待所有调用结束。
+/// try 不等待队列状态；Until 限制条件等待。二者仍可能等待内部互斥锁，非硬实时。
 /// 元素的构造、移动和析构可能在持锁时执行，元素操作不得重入同一通道。
 template <typename T>
 class Channel
@@ -132,7 +133,7 @@ private:
         if (messages_.empty())
             return Result::Err(Error::Closed);
 
-        ReceiveResult received = Result::Ok(std::move(messages_.front()));
+        ReceiveResult received(std::in_place, std::move(messages_.front()));
         messages_.pop_front();
         lock.unlock();
         writable_.notify_one();

@@ -14,7 +14,13 @@
 #include "FIFO.h"
 #include "LogFormatter.h"
 #include "Logger.h"
+#ifdef _WIN32
+#include "DataTransfer/TcpServer.h"
+#include "DataTransfer/TcpClient.h"
+#include "DataTransfer/WinsockManager.h"
+#else
 #include "SharedMemory.h"
+#endif
 
 using namespace LSX_LIB;
 
@@ -96,6 +102,7 @@ LSX_TEST(LogFormatter, BasicFormatContainsParts) {
     LSX_EXPECT_TRUE(formatted.find("42") != std::string::npos);
 }
 
+#ifndef _WIN32
 // ---------- Logger 文件输出（FileWriter 路径） ----------
 
 LSX_TEST(Logger, FileOutputCreatesAndWrites) {
@@ -135,14 +142,6 @@ LSX_TEST(Logger, LevelChangeAtRuntime) {
     LSX_EXPECT_TRUE(content.find("after change warning") == std::string::npos);
 }
 
-// ---------- WinsockManager（POSIX 下应为无操作兼容层） ----------
-
-// WinsockManager 仅在 Windows 平台存在（POSIX 下整个类不编译），无对应测试。
-// 以静态断言保证该事实：如果未来有人在 POSIX 下启用此类，会在此处提醒。
-#ifdef _WIN32
-static_assert(false, "WinsockManager tests should be added for Windows builds");
-#endif
-
 // ---------- SharedMemory 多进程语义补充 ----------
 
 LSX_TEST(SharedMemory, WriteReadOffsets) {
@@ -161,3 +160,22 @@ LSX_TEST(SharedMemory, WriteReadOffsets) {
     shm.Destroy();
     std::remove(path.c_str());
 }
+
+#else
+LSX_TEST(WinsockManager, CoreLibraryLoopback) {
+    // No manual startup before the core library creates its first socket.
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(2000) && server.create() && server.port());
+    {
+        DataTransfer::WinsockManager extra;
+        LSX_EXPECT_TRUE(extra.ready());
+    }
+    // Releasing a second manager must not stop the library's Winsock session.
+    DataTransfer::TcpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.create() && server.acceptConnection(2000));
+    std::uint8_t b = 7;
+    LSX_EXPECT_TRUE(client.send(&b, 1));
+    b = 0;
+    LSX_EXPECT_TRUE(server.receive(&b, 1) == 1 && b == 7);
+}
+#endif

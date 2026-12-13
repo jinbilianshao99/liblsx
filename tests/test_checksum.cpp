@@ -4,6 +4,7 @@
  */
 #include "test_framework.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -33,11 +34,13 @@ LSX_TEST(Checksum, Crc16CcittFalseStandardVector) {
 }
 
 LSX_TEST(Checksum, Crc16ModbusStandardVector) {
-    // Modbus 常见测试帧 01 03 00 00 00 01 → CRC 计算值 0x0A84（帧上低字节在前为 0x840A）
+    // Modbus 常见测试帧 01 03 00 00 00 01 → CRC 计算值 0x0A84（帧上低字节在前为 84 0A）
     std::uint8_t frame[] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x01};
     Crc16Modbus c; c.update(frame, sizeof(frame));
     LSX_EXPECT_EQ(c.value(), std::uint16_t(0x0A84u));
     LSX_EXPECT_EQ(c.littleEndian(), std::uint16_t(0x840Au));
+    LSX_EXPECT_EQ(c.wireBytes()[0], 0x84u);
+    LSX_EXPECT_EQ(c.wireBytes()[1], 0x0Au);
 }
 
 LSX_TEST(Checksum, Crc8StandardVector) {
@@ -85,5 +88,40 @@ LSX_TEST(Checksum, Fletcher16StandardVector) {
 LSX_TEST(Checksum, LargeBufferDeterministic) {
     std::vector<std::uint8_t> big(64 * 1024);
     for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>(i * 7 + 3);
-    LSX_EXPECT_EQ(Crc32::calc(big.data(), big.size()), Crc32::calc(big.data(), big.size()));
+    // 使用独立的 zlib.crc32 参考值，而非将同一计算结果与自己比较。
+    LSX_EXPECT_EQ(Crc32::calc(big.data(), big.size()), std::uint32_t(0xD660AF09u));
+}
+
+template<class Crc>
+static void checkSplits(std::uint32_t initial, std::uint32_t reference)
+{
+    const auto data = bytes("123456789");
+    Crc state;
+    for (std::size_t cut = 0; cut <= data.size(); ++cut) {
+        state.reset();
+        LSX_EXPECT_EQ(state.value(), initial);
+        state.update(data.data(), cut);
+        state.update(nullptr, 0);
+        state.update(data.data() + cut, data.size() - cut);
+        LSX_EXPECT_EQ(state.value(), reference);
+    }
+}
+
+LSX_TEST(Checksum, EverySplitAndResetForAllCrcTypes) {
+    checkSplits<Crc8>(0, 0xF4);
+    checkSplits<Crc16Modbus>(0xFFFF, 0x4B37);
+    checkSplits<Crc16CcittFalse>(0xFFFF, 0x29B1);
+    checkSplits<Crc32>(0, 0xCBF43926u);
+}
+
+LSX_TEST(Checksum, EmptyAndWrappingSums) {
+    const std::uint8_t data[] = {255, 1};
+    LSX_EXPECT_EQ(sum8(data, sizeof(data)), 0);
+    LSX_EXPECT_EQ(sum8Complement(data, sizeof(data)), 0);
+    LSX_EXPECT_EQ(xor8(data, sizeof(data)), 254);
+    LSX_EXPECT_EQ(fletcher16(data, sizeof(data)), 0x0101);
+    LSX_EXPECT_EQ(sum8(nullptr, 0), 0);
+    LSX_EXPECT_EQ(sum8Complement(nullptr, 0), 0);
+    LSX_EXPECT_EQ(xor8(nullptr, 0), 0);
+    LSX_EXPECT_EQ(fletcher16(nullptr, 0), 0);
 }
