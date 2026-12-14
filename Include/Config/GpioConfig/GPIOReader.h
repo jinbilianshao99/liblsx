@@ -89,8 +89,8 @@ namespace LSX_LIB::Config {
          * 功能 : 写入GPIO状态。
          * 参数 : bool state - true 表示高电平，false 表示低电平。
          * 返回值 :
-         *    - true : 写入成功。
-         *    - false : 写入失败。
+         *    - true : value 文件写入、刷新和关闭均成功，不代表已回读引脚电平。
+         *    - false : 打开、写入、刷新或关闭失败。
          * 注意 : 如果初始化失败，直接返回 false。
          *********************/
         bool WriteGPIOState(bool state) {
@@ -99,9 +99,10 @@ namespace LSX_LIB::Config {
             }
             std::ofstream valueFile(valueFilePath_);
             if (valueFile.is_open()) {
-                valueFile << (state ? "1" : "0");
+                valueFile.put(state ? '1' : '0');
+                valueFile.flush();
                 valueFile.close();
-                return true;
+                return !valueFile.fail();
             } else {
                 std::cerr << "Failed to open GPIO value file for writing" << std::endl;
                 return false;

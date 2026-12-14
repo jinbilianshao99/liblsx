@@ -27,7 +27,14 @@ foreach(src IN LISTS core_tests)
             endif()
             set(case "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
             add_test(NAME "lsx_${case}" COMMAND lsx_tests "${case}")
-            set_tests_properties("lsx_${case}" PROPERTIES LABELS "lsx_test;core;${group}"
+            # Keep LAN tests separate; test bodies also check LSX_ENABLE_LAN_TESTS.
+            # Keep them out of run_tests and the normal module/core labels.
+            if(case STREQUAL "Udp.BroadcastSendSucceeds" OR case STREQUAL "Udp.MulticastJoinAndSend")
+                set(case_labels "lan")
+            else()
+                set(case_labels "lsx_test;core;${group}")
+            endif()
+            set_tests_properties("lsx_${case}" PROPERTIES LABELS "${case_labels}"
                                  RUN_SERIAL TRUE TIMEOUT 30 SKIP_RETURN_CODE 77)
         endforeach()
     elseif(filename STREQUAL "test_websocket.cpp")

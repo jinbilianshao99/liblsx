@@ -6,7 +6,7 @@
  *   1. 定宽整数（小端）/ 浮点 / 布尔 编解码
  *   2. varint（LEB128）与 zigzag 有符号编码
  *   3. 长度前缀字符串与字节数组
- *   4. TLV 字段（对齐 protobuf wire format，未知字段可跳过）
+ *   4. 私有 TLV 字段（按约定检查类型，未知标签可跳过）
  *   5. 格式错误置 fail；复制载荷时资源分配异常仍可传播
  *
  * 关键点：
@@ -52,7 +52,7 @@ int main() try
     std::cout << "  编码总字节数: " << w.size() << "\n";
 
     // ---- 2) 对称读取 ----
-    se::BinaryReader r(w.data().data(), w.size());
+    se::BinaryReader r(w.data());
     example::check(r.readU8() == 0xAB && r.readU16() == 0x1234 &&
                    r.readU32() == 0x12345678 && r.readU64() == 0x123456789ABCDEF0ULL, "定宽无符号整数");
     example::check(r.readI8() == -8 && r.readI16() == -16 && r.readI32() == -42 &&
@@ -64,8 +64,10 @@ int main() try
     example::check(r.readBytes() == std::vector<std::uint8_t>{0, 1, 255}, "含零字节的二进制数据");
 
     auto f1 = r.readField();
+    example::check(!r.fail() && f1.tag == 1 && f1.type == se::WireType::Varint, "编号字段类型");
     std::cout << "  field tag=" << f1.tag << " varint=" << f1.varint << "\n";
     auto f2 = r.readField();
+    example::check(!r.fail() && f2.tag == 2 && f2.type == se::WireType::LengthDelimited, "名称字段类型");
     std::cout << "  field tag=" << f2.tag
               << " bytes=" << std::string(f2.bytes.begin(), f2.bytes.end()) << "\n";
 
@@ -78,9 +80,9 @@ int main() try
     std::cout << "  损坏输入 readVarint=" << v << "，fail=" 
               << (br.fail() ? "true（应检查）" : "false") << "\n";
 
-    example::check(f1.tag == 1 && f1.varint == 7 && f2.tag == 2 &&
+    example::check(f1.varint == 7 &&
                    std::string(f2.bytes.begin(), f2.bytes.end()) == "device-01" &&
-                   !r.fail() && r.remaining() == 0, "TLV 标签、数据与结束位置");
+                   r.remaining() == 0, "TLV 数据与结束位置");
     example::check(v == 0 && br.fail() && br.error() == se::ReadError::OutOfBounds,
                    "截断的 varint 置失败状态");
 
@@ -105,6 +107,7 @@ int main() try
                        idField.varint == 0x12345678 && ignored.tag == 99 &&
                        wide.tag == 4 && wide.type == se::WireType::Fixed64 &&
                        wide.varint == 0x0100000000000001ULL && signedField.tag == 5 &&
+                       signedField.type == se::WireType::Varint &&
                        se::BinaryReader::decodeZigZag(signedField.varint) == -3 && !fields.fail() && fields.remaining() == 0,
                        "读取固定宽度、忽略未知标签、读取有符号 TLV");
     }

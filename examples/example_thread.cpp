@@ -6,6 +6,7 @@
  *   1. ThreadWrapper —— 单线程封装：绑定任务、启动、暂停、恢复、停止、重启
  *   2. Scheduler    —— 任务调度器：一次性延迟任务 + 周期性任务
  *   3. ThreadPool   —— 线程池：提交带返回值/参数的任务，用 std::future 取结果
+ *   4. ICommunicator —— 示例队列：发送消息、关闭、排空及等待接收线程退出
  *
  * 关键点：
  *   - ThreadWrapper 绑定的任务执行完就退出；周期任务要在任务函数内部循环，
@@ -15,6 +16,7 @@
  */
 
 #include "example_check.h"
+#include "example_thread_queue.h"
 
 #include "Thread/ThreadWrapper.h"   // 单线程封装
 #include "Thread/Scheduler.h"       // 任务调度器
@@ -131,11 +133,31 @@ static void demo_thread_pool()
     example::check(delivered.load(), "直接任务也已排空");
 }
 
+// ---------------------------------------------------------------------------
+// 演示 4：ICommunicator —— 显式关闭队列，等待接收线程排空
+// ---------------------------------------------------------------------------
+static void demo_communicator()
+{
+    std::cout << "\n===== 演示 4：ICommunicator 消息队列 =====\n";
+    std::string received;
+    example::SimpleQueueCommunicator messages;
+    messages.registerHandler([&](const std::string& text) { received += text; });
+    messages.postMessage("Hello");
+    messages.postMessage("Goodbye");
+    std::thread receiver([&] { messages.receive(); });
+    messages.close();
+    receiver.join(); // 只有接收线程修改 received，汇合后再读取。
+    messages.postMessage("ignored");
+    messages.receive(); // 关闭后的空队列应立即返回。
+    example::check(received == "HelloGoodbye", "按序排空队列并拒绝关闭后投递");
+}
+
 int main() try
 {
     demo_thread_wrapper();
     demo_scheduler();
     demo_thread_pool();
+    demo_communicator();
     return 0;
 }
 catch (const std::exception& error)

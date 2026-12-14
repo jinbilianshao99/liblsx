@@ -96,7 +96,7 @@
  * - **平台依赖**: 底层实现依赖于具体的操作系统 API (Windows 或 POSIX)。
  * - **串口名称**: 串口名称格式在不同平台下不同 (例如 Windows 的 "COMx"，Linux 的 "/dev/ttySx" 或 "/dev/ttyUSBx")。
  * - **波特率支持**: 并非所有波特率都受所有系统或硬件支持。`getPlatformBaudRate` 函数会尝试映射，但可能需要根据实际情况调整。
- * - **超时设置**: 使用平台固定参数：Windows COMMTIMEOUTS 或 POSIX VTIME/VMIN。
+ * - **超时设置**: 使用平台固定参数：Windows COMMTIMEOUTS；POSIX 以 poll 等待，读取周期 100 ms。
  * - **错误处理**: 错误信息通常会打印到 `std::cerr`，并可能通过 `receive` 方法的负返回值指示。
  * - **线程安全**: `SerialPort` 类内部通过互斥锁保证了成员变量和串口操作的线程安全，可以在多线程环境中使用同一个 `SerialPort` 对象进行发送和接收（但需要注意同步逻辑）。
  */
@@ -113,6 +113,7 @@
 #include "LockManager/LockGuard.h"
 #include "ICommunication.h" // 包含通信接口基类
 #include <string> // 包含 std::string
+#include <memory>
 
 // 根据平台包含相应的头文件
 #ifdef _WIN32
@@ -198,7 +199,8 @@ namespace LSX_LIB
 
             /**
              * @brief 关闭串口连接并释放资源。
-             * 关闭打开的串口句柄。多次调用是安全的。
+             * 关闭打开的串口句柄。多次调用是安全的。POSIX 中断未完成的收发再恢复终端参数。
+             * 已发送的字节无法撤回；销毁对象前仍需等待所有调用线程退出。
              */
             void close() override;
 
@@ -210,7 +212,7 @@ namespace LSX_LIB
 
             /**
              * @brief 设置发送操作的超时时间。
-             * 当前实现使用打开设备时配置的发送超时。
+             * Windows 单次 WriteFile 配置 100 ms；POSIX 无总发送时限，可从另一线程 close() 取消。
              *
              * @param timeout_ms 超时时间，单位为毫秒。
              * @return 当前实现返回 false。
@@ -219,7 +221,7 @@ namespace LSX_LIB
 
             /**
              * @brief 设置接收操作的超时时间。
-             * 当前实现使用打开设备时配置的接收超时。
+             * 当前实现固定读取等待 100 ms，不包含同向排队。
              *
              * @param timeout_ms 超时时间，单位为毫秒。
              * @return 当前实现返回 false。
@@ -246,17 +248,9 @@ namespace LSX_LIB
              */
             HANDLE hComm = INVALID_HANDLE_VALUE; // 初始化句柄为无效状态
 #else
-            /**
-             * @brief POSIX 串口文件描述符。
-             * 在 POSIX 系统下，用于标识打开的串口设备。
-             * 初始化为 -1。
-             */
-            int fd = -1; // 初始化句柄为无效状态
-            /**
-             * @brief POSIX 原始终端设置。
-             * 在 POSIX 系统下，用于保存串口打开前的原始终端设置，以便在关闭时恢复。
-             */
-            struct termios oldtio; // 保存原始设置
+            // One session per open; pending calls cannot follow an fd into a later session.
+            struct PosixSession;
+            std::shared_ptr<PosixSession> session_;
 #endif
 
             /**

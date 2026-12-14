@@ -11,7 +11,7 @@ cmake -S . -B build/transport -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
 cmake --build build/transport --parallel 2 --target lsx_tests example_datatransfer example_websocket
 # 仅本地回环和伪终端：排除主动发送广播/组播的两项
 (cd build/transport && ctest --output-on-failure \
-  -R '^(lsx_(Tcp|Udp|Factory)[.]|lsx_websocket_tests$|example_(datatransfer|websocket)$)' \
+  -R '^(lsx_(Tcp|Udp|Factory|Serial)[.]|lsx_websocket_tests$|example_(datatransfer|websocket)$)' \
   -E 'BroadcastSendSucceeds|MulticastJoinAndSend')
 ```
 
@@ -29,13 +29,15 @@ cmake --build build/transport --parallel 2 --target lsx_tests example_datatransf
 | 工厂类型、预置收发超时与重建 | `demo_tcp` 通过 `ICommunication` 收发 | `Factory.TcpTypeCreatesInstance`、`Factory.TcpTimeoutSurvivesReaccept`、`Factory.UdpTimeoutSurvivesRecreate`：空闲接收验证超时，未测公网建连或拥塞吞吐 |
 | UDP 收发、显式对端回包、无目标拒绝 | `demo_udp` | `Udp.ClientServerRoundtrip`、`Udp.ExplicitRepliesKeepEachDatagramPeer`、`Udp.ServerSendWithoutPeerIsRejected` |
 | UDP 空报文、长度、超时与错误输入 | `demo_udp` 检查空报文来源 | `Udp.CompleteTruncatedTimeoutAndZeroCapacity`、`Udp.CloseDuringReadAndReopen`、`Udp.EmptyDatagramIsNotTimeout`、`Udp.OversizedPacketRejectedGracefully`、`Udp.TimeoutsCanBeClearedAndSocketCanBeCreatedAgain`；`receiveFrom` 返回 0 时，AF_INET 对端表示空报文，清空的对端表示超时 |
+| UDP 排队期限与目标配置 | 无需远端 | `Udp.ReaderQueueUsesNewCallDeadline`：排队也计入接收超时；`Udp.DestinationValidationKeepsEphemeralBind`：拒绝目的端口 0 与内嵌 NUL，保留本地临时端口 |
 | 串口初始化、双向收发与关闭 | `demo_serial`：Linux 伪终端，115200，拒绝不支持的速率 | `Factory.SerialDefaultPreservesRate` 核对省略速率、指定速率和关闭恢复；`Factory.SerialOnInvalidDeviceDoesNotCrash`：明确拒绝不支持的通用毫秒超时与不存在的设备；真实串口、驱动、流控与电气时序需另验收 |
+| 串口背压、关闭、重开与完整性 | Linux 伪终端 | `Serial.BackpressureAllowsReadCloseAndReuse`、`Serial.PartialWritesPreserveBinaryStream`；不等同于原生 Windows 或真实串口验收 |
 | UDP 广播与组播 | `demo_group_send`，仅手动加 `--group-send` | `Udp.BroadcastSendSucceeds` 验证广播发送；`Udp.MulticastJoinAndSend` 验证入组与发送。仅手动示例进一步检查本机回收，并非跨主机验收 |
 
 **仅在有权限的测试网段执行以下命令。** 广播需要可用的 IPv4 广播路由；组播需要可加入的网络接口、本机组播回环以及允许的防火墙策略。示例会发向 `255.255.255.255` 的临时端口（自动广播用例使用 39084）和 `239.255.0.1:39083`，请在隔离网络运行，避免其他报文干扰。无广播路由（ENETUNREACH）或无入组接口（ENODEV）时，对应的 POSIX 自动用例记为跳过，不计通过。
 
 ```sh
-(cd build/transport && ctest --output-on-failure -R 'BroadcastSendSucceeds|MulticastJoinAndSend')
+(cd build/transport && LSX_ENABLE_LAN_TESTS=1 ctest --output-on-failure -L '^lan$')
 # 在生成的可执行文件所在目录
 ./example_datatransfer --group-send
 ```

@@ -80,6 +80,8 @@ struct ShutdownRequested {};
 
 事件类型本身即路由键——subscribe<T> 与 publish(T) 按编译期类型精确匹配，
 不同类型的事件互不干扰，无需字符串约定或枚举注册。
+回调收到本次发布对象的常量引用，即使事件类型重载或禁用了取址运算符 `operator&` 也一样。
+若要异步处理，请在回调返回前复制所需数据，不要保存可能失效的引用。
 
 ### 订阅句柄（Subscription）
 
@@ -95,6 +97,8 @@ subscribe 返回一个 Subscription 句柄，它是退订的唯一凭据：
 
 ## 快速上手
 
+将下面的完整代码保存为项目根目录下的 `sensor.cpp`。EventBus 只需要头文件，无需单独链接 liblsx。
+
 ```cpp
 #include "EventBus/EventBus.h"
 #include <iostream>
@@ -102,19 +106,28 @@ subscribe 返回一个 Subscription 句柄，它是退订的唯一凭据：
 // 1. 定义事件类型（struct 字段即事件数据）
 struct SensorData { int id; double value; };
 
-LSX_LIB::EventBus::EventBus bus;
+int main() {
+    LSX_LIB::EventBus::EventBus bus;
 
-// 2. 订阅：注册处理回调
-auto sub = bus.subscribe<SensorData>([](const SensorData& e) {
-    std::cout << "传感器 " << e.id << " 数值 " << e.value << std::endl;
-});
+    // 2. 订阅并保存句柄
+    auto sub = bus.subscribe<SensorData>([](const SensorData& e) {
+        std::cout << "传感器 " << e.id << " 数值 " << e.value << '\n';
+    });
 
-// 3. 发布：在调用者线程同步分发给全部订阅者
-bus.publish(SensorData{1, 3.14});
+    // 3. 发布：在调用者线程同步分发给全部订阅者
+    bus.publish(SensorData{1, 3.14});
 
-// 4. 退订（二选一）
-sub.unsubscribe();   // 手动退订
-// 或让 sub 离开作用域自动退订
+    // 4. 手动退订；若省略此行，sub 离开作用域时也会自动退订
+    sub.unsubscribe();
+    bus.publish(SensorData{2, 5.0});  // 不再输出
+}
+```
+
+在 Linux 上运行以下命令，应只看到一行 `传感器 1 数值 3.14`：
+
+```bash
+c++ -std=c++17 -pthread -IInclude sensor.cpp -o sensor
+./sensor
 ```
 
 ---
@@ -133,22 +146,37 @@ sub.unsubscribe();   // 手动退订
 
 ## Subscription 句柄语义
 
+下面是另一个可以单独运行的程序。先移动有效句柄，再复制它，最后通过副本退订。
+复制句柄不会重复注册回调，所以只有第一次发布会输出一行 `点击 1`。
+
 ```cpp
-auto sub = bus.subscribe<EvClick>(handler);
+#include "EventBus/EventBus.h"
+#include <cassert>
+#include <iostream>
+#include <utility>
 
-// 手动退订（幂等）
-sub.unsubscribe();
+struct EvClick { int id; };
 
-// 有效性与总线状态联动
-if (sub.isValid()) { /* 仍订阅中 */ }
+int main() {
+    LSX_LIB::EventBus::EventBus bus;
+    auto sub = bus.subscribe<EvClick>([](const EvClick& e) {
+        std::cout << "点击 " << e.id << '\n';
+    });
+    auto moved = std::move(sub);
+    assert(!sub.isValid() && moved.isValid());
 
-// 拷贝：共享退订标志，任意一份退订即全部失效
-auto copy = sub;
-copy.unsubscribe();     // sub 也随之失效
+    auto copy = moved;
+    assert(copy.isValid() && bus.subscriberCount<EvClick>() == 1);
+    bus.publish(EvClick{1});
 
-// 移动：新句柄接管订阅
-auto moved = std::move(sub);
+    copy.unsubscribe();  // moved 也随之失效
+    assert(!copy.isValid() && !moved.isValid());
+    moved.unsubscribe(); // 重复退订是安全的
+    bus.publish(EvClick{2});
+}
 ```
+
+在 Linux 项目根目录运行 `sh tests/check_eventbus_docs.sh`，可以直接从本文提取上述两个完整示例，分别编译并核对输出。
 
 **总线销毁保护**：EventBus 析构会使全部句柄自动失效。之后对句柄调用
 unsubscribe/isValid 均安全（不会回访已销毁的总线）——这是测试覆盖过的边界。

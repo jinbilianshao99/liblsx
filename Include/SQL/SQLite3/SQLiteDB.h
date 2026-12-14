@@ -11,8 +11,8 @@
  * 通过在所有公共数据库操作方法中加入 `std::recursive_mutex`，此类实现了线程安全，
  * 允许单个SQLiteDB实例在多线程环境下被安全地共享和使用。
  *
- * 同时，该类通过RAII机制管理事务，并通过预编译语句（Prepared Statements）来防止SQL注入，
- * 提高了代码的健壮性和安全性。
+ * 事务由创建线程独占，其他线程等待其提交或回滚。插入和更新值使用预编译参数；
+ * 列定义、condition 与 orderBy 是 SQL 片段，只能由可信代码提供。
  *
  * @example
  * 以下是一个详细的使用示例，展示了SQLiteDB类的主要功能和推荐用法：
@@ -124,7 +124,8 @@
 #include <vector>    // 用于动态数组
 #include <stdexcept> // 用于标准异常
 #include <mutex>     // 用于线程互斥锁
-#include <memory>    // 尽管此处未使用unique_ptr/shared_ptr管理db_，但保留以备未来扩展
+#include <memory>
+#include <condition_variable>
 
 // 添加命名空间，防止类名冲突，提高代码组织性
 namespace LSX_LIB
@@ -143,65 +144,64 @@ namespace LSX_LIB
      * 所有涉及预编译语句的操作都采用 RAII 方式管理 `sqlite3_stmt` 句柄，避免资源泄露。
      */
     class SQLiteDB {
+        struct Connection {
+            sqlite3* handle = nullptr;
+            std::recursive_mutex mutex;
+            std::condition_variable_any ready;
+            std::shared_ptr<const int> owner;
+            bool failed = false;
+
+            ~Connection() {
+                if (handle) sqlite3_close_v2(handle);
+            }
+        };
+
     public:
+        /// 保留原始 SQLite 返回码，兼容既有 std::runtime_error 处理。
+        class Error : public std::runtime_error {
+        public:
+            Error(int rc, const char* operation, const char* message)
+                : std::runtime_error(std::string(operation) + " (SQLite " + std::to_string(rc) +
+                                     "): " + message), code_(rc) {}
+            int code() const noexcept { return code_; }
+        private:
+            int code_;
+        };
+
         /**
          * @brief 构造函数，打开或创建数据库文件，并初始化数据库连接。
          *
          * @param dbName 数据库文件名（例如 "my_database.db"）。
          * @throws std::runtime_error 如果无法打开或创建数据库。
          */
-        explicit SQLiteDB(const std::string& dbName) : dbName_(dbName), db_(nullptr) {
+        explicit SQLiteDB(const std::string& dbName) : dbName_(dbName) {
             // 在构造函数开始时加锁，虽然在对象首次构造时多线程访问的风险较低，
             // 但提供了一致的互斥保护，特别是当构造过程中可能调用其他私有方法时。
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+            std::lock_guard<std::recursive_mutex> lock(state_->mutex);
 
             // 以读写、创建模式打开数据库，并启用 SQLITE_OPEN_FULLMUTEX。
             // SQLITE_OPEN_FULLMUTEX 标志指示 SQLite 库在内部启用最强的线程安全模式，
             // 使得单个数据库连接可以在多个线程之间安全共享，配合外部的 std::recursive_mutex
             // 提供双重保障，确保应用层和库层面的线程安全。
-            int rc = sqlite3_open_v2(dbName.c_str(), &db_,
+            int rc = sqlite3_open_v2(dbName.c_str(), &state_->handle,
                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
             if (rc != SQLITE_OK) {
                 // 如果打开失败，获取错误消息，并确保关闭可能的半开连接。
-                std::string errMsg = "无法打开数据库: " + std::string(sqlite3_errmsg(db_));
-                if (db_) sqlite3_close(db_); // 确保在抛出异常前关闭句柄
-                db_ = nullptr; // 将句柄置空
+                std::string errMsg = "无法打开数据库: " + std::string(sqlite3_errmsg(state_->handle));
+                if (state_->handle) sqlite3_close(state_->handle); // 确保在抛出异常前关闭句柄
+                state_->handle = nullptr; // 将句柄置空
                 throw std::runtime_error(errMsg);
             }
 
             // 数据库成功打开后，立即启用外键约束。
             // 外键约束在 SQLite 中默认是关闭的，需要显式开启以维护数据引用完整性。
-            // executeSQL 内部会再次加锁，但由于 dbMutex_ 是递归的，这不会造成死锁。
+            // executeSQL 内部会再次加锁，但由于 state_->mutex 是递归的，这不会造成死锁。
             executeSQL("PRAGMA foreign_keys = ON;");
             std::cout << "数据库打开成功: " << dbName_ << std::endl;
         }
 
-        /**
-         * @brief 析构函数，负责安全地关闭数据库连接。
-         *
-         * @details
-         * 在关闭数据库前，会迭代并终结所有尚未释放的预编译语句 (sqlite3_stmt)。
-         * 这对于防止资源泄露和确保程序正确退出至关重要。
-         */
-        ~SQLiteDB() {
-            // 在析构函数中加锁，确保在关闭数据库时没有其他线程正在使用它。
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_);
-            if (db_) {
-                // 迭代并终结所有尚未释放的预编译语句。
-                // 即使某些操作因异常中止，或编码中忘记 finalize，此循环也能清理它们。
-                sqlite3_stmt* stmt;
-                while ((stmt = sqlite3_next_stmt(db_, nullptr)) != nullptr) {
-                    sqlite3_finalize(stmt);
-                }
-                sqlite3_close(db_); // 关闭数据库连接
-                db_ = nullptr; // 将句柄置空，防止悬空指针
-                std::cout << "数据库连接已关闭。" << std::endl;
-            }
-        }
-
-        // 禁用拷贝构造函数和拷贝赋值操作符。
-        // SQLiteDB 实例管理着一个唯一的数据库连接句柄，不应被复制。
-        // 复制可能导致多个对象管理同一个句柄，从而引发双重关闭等资源管理问题。
+        // 未结束的事务仍持有连接，最后一个持有者负责关闭。
+        ~SQLiteDB() = default;
         SQLiteDB(const SQLiteDB&) = delete;
         SQLiteDB& operator=(const SQLiteDB&) = delete;
 
@@ -213,36 +213,16 @@ namespace LSX_LIB
          * @throws std::runtime_error 如果数据库连接无效或查询失败。
          */
         bool tableExists(const std::string& tableName) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            // 防御性检查：确保数据库连接在操作前是开放和有效的。
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            auto lock = acquire();
 
             // 查询 sqlite_master 表以检查表是否存在。使用 ? 占位符进行参数绑定，防止 SQL 注入。
             std::string sql = "SELECT name FROM sqlite_master WHERE type='table' AND name=?;";
-            sqlite3_stmt* stmt = nullptr; // 初始化为 nullptr，以防 prepare 失败
-
-            try {
-                // 预编译 SQL 语句
-                if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-                    throw std::runtime_error("预编译 'tableExists' 语句失败: " +
-                                             std::string(sqlite3_errmsg(db_)));
-                }
-
-                // 绑定表名参数。SQLITE_TRANSIENT 告诉 SQLite 在内部复制字符串，确保字符串生命周期。
-                sqlite3_bind_text(stmt, 1, tableName.c_str(), -1, SQLITE_TRANSIENT);
-
-                // 执行语句。如果返回 SQLITE_ROW，表示找到了匹配的行，即表存在。
-                bool exists = (sqlite3_step(stmt) == SQLITE_ROW);
-
-                sqlite3_finalize(stmt); // 释放预编译语句句柄
-                return exists;
-            } catch (...) {
-                // 捕获所有异常，确保在异常发生时也能正确释放语句句柄。
-                if (stmt) sqlite3_finalize(stmt);
-                throw; // 重新抛出原始异常
-            }
+            auto stmt = prepare(sql, "tableExists.prepare");
+            check(sqlite3_bind_text(stmt.get(), 1, tableName.c_str(), -1, SQLITE_TRANSIENT),
+                  "tableExists.bind");
+            const int rc = sqlite3_step(stmt.get());
+            if (rc != SQLITE_ROW && rc != SQLITE_DONE) fail(rc, "tableExists.step");
+            return rc == SQLITE_ROW;
         }
 
         /**
@@ -253,10 +233,7 @@ namespace LSX_LIB
          * @throws std::runtime_error 如果数据库连接无效或创建表失败。
          */
         void createTable(const std::string& tableName, const std::vector<std::string>& columns) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            auto lock = acquire();
 
             // 构建 CREATE TABLE IF NOT EXISTS 语句，使用 escapeIdentifier 转义表名。
             std::string sql = "CREATE TABLE IF NOT EXISTS " + escapeIdentifier(tableName) + " (";
@@ -278,10 +255,7 @@ namespace LSX_LIB
          * @throws std::runtime_error 如果数据库连接无效或删除表失败。
          */
         void dropTable(const std::string& tableName) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            auto lock = acquire();
             // 构建 DROP TABLE IF EXISTS 语句，使用 escapeIdentifier 转义表名。
             std::string sql = "DROP TABLE IF EXISTS " + escapeIdentifier(tableName) + ";";
             executeSQL(sql); // 执行 SQL 语句
@@ -294,17 +268,25 @@ namespace LSX_LIB
          * @throws std::runtime_error 如果数据库连接无效或清空操作失败。
          */
         void clearTable(const std::string& tableName) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
+            auto lock = acquire();
+            // SAVEPOINT 既可独立使用，也可嵌入调用者已有的事务。
+            executeSQL("SAVEPOINT lsx_clear_table;");
+            try {
+                executeSQL("DELETE FROM " + escapeIdentifier(tableName) + ";");
+                if (tableExists("sqlite_sequence")) {
+                    executeSQL("DELETE FROM sqlite_sequence WHERE name = '" +
+                               escapeString(tableName) + "' COLLATE NOCASE;");
+                }
+                executeSQL("RELEASE lsx_clear_table;");
+            } catch (...) {
+                // 只回滚本次操作；若 SQLite 已回滚整个事务，不能再释放保存点。
+                if (!sqlite3_get_autocommit(state_->handle) &&
+                    sqlite3_exec(state_->handle, "ROLLBACK TO lsx_clear_table; RELEASE lsx_clear_table;",
+                                 nullptr, nullptr, nullptr) != SQLITE_OK) {
+                    state_->failed = true;
+                }
+                throw;
             }
-            // 使用 DELETE FROM 清空表数据。
-            std::string sql = "DELETE FROM " + escapeIdentifier(tableName) + ";";
-            executeSQL(sql);
-
-            // 同时重置该表的自增序列。这对于确保新的自增 ID 从 1 开始非常重要。
-            sql = "DELETE FROM sqlite_sequence WHERE name = '" + escapeString(tableName) + "';";
-            executeSQL(sql);
         }
 
         /**
@@ -315,10 +297,7 @@ namespace LSX_LIB
          * @throws std::runtime_error 如果数据库连接无效或无法获取列信息。
          */
         std::vector<std::string> getColumnNames(const std::string& tableName) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            auto lock = acquire();
             std::vector<std::string> columnNames;
             // PRAGMA table_info(table_name) 返回表的结构信息，其中 'name' 列（索引为1）是列名。
             std::string sql = "PRAGMA table_info(" + escapeIdentifier(tableName) + ");";
@@ -345,10 +324,7 @@ namespace LSX_LIB
          * @throws std::runtime_error 如果数据库连接无效或插入失败。
          */
         void insert(const std::string& tableName, const std::vector<std::string>& columns, const std::vector<std::vector<std::string>>& values) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            auto lock = acquire();
             if (columns.empty() || values.empty()) {
                 return; // 没有数据或列定义，直接返回
             }
@@ -368,41 +344,20 @@ namespace LSX_LIB
             placeholders += ")";
             std::string sql = "INSERT INTO " + escapeIdentifier(tableName) + " " + columnsSql + " VALUES " + placeholders + ";";
 
-            sqlite3_stmt* stmt = nullptr; // 初始化为 nullptr
-            // 预编译 SQL 语句
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-                throw std::runtime_error("预编译 'insert' 语句失败: " + std::string(sqlite3_errmsg(db_)));
-            }
-
-            // !!! 核心修改：移除此处对 Transaction 对象的创建和管理。
-            //    事务管理现在完全由调用方负责，以避免事务嵌套错误。
-
-            try {
-                for (const auto& rowValues : values) {
-                    if (rowValues.size() != columns.size()) {
-                        throw std::invalid_argument("插入数据时，某行的值的数量与列的数量不匹配。");
-                    }
-                    // 绑定参数
-                    for (size_t i = 0; i < rowValues.size(); ++i) {
-                        // sqlite3_bind_text 的索引从 1 开始
-                        sqlite3_bind_text(stmt, i + 1, rowValues[i].c_str(), -1, SQLITE_TRANSIENT);
-                    }
-
-                    // 执行语句。SQLITE_DONE 表示语句执行成功且没有更多结果行。
-                    if (sqlite3_step(stmt) != SQLITE_DONE) {
-                        throw std::runtime_error("执行插入失败: " + std::string(sqlite3_errmsg(db_)));
-                    }
-                    sqlite3_reset(stmt); // 重置语句，以便下一次循环可以重新绑定参数和执行
-                    sqlite3_clear_bindings(stmt); // 清除上一次的参数绑定
+            auto stmt = prepare(sql, "insert.prepare");
+            for (const auto& rowValues : values) {
+                if (rowValues.size() != columns.size()) {
+                    throw std::invalid_argument("插入数据时，某行的值的数量与列的数量不匹配。");
                 }
-                // !!! 核心修改：移除此处对事务的提交操作。
-            } catch (...) {
-                // 如果在执行批量插入过程中发生任何错误，确保在异常发生时释放语句句柄。
-                sqlite3_finalize(stmt);
-                throw; // 重新抛出原始异常
+                for (size_t i = 0; i < rowValues.size(); ++i) {
+                    check(sqlite3_bind_text(stmt.get(), static_cast<int>(i + 1), rowValues[i].c_str(),
+                                            -1, SQLITE_TRANSIENT), "insert.bind");
+                }
+                const int rc = sqlite3_step(stmt.get());
+                if (rc != SQLITE_DONE) fail(rc, "insert.step");
+                check(sqlite3_reset(stmt.get()), "insert.reset");
+                check(sqlite3_clear_bindings(stmt.get()), "insert.clear");
             }
-
-            sqlite3_finalize(stmt); // 完成所有插入后释放语句句柄
         }
 
         /**
@@ -414,16 +369,19 @@ namespace LSX_LIB
          * @warning `condition` 参数是直接拼接到SQL语句中的，请确保其内容是安全的，以避免SQL注入。
          */
         void remove(const std::string& tableName, const std::string& condition = "") {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            removeAffected(tableName, condition);
+        }
+
+        /// 删除并在释放连接锁前返回此语句直接影响的行数（不含触发器）。
+        int removeAffected(const std::string& tableName, const std::string& condition = "") {
+            auto lock = acquire();
             std::string sql = "DELETE FROM " + escapeIdentifier(tableName);
             if (!condition.empty()) {
                 sql += " WHERE " + condition; // 条件字符串由用户提供，需自行确保安全性。
             }
             sql += ";";
             executeSQL(sql); // 执行 SQL 语句
+            return sqlite3_changes(state_->handle);
         }
 
         /**
@@ -438,12 +396,15 @@ namespace LSX_LIB
          * @warning `condition` 参数是直接拼接到SQL语句中的，请确保其内容是安全的，以避免SQL注入。
          */
         void update(const std::string& tableName, const std::vector<std::string>& columns, const std::vector<std::string>& values, const std::string& condition) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            updateAffected(tableName, columns, values, condition);
+        }
+
+        /// 更新并在释放连接锁前返回此语句直接影响的行数（不含触发器）。
+        int updateAffected(const std::string& tableName, const std::vector<std::string>& columns,
+                           const std::vector<std::string>& values, const std::string& condition) {
+            auto lock = acquire();
             if (columns.empty() || values.empty()) {
-                return; // 没有列或值需要更新，直接返回
+                return 0; // 未执行语句时不能复用上一次的行数
             }
             if (columns.size() != values.size()) {
                 throw std::invalid_argument("更新数据时，列的数量与值的数量必须匹配。");
@@ -462,25 +423,14 @@ namespace LSX_LIB
             }
             sql += ";";
 
-            sqlite3_stmt* stmt = nullptr; // 初始化为 nullptr
-            // 预编译 SQL 语句
-            if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-                throw std::runtime_error("预编译 'update' 语句失败: " + std::string(sqlite3_errmsg(db_)));
-            }
-            // 绑定参数
+            auto stmt = prepare(sql, "update.prepare");
             for (size_t i = 0; i < values.size(); ++i) {
-                // sqlite3_bind_text 的索引从 1 开始
-                sqlite3_bind_text(stmt, i + 1, values[i].c_str(), -1, SQLITE_TRANSIENT);
+                check(sqlite3_bind_text(stmt.get(), static_cast<int>(i + 1), values[i].c_str(),
+                                        -1, SQLITE_TRANSIENT), "update.bind");
             }
-
-            // 执行语句
-            if (sqlite3_step(stmt) != SQLITE_DONE) {
-                std::string errMsg = "执行更新失败: " + std::string(sqlite3_errmsg(db_));
-                sqlite3_finalize(stmt); // 确保在错误发生时释放语句句柄
-                throw std::runtime_error(errMsg);
-            }
-
-            sqlite3_finalize(stmt); // 释放语句句柄
+            const int rc = sqlite3_step(stmt.get());
+            if (rc != SQLITE_DONE) fail(rc, "update.step");
+            return sqlite3_changes(state_->handle);
         }
 
         /**
@@ -497,10 +447,7 @@ namespace LSX_LIB
          * @warning `condition` 和 `orderBy` 参数是直接拼接到SQL语句中的，请确保其内容是安全的，以避免SQL注入。
          */
         std::vector<std::vector<std::string>> query(const std::string& tableName, const std::vector<std::string>& columns = {}, const std::string& condition = "", const std::string& orderBy = "", int limit = -1, int offset = -1) {
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_); // 线程安全锁
-            if (!db_) {
-                throw std::runtime_error("Database connection is closed.");
-            }
+            auto lock = acquire();
 
             // 构建 SELECT 语句。
             std::string sql = "SELECT ";
@@ -521,8 +468,8 @@ namespace LSX_LIB
             if (!orderBy.empty()) {
                 sql += " ORDER BY " + orderBy; // 排序条件由用户提供，需自行确保安全性。
             }
-            if (limit >= 0) {
-                sql += " LIMIT " + std::to_string(limit); // 限制返回行数
+            if (limit >= 0 || offset >= 0) {
+                sql += " LIMIT " + std::to_string(limit >= 0 ? limit : -1); // 限制返回行数
             }
             if (offset >= 0) {
                 sql += " OFFSET " + std::to_string(offset); // 设置偏移量
@@ -540,7 +487,8 @@ namespace LSX_LIB
          * 在构造时自动开始一个 **EXCLUSIVE** 事务（`BEGIN EXCLUSIVE TRANSACTION;`）。
          * 如果 `Transaction` 对象在 `commit()` 未被显式调用的情况下析构，
          * 则会自动回滚事务（`ROLLBACK;`）。
-         * 这可以确保即使在发生异常或程序提前退出的情况下，事务也能被正确处理，防止数据不一致。
+         * 同实例其他线程会等待；请先结束事务，再等待需要该连接的线程。
+         * 事务不可复制、移动或嵌套，仅限创建线程提交。连接可安全存活至事务对象析构。
          */
         class Transaction {
         public:
@@ -549,87 +497,107 @@ namespace LSX_LIB
              * @param db SQLiteDB对象的引用。
              * @throws std::runtime_error 如果数据库连接无效，无法开始事务。
              */
-            explicit Transaction(SQLiteDB& db) : db_(db), committed_(false) {
-                // 在事务构造函数中加锁，以确保事务开始操作的线程安全。
-                // 尽管 db_.executeSQL() 内部也会加锁（递归锁），但这里的显式加锁增加了清晰度。
-                std::lock_guard<std::recursive_mutex> lock(db_.dbMutex_);
-                if (!db_.db_) {
-                    throw std::runtime_error("Cannot begin transaction - database connection is closed.");
-                }
-                // 开始一个排他性事务。排他性事务会阻止其他连接进行读写，直到事务结束，提供最高隔离级别。
-                db_.executeSQL("BEGIN EXCLUSIVE TRANSACTION;");
+            explicit Transaction(SQLiteDB& db) : state_(db.state_) {
+                auto lock = db.acquire();
+                if (state_->owner) throw std::logic_error("Nested transaction on the same connection.");
+                // 先分配身份令牌；BEGIN 成功后只进行不会抛异常的赋值。
+                const auto& token = threadToken();
+                db.executeSQL("BEGIN EXCLUSIVE TRANSACTION;");
+                state_->owner = token;
             }
 
-            /**
-             * @brief 析构函数，如果事务未提交则自动回滚。
-             */
-            ~Transaction() {
-                // 在析构函数中加锁，确保回滚操作的线程安全。
-                std::lock_guard<std::recursive_mutex> lock(db_.dbMutex_);
-                // 只有当事务未被提交且数据库连接仍然有效时，才执行回滚。
-                if (!committed_ && db_.db_) {
-                    try {
-                        db_.executeSQL("ROLLBACK;");
-                    } catch (const std::exception& e) {
-                        // 在析构函数中抛出异常是不安全的行为，因此只记录错误。
-                        std::cerr << "事务自动回滚时发生错误: " << e.what() << std::endl;
-                    }
+            // 不跨调用持有 mutex；即使在其他线程销毁，也只释放当前线程取得的锁。
+            ~Transaction() noexcept {
+                std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+                if (committed_) return;
+                if (!sqlite3_get_autocommit(state_->handle)) {
+                    sqlite3_exec(state_->handle, "ROLLBACK;", nullptr, nullptr, nullptr);
+                    // 若回滚失败且仍在事务中，不能把该连接交给下个调用者。
+                    if (!sqlite3_get_autocommit(state_->handle)) state_->failed = true;
                 }
+                release();
             }
 
-            /**
-             * @brief 提交事务。
-             *
-             * @details
-             * 只有在事务尚未提交且数据库连接有效的情况下才会执行提交操作。
-             * 成功提交后，将 `committed_` 标志设置为 true，防止重复提交或意外回滚。
-             */
+            /// 仅创建事务的线程可提交。提交失败保留独占权，直到重试成功或析构回滚。
             void commit() {
-                // 在提交操作中加锁，确保提交操作的线程安全。
-                std::lock_guard<std::recursive_mutex> lock(db_.dbMutex_);
-                if (!committed_ && db_.db_) {
-                    db_.executeSQL("COMMIT;"); // 执行提交
-                    committed_ = true;        // 标记事务已提交
-                }
+                std::lock_guard<std::recursive_mutex> lock(state_->mutex);
+                if (committed_) return;
+                if (state_->owner != threadToken()) throw std::logic_error("Not the transaction owner.");
+                if (state_->failed) throw std::runtime_error("Cannot commit after rollback failure.");
+                int rc = sqlite3_exec(state_->handle, "COMMIT;", nullptr, nullptr, nullptr);
+                if (rc != SQLITE_OK) throw Error(rc, "COMMIT", sqlite3_errmsg(state_->handle));
+                committed_ = true;
+                release();
             }
 
-            // 禁用拷贝构造函数和拷贝赋值操作符。
-            // 事务对象不应被复制，每个事务应独立管理其生命周期。
             Transaction(const Transaction&) = delete;
             Transaction& operator=(const Transaction&) = delete;
+            Transaction(Transaction&&) = delete;
+            Transaction& operator=(Transaction&&) = delete;
 
         private:
-            SQLiteDB& db_;    ///< 对所属 SQLiteDB 实例的引用
-            bool committed_;  ///< 标记事务是否已提交
+            void release() noexcept {
+                state_->owner.reset();
+                state_->ready.notify_all();
+            }
+            std::shared_ptr<Connection> state_;
+            bool committed_ = false;
         };
 
     private:
-        std::string dbName_;                     ///< 数据库文件名
-        sqlite3* db_;                            ///< SQLite数据库连接句柄
-        mutable std::recursive_mutex dbMutex_;   ///< 递归互斥锁，用于保证所有数据库操作的线程安全。
-                                                 ///< 声明为 mutable 使其能在 const 成员函数（如 escapeString, escapeIdentifier）中被锁定，
-                                                 ///< 但此处主要保护非 const 的数据库操作。
+        std::string dbName_;
+        std::shared_ptr<Connection> state_ = std::make_shared<Connection>();
+
+        // 线程退出后其 thread::id 可能被复用，持有令牌则可区分新旧线程。
+        static const std::shared_ptr<const int>& threadToken() {
+            static thread_local const auto token = std::make_shared<const int>(0);
+            return token;
+        }
+
+        std::unique_lock<std::recursive_mutex> acquire() {
+            std::unique_lock<std::recursive_mutex> lock(state_->mutex);
+            state_->ready.wait(lock, [this] { return !state_->owner || state_->owner == threadToken(); });
+            if (!state_->handle || state_->failed)
+                throw std::runtime_error("Database connection is closed or unusable.");
+            if (state_->owner && sqlite3_get_autocommit(state_->handle))
+                throw std::runtime_error("Transaction was rolled back by SQLite.");
+            return lock;
+        }
+
+        using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+        Statement prepare(const std::string& sql, const char* operation) {
+            sqlite3_stmt* raw = nullptr;
+            check(sqlite3_prepare_v2(state_->handle, sql.c_str(), -1, &raw, nullptr), operation);
+            return Statement(raw, sqlite3_finalize);
+        }
+
+        [[noreturn]] void fail(int rc, const char* operation) const {
+            throw Error(rc, operation, sqlite3_errmsg(state_->handle));
+        }
+        void check(int rc, const char* operation) const {
+            if (rc != SQLITE_OK) fail(rc, operation);
+        }
 
         /**
          * @brief 私有辅助函数：执行没有返回结果的 SQL 语句（例如 DDL、DML 操作）。
          *
          * @details
-         * 此函数内部会获取 `dbMutex_` 锁，确保线程安全。
+         * 此函数内部会获取 `state_->mutex` 锁，确保线程安全。
          *
          * @param sql 要执行的 SQL 语句字符串。
          * @throws std::runtime_error 如果数据库连接无效或 SQL 执行失败。
          */
         void executeSQL(const std::string& sql) {
             // 获取互斥锁，确保在执行 SQL 时只有一个线程可以访问数据库句柄。
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+            std::lock_guard<std::recursive_mutex> lock(state_->mutex);
             // 防御性检查：确保数据库连接在操作前是开放和有效的。
-            if (!db_) {
+            if (!state_->handle) {
                 throw std::runtime_error("Database connection is closed. (SQL: " + sql + ")");
             }
 
             char* errMsg = nullptr; // 用于存储 SQLite 错误消息
             // 执行 SQL 语句。nullptr 表示不提供回调函数和回调参数。
-            int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &errMsg);
+            int rc = sqlite3_exec(state_->handle, sql.c_str(), nullptr, nullptr, &errMsg);
             if (rc != SQLITE_OK) {
                 std::string error = "SQL执行错误: " + std::string(errMsg ? errMsg : "未知错误") + " (SQL: " + sql + ")";
                 sqlite3_free(errMsg); // 释放由 sqlite3_exec 分配的错误消息内存
@@ -641,7 +609,7 @@ namespace LSX_LIB
          * @brief 私有辅助函数：执行有返回结果的查询 SQL 语句（SELECT 操作）。
          *
          * @details
-         * 此函数内部会获取 `dbMutex_` 锁，确保线程安全。
+         * 此函数内部会获取 `state_->mutex` 锁，确保线程安全。
          * 它会预编译 SQL 语句，逐步获取结果，并在完成或发生错误时正确终结语句。
          *
          * @param sql 查询 SQL 语句字符串。
@@ -650,43 +618,29 @@ namespace LSX_LIB
          */
         std::vector<std::vector<std::string>> executeQuery(const std::string& sql) {
             // 获取互斥锁，确保在执行查询时只有一个线程可以访问数据库句柄。
-            std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+            std::lock_guard<std::recursive_mutex> lock(state_->mutex);
             // 防御性检查：确保数据库连接在操作前是开放和有效的。
-            if (!db_) {
+            if (!state_->handle) {
                 throw std::runtime_error("Database connection is closed. (SQL: " + sql + ")");
             }
 
-            sqlite3_stmt* stmt = nullptr; // 初始化为 nullptr，以防 prepare 失败
+            auto stmt = prepare(sql, "query.prepare");
             std::vector<std::vector<std::string>> result;
-
-            try {
-                // 预编译 SQL 语句
-                if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-                    throw std::runtime_error("预编译查询失败: " +
-                                             std::string(sqlite3_errmsg(db_)) + " (SQL: " + sql + ")");
+            const int colCount = sqlite3_column_count(stmt.get());
+            int rc;
+            while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+                result.emplace_back();
+                auto& row = result.back();
+                row.reserve(colCount);
+                for (int i = 0; i < colCount; ++i) {
+                    const auto* text = sqlite3_column_text(stmt.get(), i);
+                    if (!text && sqlite3_errcode(state_->handle) == SQLITE_NOMEM)
+                        fail(SQLITE_NOMEM, "query.column");
+                    row.emplace_back(text ? reinterpret_cast<const char*>(text) : "");
                 }
-
-                // 获取查询结果的列数
-                int colCount = sqlite3_column_count(stmt);
-                // 逐行处理查询结果
-                while (sqlite3_step(stmt) == SQLITE_ROW) {
-                    std::vector<std::string> row;
-                    row.reserve(colCount); // 预留空间，提高效率
-                    // 遍历每一列，获取其文本内容
-                    for (int i = 0; i < colCount; ++i) {
-                        const char* columnText = reinterpret_cast<const char*>(sqlite3_column_text(stmt, i));
-                        row.push_back(columnText ? columnText : ""); // 将 SQL 的 NULL 值转换为空字符串
-                    }
-                    result.push_back(row); // 将当前行添加到结果集中
-                }
-
-                sqlite3_finalize(stmt); // 释放预编译语句句柄
-                return result;
-            } catch (...) {
-                // 捕获所有异常，确保在异常发生时也能正确释放语句句柄。
-                if (stmt) sqlite3_finalize(stmt);
-                throw; // 重新抛出原始异常
             }
+            if (rc != SQLITE_DONE) fail(rc, "query.step");
+            return result;
         }
 
         /**

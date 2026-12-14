@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +31,35 @@ LSX_TEST(EventBus, SubscribeAndPublish) {
     LSX_EXPECT_EQ(bus.subscriberCount<EvClick>(), 1u);
     bus.publish(EvClick{42, 0});
     LSX_EXPECT_EQ(got_x.load(), 42);
+}
+
+LSX_TEST(EventBus, PublishWithDeletedAddressOf) {
+    struct Event {
+        int value;
+        const Event* operator&() const = delete;
+    };
+    EventBus::EventBus bus;
+    const Event current{42};
+    const Event* seen = nullptr;
+    auto sub = bus.subscribe<Event>([&](const Event& e) { seen = std::addressof(e); });
+    bus.publish(current);
+    LSX_EXPECT_EQ(seen, std::addressof(current));
+}
+
+LSX_TEST(EventBus, PublishIgnoresRedirectedAddressOf) {
+    struct Event {
+        int value;
+        const Event* previous;
+        const Event* operator&() const { return previous; }
+    };
+    EventBus::EventBus bus;
+    const Event old{1, nullptr};
+    const Event current{2, std::addressof(old)};
+    const Event* seen = nullptr;
+    auto sub = bus.subscribe<Event>([&](const Event& e) { seen = std::addressof(e); });
+    bus.publish(current);
+    LSX_EXPECT_EQ(seen, std::addressof(current));
+    LSX_EXPECT_EQ(seen->value, 2);
 }
 
 LSX_TEST(EventBus, MultipleSubscribersAllNotified) {

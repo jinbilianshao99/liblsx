@@ -189,7 +189,9 @@ namespace LSX_LIB {
         // 线程安全：使用 std::mutex
         class SharedMemory {
         private:
-            void DetachLocked();
+            bool CanAcquireLocked() const;
+            bool DetachLocked();
+            bool DestroyLocked();
             bool IsAttachedLocked() const;
             bool IsOwnerLocked() const;
             void* GetAddressLocked() const;
@@ -256,7 +258,7 @@ namespace LSX_LIB {
             /**
              * @brief 析构函数。
              * 在对象销毁时自动调用 Detach()，如果此实例是创建者，还可能尝试调用 Destroy()。
-             * 确保释放与共享内存相关的 OS 资源。
+             * 析构只做尽力清理；需要检查失败并重试时，请在析构前显式调用清理方法。
              */
             /// @note 析构执行 Detach；若仍为所有者则继续调用 Destroy()
             ///       POSIX 单线程 fork 后，子进程继承的副本只分离映射，不删除段。
@@ -306,23 +308,25 @@ namespace LSX_LIB {
             bool Open(const std::string &key_or_name, size_t size);
 
             /**
-             * @brief 从进程的地址空间分离共享内存段。
-             * 解除共享内存段在当前进程地址空间中的映射。分离后，此 SharedMemory 对象将不再有效，不能进行读写操作。
-             * 多次调用是安全的。所有者仍负责销毁该段，须先 Destroy() 再复用实例。
+             * @brief 尝试分离本地映射，并在 Windows 上关闭映射句柄。
+             * 已完成的操作不会重复执行；若部分失败，保留失败项以便重试。
+             * 解除映射后不能读写。所有者仍须 Destroy() 后才能复用实例。
+             * @return 全部本地资源已释放（含已分离）返回 true；否则返回 false。
+             */
+            bool TryDetach();
+
+            /**
+             * @brief 兼容旧接口，调用 TryDetach() 并忽略结果。
              */
             // Detach the shared memory segment from the process's address space
             void Detach();
 
             /**
-             * @brief 销毁共享内存段。
-             * 标记共享内存段进行删除。实际删除将在所有附加到该段的进程都调用 Detach 后发生。
-             * 通常只有创建者应该调用此方法。
-             *
-             * @return 如果成功发起销毁（或段已被标记），返回 true；如果失败（例如，权限问题，段不存在），返回 false。
+             * @brief 清理创建者的本地资源，并在 System V 上标记段待删除。
+             * 只有创建者可调用；系统需等其他映射及句柄全部释放后才会回收。
+             * 失败时保留未清理项和所有权，可以重试。成功后再调用不会重复清理。
+             * @return 创建者完成全部清理返回 true；失败或不是创建者返回 false。
              */
-            // Destroy the shared memory segment (only the owner should typically do this)
-            // The segment is marked for deletion and will be removed when all processes detach
-            // Returns true if successfully initiated destruction (or already marked), false on failure
             bool Destroy();
 
             // --- Data Access Functions ---

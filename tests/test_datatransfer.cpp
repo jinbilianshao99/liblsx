@@ -8,12 +8,14 @@
 #include <cerrno>
 #include <future>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 #include "CommunicationFactory.h"
 #include "SerialPort.h"
 #ifdef __linux__
 #include <termios.h>
+#include <poll.h>
 #include <fcntl.h>
 #endif
 #include "TcpClient.h"
@@ -151,7 +153,56 @@ LSX_TEST(Udp, OversizedPacketRejectedGracefully) {
     LSX_EXPECT_TRUE(!client->send(huge.data(), huge.size()));
 }
 
+LSX_TEST(Udp, DestinationValidationKeepsEphemeralBind) {
+    using namespace DataTransfer;
+    UdpClient noPort("127.0.0.1", 0);
+    UdpBroadcast noBroadcastPort(0);
+    UdpMulticast noGroupPort("239.255.0.1", 0);
+    UdpClient truncated(std::string("127.0.0.1\0x", 11), 9000);
+    UdpMulticast truncatedGroup(std::string("239.255.0.1\0x", 13), 9000);
+    LSX_EXPECT_TRUE(!noPort.create() && !noBroadcastPort.create() && !noGroupPort.create());
+    LSX_EXPECT_TRUE(!truncated.create() && !truncatedGroup.create());
+    UdpClient highest("127.0.0.1", 65535);
+    UdpServer ephemeral(0);
+    LSX_EXPECT_TRUE(highest.create() && ephemeral.create() && ephemeral.port() != 0);
+}
+
+LSX_TEST(Udp, ReaderQueueUsesNewCallDeadline) {
+    using namespace DataTransfer;
+    UdpServer socket(0);
+    LSX_EXPECT_TRUE(socket.setReceiveTimeout(1200) && socket.create());
+    std::promise<void> started;
+    auto ready = started.get_future();
+    auto first = std::async(std::launch::async, [&] {
+        std::uint8_t byte{};
+        started.set_value();
+        return socket.receive(&byte, 1);
+    });
+    LSX_EXPECT_EQ(ready.wait_for(1s), std::future_status::ready);
+    LSX_EXPECT_EQ(first.wait_for(80ms), std::future_status::timeout);
+    LSX_EXPECT_TRUE(socket.setReceiveTimeout(40));
+    std::uint8_t byte{};
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = socket.receiveDatagram(&byte, 1, peer);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    socket.close();
+    LSX_EXPECT_EQ(result.status, UdpStatus::Timeout);
+    LSX_EXPECT_EQ(peer.sin_family, 0);
+    LSX_EXPECT_TRUE(elapsed >= 20ms && elapsed < 600ms);
+    LSX_EXPECT_EQ(first.get(), -1);
+}
+
+// Also guard direct lsx_tests and per-file runs, which bypass CTest labels.
+static void requireLanOptIn() {
+    const auto* enabled = std::getenv("LSX_ENABLE_LAN_TESTS");
+    if (!enabled || std::strcmp(enabled, "1") != 0)
+        LSX_SKIP("LAN tests require explicit LSX_ENABLE_LAN_TESTS=1 on an isolated test network");
+}
+
 LSX_TEST(Udp, BroadcastSendSucceeds) {
+    requireLanOptIn();
     auto bc = DataTransfer::CommunicationFactory::create(
         DataTransfer::CommType::UDP_BROADCAST, "255.255.255.255", 39084);
     LSX_EXPECT_TRUE(bc != nullptr);
@@ -165,6 +216,7 @@ LSX_TEST(Udp, BroadcastSendSucceeds) {
 }
 
 LSX_TEST(Udp, MulticastJoinAndSend) {
+    requireLanOptIn();
     auto mcast = DataTransfer::CommunicationFactory::create(
         DataTransfer::CommType::UDP_MULTICAST, "239.255.0.1", 39083);
     LSX_EXPECT_TRUE(mcast != nullptr);
@@ -427,9 +479,87 @@ LSX_TEST(Factory, SerialDefaultPreservesRate) {
     LSX_EXPECT_EQ(rate(), B115200);
     explicitRate.close();
     LSX_EXPECT_EQ(rate(), B9600);
+    SerialPort truncated(std::string(path) + '\0' + "ignored", 115200);
+    LSX_EXPECT_TRUE(!truncated.create());
+    LSX_EXPECT_EQ(rate(), B9600);
     SerialPort unsupported(path, 12345);
     LSX_EXPECT_TRUE(!unsupported.create());
     LSX_EXPECT_EQ(rate(), B9600);
+#else
+    LSX_SKIP("Linux PTY required");
+#endif
+}
+
+LSX_TEST(Serial, BackpressureAllowsReadCloseAndReuse) {
+#ifdef __linux__
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) ::close(value); }
+    } master{::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK)};
+    LSX_EXPECT_TRUE(master.value >= 0 && ::grantpt(master.value) == 0 && ::unlockpt(master.value) == 0);
+    const char* path = ::ptsname(master.value);
+    LSX_EXPECT_TRUE(path != nullptr);
+    Fd slave{::open(path, O_RDWR | O_NOCTTY)};
+    termios original{};
+    LSX_EXPECT_TRUE(slave.value >= 0 && ::tcgetattr(slave.value, &original) == 0);
+    DataTransfer::SerialPort port(path, 115200);
+    LSX_EXPECT_TRUE(port.create());
+    std::uint8_t marker = 0x5A;
+    std::uint8_t received = 0;
+    const auto start = std::chrono::steady_clock::now();
+    LSX_EXPECT_EQ(port.receive(&received, 1), 0);
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - start >= 60ms);
+
+    std::vector<std::uint8_t> full(128 * 1024, 0xA5);
+    auto sending = std::async(std::launch::async, [&] { return port.send(full.data(), full.size()); });
+    pollfd ready{master.value, POLLIN, 0};
+    const bool pending = ::poll(&ready, 1, 1000) > 0 && (ready.revents & POLLIN) &&
+                         sending.wait_for(40ms) == std::future_status::timeout;
+    // Leave the master undrained. A blocked write cannot monopolize receive/close.
+    const bool reply = ::write(master.value, &marker, 1) == 1 &&
+                       port.receive(&received, 1) == 1 && received == marker;
+    const auto closing = std::chrono::steady_clock::now();
+    port.close();
+    LSX_EXPECT_TRUE(std::chrono::steady_clock::now() - closing < 1s);
+    LSX_EXPECT_TRUE(pending && reply && !sending.get());
+    termios restored{};
+    LSX_EXPECT_EQ(::tcgetattr(slave.value, &restored), 0);
+    LSX_EXPECT_EQ(restored.c_lflag, original.c_lflag);
+    LSX_EXPECT_EQ(::cfgetospeed(&restored), ::cfgetospeed(&original));
+    LSX_EXPECT_TRUE(port.create());
+    marker = 0;
+    LSX_EXPECT_TRUE(::write(master.value, &marker, 1) == 1);
+    LSX_EXPECT_TRUE(port.receive(&received, 1) == 1 && received == marker);
+    port.close();
+#else
+    LSX_SKIP("Linux PTY required");
+#endif
+}
+
+LSX_TEST(Serial, PartialWritesPreserveBinaryStream) {
+#ifdef __linux__
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) ::close(value); }
+    } master{::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK)};
+    LSX_EXPECT_TRUE(master.value >= 0 && ::grantpt(master.value) == 0 && ::unlockpt(master.value) == 0);
+    const char* path = ::ptsname(master.value);
+    LSX_EXPECT_TRUE(path != nullptr);
+    DataTransfer::SerialPort port(path, 115200);
+    LSX_EXPECT_TRUE(port.create());
+    std::vector<std::uint8_t> data(128 * 1024), copy(data.size());
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i);
+    auto sending = std::async(std::launch::async, [&] { return port.send(data.data(), data.size()); });
+    const bool parked = sending.wait_for(180ms) == std::future_status::timeout;
+    pollfd ready{master.value, POLLIN, 0};
+    std::size_t total = 0;
+    while (total < copy.size() && ::poll(&ready, 1, 1000) > 0 && (ready.revents & POLLIN)) {
+        const auto n = ::read(master.value, copy.data() + total, copy.size() - total);
+        if (n <= 0) break;
+        total += static_cast<std::size_t>(n);
+    }
+    if (total != copy.size()) port.close();
+    LSX_EXPECT_TRUE(sending.get() && parked && total == copy.size() && copy == data);
 #else
     LSX_SKIP("Linux PTY required");
 #endif

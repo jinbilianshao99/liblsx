@@ -28,7 +28,7 @@
 #undef AES256
 #define AES128 1
 namespace lsx_aes128 {
-#include "aes.h"
+#include "third_party/tiny-AES/aes.h"
 #include "aes.c"
 static_assert(AES_KEYLEN == 16 && sizeof(AES_ctx) == 192, "unexpected AES-128 layout");
 }
@@ -46,7 +46,7 @@ static_assert(AES_KEYLEN == 16 && sizeof(AES_ctx) == 192, "unexpected AES-128 la
 #undef AES256
 #define AES192 1
 namespace lsx_aes192 {
-#include "aes.h"
+#include "third_party/tiny-AES/aes.h"
 #include "aes.c"
 static_assert(AES_KEYLEN == 24 && sizeof(AES_ctx) == 224, "unexpected AES-192 layout");
 }
@@ -64,7 +64,7 @@ static_assert(AES_KEYLEN == 24 && sizeof(AES_ctx) == 224, "unexpected AES-192 la
 #undef AES256
 #define AES256 1
 namespace lsx_aes256 {
-#include "aes.h"
+#include "third_party/tiny-AES/aes.h"
 #include "aes.c"
 static_assert(AES_KEYLEN == 32 && sizeof(AES_ctx) == 256, "unexpected AES-256 layout");
 }

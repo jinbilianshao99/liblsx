@@ -6,4 +6,55 @@
 #ifndef MINIZ_EXPORT_H
 #define MINIZ_EXPORT_H
 #define MINIZ_EXPORT
+
+/* This local adapter is included by miniz itself and our Compress wrapper.
+ * Hide private C entry points in shared libraries AND namespace them for
+ * static linking. Leave independently compiled copies of miniz unchanged.
+ * Recheck the symbol inventory in scripts/check-build.sh after upgrades. */
+#ifdef LSX_PRIVATE_MINIZ
+#define miniz_def_alloc_func lsx_private_miniz_def_alloc_func
+#define miniz_def_free_func lsx_private_miniz_def_free_func
+#define miniz_def_realloc_func lsx_private_miniz_def_realloc_func
+#define mz_adler32 lsx_private_mz_adler32
+#define mz_compress lsx_private_mz_compress
+#define mz_compress2 lsx_private_mz_compress2
+#define mz_compressBound lsx_private_mz_compressBound
+#define mz_crc32 lsx_private_mz_crc32
+#define mz_deflate lsx_private_mz_deflate
+#define mz_deflateBound lsx_private_mz_deflateBound
+#define mz_deflateEnd lsx_private_mz_deflateEnd
+#define mz_deflateInit lsx_private_mz_deflateInit
+#define mz_deflateInit2 lsx_private_mz_deflateInit2
+#define mz_deflateReset lsx_private_mz_deflateReset
+#define mz_error lsx_private_mz_error
+#define mz_free lsx_private_mz_free
+#define mz_inflate lsx_private_mz_inflate
+#define mz_inflateEnd lsx_private_mz_inflateEnd
+#define mz_inflateInit lsx_private_mz_inflateInit
+#define mz_inflateInit2 lsx_private_mz_inflateInit2
+#define mz_inflateReset lsx_private_mz_inflateReset
+#define mz_uncompress lsx_private_mz_uncompress
+#define mz_uncompress2 lsx_private_mz_uncompress2
+#define mz_version lsx_private_mz_version
+#define tdefl_compress lsx_private_tdefl_compress
+#define tdefl_compress_buffer lsx_private_tdefl_compress_buffer
+#define tdefl_compress_mem_to_heap lsx_private_tdefl_compress_mem_to_heap
+#define tdefl_compress_mem_to_mem lsx_private_tdefl_compress_mem_to_mem
+#define tdefl_compress_mem_to_output lsx_private_tdefl_compress_mem_to_output
+#define tdefl_compressor_alloc lsx_private_tdefl_compressor_alloc
+#define tdefl_compressor_free lsx_private_tdefl_compressor_free
+#define tdefl_create_comp_flags_from_zip_params lsx_private_tdefl_create_comp_flags_from_zip_params
+#define tdefl_get_adler32 lsx_private_tdefl_get_adler32
+#define tdefl_get_prev_return_status lsx_private_tdefl_get_prev_return_status
+#define tdefl_init lsx_private_tdefl_init
+#define tdefl_write_image_to_png_file_in_memory lsx_private_tdefl_write_image_to_png_file_in_memory
+#define tdefl_write_image_to_png_file_in_memory_ex lsx_private_tdefl_write_image_to_png_file_in_memory_ex
+#define tdefl_write_image_to_png_file_in_memory_ex2 lsx_private_tdefl_write_image_to_png_file_in_memory_ex2
+#define tinfl_decompress lsx_private_tinfl_decompress
+#define tinfl_decompress_mem_to_callback lsx_private_tinfl_decompress_mem_to_callback
+#define tinfl_decompress_mem_to_heap lsx_private_tinfl_decompress_mem_to_heap
+#define tinfl_decompress_mem_to_mem lsx_private_tinfl_decompress_mem_to_mem
+#define tinfl_decompressor_alloc lsx_private_tinfl_decompressor_alloc
+#define tinfl_decompressor_free lsx_private_tinfl_decompressor_free
+#endif
 #endif

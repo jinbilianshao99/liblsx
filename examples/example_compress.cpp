@@ -15,6 +15,7 @@
 
 #include "Compress/Compress.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -42,9 +43,13 @@ int main() try
               << "，解压回 " << d_back.size() << " 字节，一致=" 
               << (std::string(d_back.begin(), d_back.end()) == raw ? "是" : "否") << "\n";
 
-    // ---- 2) zlib ----
+    // ---- 2) zlib（发送端不要开启预置字典）----
     auto z = cp::zlibCompress({raw.begin(), raw.end()});
-    auto z_back = cp::zlibDecompress(z);
+    const auto decoded = cp::decode(cp::Format::Zlib, z);
+    example::check(decoded.status != cp::Status::UnsupportedDictionary,
+                   "请发送端关闭 zlib 预置字典后重新压缩");
+    example::check(decoded.ok(), "zlib 解码失败");
+    const auto& z_back = decoded.data;
     std::cout << "  zlib: " << raw.size() << " -> " << z.size() << " 字节"
               << "，解压回 " << z_back.size() << " 字节\n";
 
@@ -62,6 +67,16 @@ int main() try
     std::cout << "  RLE: " << runs.size() << " -> " << r.size() << " 字节"
               << "，解压回 " << r_back.size() << " 字节，一致=" 
               << (r_back == runs ? "是" : "否") << "\n";
+
+    // 无堆版本：更大的输入应先分为独立帧，每帧原文不超过 MaxPlainSize。
+    const std::uint8_t samples[]{4, 4, 4, 4};
+    static_assert(sizeof samples <= cp::MaxPlainSize);
+    std::uint8_t packedRuns[2 * sizeof samples], restored[sizeof samples];
+    const auto enc = cp::rleEncodeTo(samples, sizeof samples, packedRuns, sizeof packedRuns);
+    example::check(enc.ok(), "固定缓冲区 RLE 编码失败");
+    const auto dec = cp::rleDecodeTo(packedRuns, enc.written, restored, sizeof restored);
+    example::check(dec.ok() && dec.written == sizeof samples &&
+                   std::equal(samples, samples + sizeof samples, restored), "固定缓冲区 RLE 回环");
 
     // ---- 5) crc32 / adler32 ----
     std::cout << "  crc32(raw) = 0x" << std::hex

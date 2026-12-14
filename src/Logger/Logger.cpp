@@ -67,7 +67,9 @@ void Logger::SetOutputMode(OutputMode mode) {
             std::cerr << "[LIBLSX] Logger Warning: Switched back to Console output due to empty filepath." << std::endl;
             return;
         }
-        writer_ = std::make_unique<FileWriter>(config_filepath_, config_max_lines_);
+        auto file = std::make_unique<FileWriter>(config_filepath_, config_max_lines_);
+        file->RememberPath(config_filepath_);
+        writer_ = std::move(file);
     }
 }
 

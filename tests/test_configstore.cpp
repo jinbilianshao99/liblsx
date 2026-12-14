@@ -12,6 +12,8 @@
 #include <chrono>
 #include <future>
 #include <limits>
+#include <locale>
+#include <clocale>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -452,4 +454,108 @@ LSX_TEST(ConfigStore, EmptyValueAndClearNotificationSemantics) {
     cfg.clear();
     LSX_EXPECT_EQ(kinds,(std::vector<Kind>{Kind::Added, Kind::Updated, Kind::Updated,
                                            Kind::Removed, Kind::Added}));
+}
+
+#ifndef _WIN32
+LSX_TEST(ConfigStore, ReadFailurePreservesState) {
+    char dir[] = "/tmp/liblsx-test-load-XXXXXX";
+    LSX_EXPECT_TRUE(::mkdtemp(dir) != nullptr);
+    struct Cleanup {
+        const char* dir;
+        ~Cleanup() { ::rmdir(dir); }
+    } cleanup{dir};
+    int port = 0, notifications = 0;
+    ConfigStore cfg;
+    cfg.bind("server", "port", &port, 8080);
+    cfg.onChange([&](const ChangeEvent&) { ++notifications; });
+    const auto r = cfg.load(dir);
+    LSX_EXPECT_TRUE(r.isErr() && r.error().find(dir) != std::string::npos);
+    LSX_EXPECT_EQ(cfg.getInt("server", "port"), 8080);
+    LSX_EXPECT_EQ(port, 8080);
+    LSX_EXPECT_EQ(notifications, 0);
+}
+#endif
+
+LSX_TEST(ConfigStore, FileLoadPropagatesCallbackFailureAfterCommit) {
+    example::TemporaryFile file;
+    writeFile(file.path, "[server]\nport=9090\n");
+    ConfigStore cfg;
+    cfg.onChange([](const ChangeEvent&) { throw std::ios_base::failure("callback"); });
+    bool propagated = false;
+    try { (void)cfg.load(file.path); }
+    catch (const std::ios_base::failure&) { propagated = true; }
+    LSX_EXPECT_TRUE(propagated);
+    LSX_EXPECT_EQ(cfg.getInt("server", "port"), 9090);
+}
+
+LSX_TEST(ConfigStore, FloatingPointLocaleRoundTrip) {
+    struct Comma : std::numpunct<char> {
+        char do_decimal_point() const override { return ','; }
+        std::string do_grouping() const override { return "\3"; }
+        char do_thousands_sep() const override { return '.'; }
+    };
+    struct Restore {
+        std::locale original;
+        std::string originalC = std::setlocale(LC_ALL, nullptr);
+        ~Restore() {
+            std::locale::global(original);
+            std::setlocale(LC_ALL, originalC.c_str());
+        }
+    } restore;
+    const auto roundTrip = [] {
+        double ratio = 0;
+        ConfigStore cfg, restored;
+        cfg.bind("s", "ratio", &ratio, 99.5);
+        LSX_EXPECT_EQ(cfg.getString("s", "ratio"), "99.5");
+        cfg.set("s", "ratio", 1234.25);
+        LSX_EXPECT_EQ(cfg.getString("s", "ratio"), "1234.25");
+        LSX_EXPECT_EQ(ratio, 1234.25);
+        LSX_EXPECT_EQ(cfg.getDouble("s", "ratio", -1), 1234.25);
+        example::TemporaryFile file;
+        LSX_EXPECT_TRUE(cfg.save(file.path).isOk());
+        LSX_EXPECT_TRUE(restored.load(file.path).isOk());
+        LSX_EXPECT_EQ(restored.get<float>("s", "ratio", -1), 1234.25f);
+        cfg.set("s", "ratio", "1,25");
+        LSX_EXPECT_EQ(ratio, 99.5);
+        LSX_EXPECT_TRUE(cfg.load(file.path).isOk());
+        LSX_EXPECT_EQ(ratio, 1234.25);
+    };
+    std::locale::global(std::locale::classic());
+    roundTrip();
+    std::locale::global(std::locale(std::locale::classic(), new Comma));
+    roundTrip();
+    // 安装了相应区域时也覆盖 C 的 LC_NUMERIC 与 C++ 不同的情况。
+    std::locale::global(std::locale::classic());
+    if (std::setlocale(LC_NUMERIC, "de_DE.UTF-8")) roundTrip();
+}
+
+LSX_TEST(ConfigStore, FloatingRangeAndSyntax) {
+    ConfigStore cfg;
+    for (const auto* text : {"1.25s", "1,25", "inf", "-inf", "NaN", "1e5000", "1e-5000", "1e-400"}) {
+        cfg.set("s", "x", text);
+        LSX_EXPECT_EQ(cfg.getDouble("s", "x", -99), -99);
+    }
+    cfg.set("s", "x", "-1.25e+3");
+    LSX_EXPECT_EQ(cfg.getDouble("s", "x", -99), -1250);
+    cfg.set("s", "x", "-0e-5000");
+    LSX_EXPECT_EQ(cfg.getDouble("s", "x", -99), 0);
+    cfg.set("s", "x", (std::numeric_limits<double>::max)());
+    LSX_EXPECT_EQ(cfg.getDouble("s", "x", -99), (std::numeric_limits<double>::max)());
+}
+
+LSX_TEST(ConfigStore, EmptySectionsPersistInOrder) {
+    ConfigStore cfg, restored;
+    LSX_EXPECT_TRUE(cfg.loadFromString("[Alpha]\n[Beta]\nx=2\n[gamma]\n[ALPHA]\n").isOk());
+    const std::vector<std::string> expected{"Alpha", "Beta", "gamma"};
+    LSX_EXPECT_EQ(cfg.sections(), expected);
+    LSX_EXPECT_TRUE(restored.loadFromString(cfg.toString()).isOk());
+    LSX_EXPECT_EQ(restored.sections(), expected);
+    LSX_EXPECT_EQ(restored.getInt("beta", "x"), 2);
+    LSX_EXPECT_TRUE(cfg.remove("beta", "x"));
+    example::TemporaryFile file;
+    LSX_EXPECT_TRUE(cfg.save(file.path).isOk());
+    LSX_EXPECT_TRUE(restored.load(file.path).isOk());
+    LSX_EXPECT_EQ(restored.sections(), expected);
+    LSX_EXPECT_TRUE(restored.hasSection("Beta"));
+    LSX_EXPECT_EQ(restored.size(), 0u);
 }

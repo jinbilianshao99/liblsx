@@ -16,6 +16,8 @@
   `src/third_party/tiny-AES/aes_variants.cpp` 通过 namespace 包裹 + 宏 undef 重展开，
   把上游源码编译成 128/192/256 三套符号，对外由 `Include/Crypto/Aes.h` 按密钥长度分发。
   `Include/third_party/tiny-AES/aes.h` 仅把上游写死的 `#define AES128 1` 改为可被外部覆盖。
+  三个实例与 `aes.c` 均通过 `third_party/tiny-AES/aes.h` 定位内部头，避免大小写不敏感的文件系统误选公开 `Crypto/Aes.h`。
+  运行 `bash scripts/check-crypto.sh` 检查头文件搜索；可追加干净安装目录的 `include/lsx` 路径，一并检查 SDK 接口。
 - **miniz 拆分版**：3.1.2 把实现拆成 `miniz.c` / `miniz_tdef.c` / `miniz_tinfl.c`，
   三者均随库编译；`miniz_zip.c`（ZIP 归档）未引入，并定义 `MINIZ_NO_ARCHIVE_APIS`。
   `miniz_export.h` 是本库补的静态链接适配头（上游由 CMake 生成，用于 DLL 导出）。

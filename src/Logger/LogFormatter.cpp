@@ -1,46 +1,18 @@
 #include "LogFormatter.h"
 
-#include <cstring>
+#include <string_view>
 #include <ctime>
-
-// 使用 C++17 的 <filesystem> 进行路径处理，但对于 __FILE__ 宏我们只需要提取文件名（basename）即可。
-// 为了简单起见，我们可以实现一个基础的文件名提取函数。
-
-#if __cplusplus >= 201703L && __has_include(<filesystem>)
-#include <filesystem>
-namespace fs = std::filesystem;
-#endif
 
 namespace LSX_LIB {
 namespace Logger {
 
-// 提取文件名（不含路径）的辅助函数
-static std::string GetBaseFileName(const char* filepath) {
-    if (filepath == nullptr) {
-        return "UnknownFile";
-    }
-#if __cplusplus >= 201703L && __has_include(<filesystem>)
-    // 使用 C++17 filesystem 获取文件名
-    try {
-        return fs::path(filepath).filename().string();
-    } catch (...) {
-        // Fallback in case of filesystem error
-    }
-#endif
-    // 简单的手动实现，查找最后一个路径分隔符
-    const char* last_slash = strrchr(filepath, '/');
-    const char* last_backslash = strrchr(filepath, '\\');
-    const char* base_name_ptr = filepath;
-
-    if (last_slash) {
-        base_name_ptr = last_slash + 1;
-    }
-    if (last_backslash && last_backslash + 1 > base_name_ptr) {
-        base_name_ptr = last_backslash + 1;
-    }
-    return std::string(base_name_ptr);
+// A source label may come from a different build host. It is not a local file path.
+static std::string_view GetBaseFileName(const char* filepath) {
+    if (!filepath) return "UnknownFile";
+    const std::string_view label(filepath);
+    const auto pos = label.find_last_of("/\\");
+    return pos == std::string_view::npos ? label : label.substr(pos + 1);
 }
-
 
 std::string LogFormatter::Format(LogLevel level,
                                  const std::string& msg,

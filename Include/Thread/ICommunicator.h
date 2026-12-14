@@ -17,84 +17,26 @@
  *
  * ### 使用示例
  *
+ * 使用源码包 examples/example_thread_queue.h 中的单接收线程示例。
+ * 在项目根目录将下方代码保存为 receive.cpp，Linux 可执行：
+ * `g++ -std=c++17 -pthread -IInclude -Iexamples receive.cpp -o receive && ./receive`。
+ * 也可直接构建并运行 example_thread 目标。
+ *
  * @code
- * #include "ICommunicator.h"
+ * #include "example_thread_queue.h"
  * #include <iostream>
  * #include <thread>
- * #include <vector>
- * #include <queue>
- * #include <mutex>
- * #include <condition_variable>
- *
- * // 示例：一个简单的基于队列的 ICommunicator 实现 (仅为演示概念)
- * class SimpleQueueCommunicator : public LSX_LIB::Thread::ICommunicator {
- * public:
- * void postMessage(const std::string& msg) override {
- * std::lock_guard<std::mutex> lock(queue_mutex_);
- * message_queue_.push(msg);
- * cv_.notify_one(); // 通知等待接收的线程
- * }
- *
- * void registerHandler(std::function<void(const std::string&)> handler) override {
- * // 在实际应用中，handler 的注册和管理需要更严谨的线程安全处理
- * // 例如，使用原子操作或额外的锁保护 handler_
- * handler_ = handler;
- * }
- *
- * // 示例：一个简单的接收循环 (通常在接收线程中运行)
- * void run_receive_loop() {
- * while (true) { // 实际应用中需要优雅退出机制
- * std::string msg;
- * {
- * std::unique_lock<std::mutex> lock(queue_mutex_);
- * cv_.wait(lock, [&]{ return !message_queue_.empty(); }); // 等待消息
- * msg = message_queue_.front();
- * message_queue_.pop();
- * }
- * if (handler_) {
- * handler_(msg); // 调用注册的处理函数
- * }
- * }
- * }
- *
- * private:
- * std::queue<std::string> message_queue_;
- * std::mutex queue_mutex_;
- * std::condition_variable cv_;
- * std::function<void(const std::string&)> handler_; // 消息处理函数
- * };
- *
- * // 示例消息处理函数
- * void handle_received_message(const std::string& msg) {
- * std::cout << "[Thread " << std::this_thread::get_id() << "] Received message: " << msg << std::endl;
- * }
  *
  * int main() {
- * // 创建一个通信器实例
- * auto communicator = std::make_unique<SimpleQueueCommunicator>();
- *
- * // 注册消息处理函数
- * communicator->registerHandler(handle_received_message);
- *
- * // 启动一个接收线程 (模拟)
- * std::thread receiver_thread(&SimpleQueueCommunicator::run_receive_loop, communicator.get());
- *
- * // 在主线程发送消息
- * std::cout << "[Main Thread] Posting message 1..." << std::endl;
- * communicator->postMessage("Hello from main thread!");
- *
- * std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 等待消息处理
- *
- * std::cout << "[Main Thread] Posting message 2..." << std::endl;
- * communicator->postMessage("Another message!");
- *
- * std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 等待消息处理
- *
- * // 实际应用中需要机制来停止接收线程和清理
- * // receiver_thread.join(); // 示例中 run_receive_loop 是无限循环，这里会阻塞
- *
- * std::cout << "主线程退出。" << std::endl;
- * return 0;
+ *     example::SimpleQueueCommunicator messages;
+ *     messages.registerHandler([](const std::string& text) {
+ *         std::cout << text << '\n';
+ *     });
+ *     messages.postMessage("Hello");
+ *     messages.postMessage("Goodbye");
+ *     std::thread receiver([&] { messages.receive(); });
+ *     messages.close(); // 在锁内设置关闭标志，再唤醒接收线程；已入队的消息仍会处理。
+ *     receiver.join();  // 排空后退出，不靠 sleep 猜测进度。
  * }
  * @endcode
  *

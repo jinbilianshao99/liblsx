@@ -81,7 +81,7 @@ LSX_TEST(ThreadWrapper, RestartWorks) {
     tw.stop();
     int first = runs.load();
     LSX_EXPECT_TRUE(first >= 1);
-    // restart 需要重新 setTask（当前设计如此）
+    // 显式 stop 清除了旧绑定，先为 restart 绑定新任务。
     tw.setTask([&tw, &runs]() {
         ++runs;
         std::this_thread::sleep_for(20ms);
@@ -90,6 +90,74 @@ LSX_TEST(ThreadWrapper, RestartWorks) {
     std::this_thread::sleep_for(200ms);
     tw.stop();
     LSX_EXPECT_TRUE(runs.load() > first);
+}
+
+namespace {
+// 让旧线程在已发布 STOPPED 但尚未 join 完成的窗口内等待，不靠固定休眠猜测时序。
+void checkRebindWhileJoining(bool restart) {
+    struct ExitGate {
+        std::promise<void>& entered;
+        std::future<void>& release;
+        ~ExitGate() {
+            entered.set_value();
+            release.wait_for(5s);
+        }
+    };
+
+    std::promise<void> entered, release;
+    auto exiting = entered.get_future();
+    auto gate = release.get_future();
+    std::atomic<int> oldRuns{0}, newRuns{0};
+    Thread::ThreadWrapper worker;
+    worker.setTask([&] {
+        if (++oldRuns == 1) {
+            thread_local ExitGate onExit{entered, gate};
+            (void)onExit;
+        }
+    });
+    worker.start();
+    LSX_EXPECT_EQ(exiting.wait_for(2s), std::future_status::ready);
+    LSX_EXPECT_EQ(worker.getState(), Thread::ThreadState::STOPPED);
+
+    auto joining = std::async(std::launch::async, [&] {
+        if (restart) worker.restart();
+        else worker.stop();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!worker.isStopRequested() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    const bool waiting = worker.isStopRequested() &&
+                         joining.wait_for(0ms) == std::future_status::timeout;
+    worker.setTask([&] { ++newRuns; });
+    const auto rebound = worker.getState();
+    release.set_value();
+    joining.get();
+    LSX_EXPECT_TRUE(waiting);
+    LSX_EXPECT_EQ(rebound, Thread::ThreadState::INIT);
+    if (!restart) LSX_EXPECT_EQ(worker.getState(), Thread::ThreadState::INIT);
+
+    const auto waitForCompletion = [&] {
+        const auto end = std::chrono::steady_clock::now() + 2s;
+        while (worker.getState() != Thread::ThreadState::STOPPED &&
+               std::chrono::steady_clock::now() < end)
+            std::this_thread::sleep_for(1ms);
+        LSX_EXPECT_EQ(worker.getState(), Thread::ThreadState::STOPPED);
+    };
+    if (restart) waitForCompletion();
+    worker.start();
+    waitForCompletion();
+    worker.stop();
+    LSX_EXPECT_EQ(oldRuns.load(), 1);
+    LSX_EXPECT_EQ(newRuns.load(), restart ? 2 : 1);
+}
+} // namespace
+
+LSX_TEST(ThreadWrapper, RestartKeepsRebindWhileJoining) {
+    checkRebindWhileJoining(true);
+}
+
+LSX_TEST(ThreadWrapper, StopKeepsRebindWhileJoining) {
+    checkRebindWhileJoining(false);
 }
 
 LSX_TEST(ThreadWrapper, TaskExceptionDoesNotCrash) {
@@ -420,6 +488,34 @@ LSX_TEST(Scheduler, FinishedOnceTaskReleasesCaptureWhileIdle) {
     while (!lifetime.expired() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(1ms);
     LSX_EXPECT_TRUE(lifetime.expired());
+}
+
+LSX_TEST(Scheduler, SelfStopReclaimsPendingTasksAcrossReuse) {
+    std::atomic<int> runs{0};
+    Thread::Scheduler scheduler;
+    std::vector<std::weak_ptr<int>> pending;
+    for (int i = 0; i < 16; ++i) {
+        auto resource = std::make_shared<int>(i);
+        pending.emplace_back(resource);
+        auto stopped = std::make_shared<std::promise<void>>();
+        auto requested = stopped->get_future();
+        scheduler.scheduleOnce(0, [&, stopped, resource] {
+            scheduler.scheduleOnce(60000, [resource, &runs] { ++runs; });
+            scheduler.shutdown(); // 子任务可能尚未进入调度包装函数。
+            stopped->set_value();
+        });
+        resource.reset();
+        LSX_EXPECT_EQ(requested.wait_for(2s), std::future_status::ready);
+    }
+
+    // 不能依赖外部 shutdown 帮忙回收：检查完再由析构函数汇合。
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    for (const auto& lifetime : pending) {
+        while (!lifetime.expired() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        LSX_EXPECT_TRUE(lifetime.expired());
+    }
+    LSX_EXPECT_EQ(runs.load(), 0);
 }
 
 LSX_TEST(Scheduler, NonpositivePeriodicIntervalDoesNotRun) {

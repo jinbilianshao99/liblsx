@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.15)
-project(lsx VERSION 0.8.4 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
+project(lsx VERSION 0.8.5 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
 
+# Bump when the binary layout of a public type changes, even for source-compatible releases.
+set(LSX_SOVERSION 3 CACHE INTERNAL "liblsx shared library ABI major")
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
@@ -34,6 +36,9 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PLATFORM_OUTPUT_DIR}/bin")
 
 file(GLOB_RECURSE core_sources CONFIGURE_DEPENDS src/*.cpp src/*.c)
 list(FILTER core_sources EXCLUDE REGEX "/third_party/miniz/miniz_zip[.]c$")
+# aes_variants.cpp already compiles all three AES variants in C++ namespaces.
+# A standalone aes.c would re-export an unrelated default C implementation.
+list(FILTER core_sources EXCLUDE REGEX "/third_party/tiny-AES/aes[.]c$")
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(FILTER core_sources EXCLUDE REGEX "/Bus/Bus[.]cpp$")
 endif()
@@ -73,9 +78,10 @@ endfunction()
 add_library(lsx_objects OBJECT ${core_sources})
 target_include_directories(lsx_objects PRIVATE ${public_root} ${module_includes}
         "${include_root}/third_party/tiny-AES" "${include_root}/third_party/miniz")
-target_compile_definitions(lsx_objects PRIVATE LSX_LIB_VERSION="${PROJECT_VERSION}" MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
+target_compile_definitions(lsx_objects PRIVATE LSX_LIB_VERSION="${PROJECT_VERSION}" LSX_PRIVATE_MINIZ MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
 target_link_libraries(lsx_objects PRIVATE Threads::Threads)
-set_target_properties(lsx_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Only vendored miniz uses C. Do not change visibility of public C++ APIs.
+set_target_properties(lsx_objects PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 lsx_warnings(lsx_objects)
 if(ENABLE_OPENMP)
     target_link_libraries(lsx_objects PRIVATE OpenMP::OpenMP_CXX)
@@ -97,11 +103,19 @@ function(lsx_library variant)
     endif()
     set_target_properties(${tgt} PROPERTIES OUTPUT_NAME lsx EXPORT_NAME "${variant}")
     if(variant STREQUAL "shared")
-        # The existing public API is unchanged; WebSocket adds symbols only.
-        set_target_properties(${tgt} PROPERTIES VERSION "${PROJECT_VERSION}" SOVERSION 2)
+        set_target_properties(${tgt} PROPERTIES VERSION "${PROJECT_VERSION}" SOVERSION "${LSX_SOVERSION}")
         if(WIN32)
             # Avoid colliding with the static library's .lib on MSVC.
             set_target_properties(${tgt} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON ARCHIVE_OUTPUT_NAME lsx_import)
+            if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                # GNU ld auto-exports C symbols on PE even with hidden visibility.
+                set(adapter "${include_root}/third_party/miniz/miniz_export.h")
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${adapter}")
+                file(STRINGS "${adapter}" mappings REGEX "^#define [a-zA-Z0-9_]+ lsx_private_")
+                list(TRANSFORM mappings REPLACE "^#define [a-zA-Z0-9_]+ " "")
+                list(JOIN mappings ":" excluded_symbols)
+                target_link_options(${tgt} PRIVATE "-Wl,--exclude-symbols=${excluded_symbols}")
+            endif()
         endif()
     endif()
     add_library(lsx::${variant} ALIAS ${tgt})
@@ -118,7 +132,9 @@ endforeach()
 
 install(DIRECTORY Include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/lsx"
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-        PATTERN "SQL/SQLite3/sqlite3-*" EXCLUDE)
+        PATTERN "SQL/SQLite3/sqlite3-*" EXCLUDE PATTERN "third_party" EXCLUDE)
+install(FILES Include/third_party/README.md Include/third_party/miniz/LICENSE
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lsx")
 set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/lsx")
 configure_package_config_file(cmake/lsxConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/lsxConfig.cmake"
     INSTALL_DESTINATION "${package_dir}")
@@ -128,13 +144,17 @@ install(EXPORT lsxTargets NAMESPACE lsx:: DESTINATION "${package_dir}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/lsxConfig.cmake" "${CMAKE_CURRENT_BINARY_DIR}/lsxConfigVersion.cmake"
         DESTINATION "${package_dir}")
 
+# Always regenerate the top-level CTest entry, even when both switches are
+# turned OFF in a previously tested tree. Do not opt a parent project in.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR OR ENABLE_TESTS OR BUILD_EXAMPLES)
+    enable_testing()
+endif()
 if(ENABLE_TESTS OR BUILD_EXAMPLES)
     if(TARGET lsx_static)
         set(LSX_SUPPORT_LIBRARY lsx_static)
     else()
         set(LSX_SUPPORT_LIBRARY lsx_shared)
     endif()
-    enable_testing()
     add_subdirectory(tests)
     if(BUILD_EXAMPLES)
         add_subdirectory(examples)

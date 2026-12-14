@@ -3,7 +3,7 @@
  * @brief LIBLSX 工具库 - 通用可扩展有限状态机（FSM）
  * @details 提供 LSX_LIB::StateMachine 命名空间下的 StateMachine<State, Event, Context>：
  *
- *  - **完全泛型**：State / Event 可为枚举、字符串或任意可做 unordered_map 键的类型；
+ *  - **泛型**：State / Event 可用可复制、可赋值、可判等的类型；State 还需哈希器；
  *    Context 为业务上下文引用，守卫/动作直接访问。
  *  - **表驱动 + 运行时扩展**：addTransition 动态注册；支持精确 (from,event)、
  *    (ANY,event) 通配、以及 (from,event) 未命中时的父状态回退（层次状态机）。
@@ -41,9 +41,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -113,10 +115,11 @@ struct HistoryEntry
  * @class StateMachine
  * @brief 通用有限状态机
  *
- * @tparam State 状态类型（需可哈希，或提供 std::hash 特化；枚举即可）
- * @tparam Event 事件类型（同上）
+ * @tparam State 状态类型（可复制、赋值、判等，有哈希器；不要求默认构造）
+ * @tparam Event 事件类型（可复制、判等；不要求默认构造）
  * @tparam Context 业务上下文类型
- * @tparam Hash 哈希器（默认 std::hash<State>/std::hash<Event>）
+ * @tparam StateHash 状态哈希器，默认 std::hash<State>
+ * @tparam EventHash 保留的事件哈希器类型参数（目前事件只按相等性查找）
  *
  * ### 线程安全 (@thread_safety)
  * 所有公开方法由内部 recursive_mutex 保护，多线程可安全调用；
@@ -145,26 +148,27 @@ public:
     // ---- 配置（运行时可扩展） ----
 
     /// 注册父子关系：子状态未定义的转换会回退到父状态的转换
+    /// 自环及间接环在改写前抛出 std::invalid_argument。
     void setParent(State child, State parent)
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        nodes_[child].id = child;
-        nodes_[child].parent = parent;
-        nodes_[child].has_parent = true;
+        if (isInHierarchy(parent, child))
+            throw std::invalid_argument("StateMachine: parent cycle");
+        auto& node = ensureNode(child);
+        node.parent = parent;
+        node.has_parent = true;
     }
 
     /// 配置 onEntry / onExit
     void onEntry(State s, Action a)
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        nodes_[s].id = s;
-        nodes_[s].on_entry = std::move(a);
+        ensureNode(s).on_entry = std::move(a);
     }
     void onExit(State s, Action a)
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        nodes_[s].id = s;
-        nodes_[s].on_exit = std::move(a);
+        ensureNode(s).on_exit = std::move(a);
     }
 
     /// 注册转换（精确来源）
@@ -172,12 +176,7 @@ public:
                        Guard guard = {}, Action action = {})
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        TransitionT t;
-        t.from = from; t.event = e; t.to = to;
-        t.any_from = false;
-        t.guard = std::move(guard);
-        t.action = std::move(action);
-        transitions_.push_back(std::move(t));
+        transitions_.push_back({from, e, to, false, std::move(guard), std::move(action)});
     }
 
     /// 注册通配转换（任何来源状态收到 e 都转到 to）
@@ -185,12 +184,8 @@ public:
                           Guard guard = {}, Action action = {})
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
-        TransitionT t;
-        t.event = e; t.to = to;
-        t.any_from = true;
-        t.guard = std::move(guard);
-        t.action = std::move(action);
-        transitions_.push_back(std::move(t));
+        // 通配时 from 不参与匹配；用已有的 to 填充，不要求 State 默认构造。
+        transitions_.push_back({to, e, to, true, std::move(guard), std::move(action)});
     }
 
     /// 注册超时：进入 from 后累计 ms 毫秒自动派发 event
@@ -245,28 +240,32 @@ public:
     {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
         time_ms_ = now_ms;
-        // 先快照所有到期事件，再统一派发。
-        // 不能边遍历 active_timeouts_ 边 dispatch：dispatch 里的状态转换会
-        // 替换当前状态的超时 vector，使循环持有的迭代器
-        // 失效（UB），且后续到期项被静默丢失。
-        // 注意（快照语义）：到期事件按快照时的状态收集，统一派发时若前面的
-        // 事件已让状态转换，后续事件仍会在【新状态】下派发——这是"全部到期
-        // 事件都得到处理"的既定取舍。若某事件只应在原状态生效，请在 guard
-        // 或 action 里自行检查 currentState()。tick() 返回派发总数（含这类
-        // 在新状态下无匹配转换的事件）。
-        std::vector<Event> due;
-        due.reserve(active_timeouts_.size());
-        std::size_t keep = 0;
-        for (std::size_t i = 0; i < active_timeouts_.size(); ++i)
+        // 先摘下整个到期批次，避免回调改写活动表。正常时即使前项切换状态，
+        // 剩余事件仍按快照顺序在新状态下派发（计数含未命中的事件）。
+        const auto generation = generation_;
+        std::list<ActiveTimeout> due;
+        for (auto it = active_timeouts_.begin(); it != active_timeouts_.end();)
         {
-            if (now_ms >= active_timeouts_[i].due_ms)
-                due.push_back(active_timeouts_[i].event);
-            else
-                active_timeouts_[keep++] = active_timeouts_[i];
+            auto item = it++;
+            if (now_ms >= item->due_ms)
+                due.splice(due.end(), active_timeouts_, item);
         }
-        active_timeouts_.resize(keep);
-        for (const auto& e : due) dispatch(e);
-        return due.size();
+        const auto count = due.size();
+        while (!due.empty())
+        {
+            try { dispatch(due.front().event); }
+            catch (...)
+            {
+                // 已尝试的事件可能产生业务副作用，不能自动重放。未提交时
+                // 仅恢复余项；自转换、forceState 等也会开启全新计时世代。
+                due.pop_front();
+                if (generation == generation_)
+                    active_timeouts_.splice(active_timeouts_.begin(), due);
+                throw;
+            }
+            due.pop_front();
+        }
+        return count;
     }
 
     // ---- 查询 ----
@@ -313,7 +312,16 @@ public:
     /// 导出 Graphviz DOT（含状态、转换、父子关系）
     std::string toDot() const
     {
+        return toDotWith([](const State& s) { return keyOf(s); },
+                         [](const Event& e) { return keyOf(e); });
+    }
+
+    /// 传入两个纯函数，分别返回唯一稳定的状态名和事件标签（std::string）。
+    template <typename StateName, typename EventName>
+    std::string toDotWith(StateName stateName, EventName eventName) const
+    {
         std::lock_guard<std::recursive_mutex> lk(mtx_);
+        const auto nameOf = [&](const State& s) { return escapeDot(stateName(s)); };
         std::ostringstream out;
         out << "digraph fsm {\n";
         out << "  rankdir=LR;\n";
@@ -345,7 +353,7 @@ public:
         {
             out << "  \"" << (t.any_from ? std::string("ANY") : "S" + nameOf(t.from))
                 << "\" -> \"S" << nameOf(t.to)
-                << "\" [label=\"" << nameOf(t.event)
+                << "\" [label=\"" << escapeDot(eventName(t.event))
                 << (t.guard ? " [g]" : "") << "\"];\n";
         }
         out << "}\n";
@@ -406,43 +414,53 @@ private:
 
     bool equal(const State& a, const State& b) const { return a == b; }
 
-    bool isInHierarchy(State child, State ancestor) const
+    StateNodeT& ensureNode(const State& s)
     {
-        if (equal(child, ancestor)) return true;
-        auto it = nodes_.find(child);
-        std::size_t guard = 0;
-        while (it != nodes_.end() && it->second.has_parent && guard++ < 32)
+        auto it = nodes_.find(s);
+        if (it != nodes_.end()) return it->second;
+        return nodes_.emplace(s, StateNodeT{s, s, false, {}, {}}).first->second;
+    }
+
+    // 先访问自身，再按最近到最远访问父状态。每条边都需要一个已登记的
+    // 子节点，故最多走 nodes_.size() 条边（根节点本身无需登记）。
+    template <typename Match>
+    bool matchHierarchy(const State& start, Match match) const
+    {
+        if (match(start)) return true;
+        auto it = nodes_.find(start);
+        for (auto remaining = nodes_.size(); remaining > 0; --remaining)
         {
-            State p = it->second.parent;
-            if (equal(p, ancestor)) return true;
-            it = nodes_.find(p);
+            if (it == nodes_.end() || !it->second.has_parent) break;
+            const State& parent = it->second.parent;
+            if (match(parent)) return true;
+            it = nodes_.find(parent);
         }
         return false;
     }
 
-    /// 找到匹配的转换：精确优先 → 父状态回退 → 通配
-    const TransitionT* findTransition(State from, Event e) const
+    bool isInHierarchy(const State& child, const State& ancestor) const
     {
-        // 1) 精确匹配（后注册优先，便于覆盖）
-        for (auto it = transitions_.rbegin(); it != transitions_.rend(); ++it)
-        {
-            if (!it->any_from && equal(it->from, from) && it->event == e)
-                return &(*it);
-        }
-        // 2) 父状态回退（层次状态机）
-        auto nit = nodes_.find(from);
-        std::size_t guard = 0;
-        while (nit != nodes_.end() && nit->second.has_parent && guard++ < 32)
-        {
-            State p = nit->second.parent;
+        return matchHierarchy(child, [&](const State& s) { return equal(s, ancestor); });
+    }
+
+    /// 找到匹配的转换：精确优先 → 父状态回退 → 通配
+    const TransitionT* findTransition(const State& from, const Event& e) const
+    {
+        const TransitionT* result = nullptr;
+        matchHierarchy(from, [&](const State& s) {
+            // 同一层级后注册优先，便于覆盖。
             for (auto it = transitions_.rbegin(); it != transitions_.rend(); ++it)
             {
-                if (!it->any_from && equal(it->from, p) && it->event == e)
-                    return &(*it);
+                if (!it->any_from && equal(it->from, s) && it->event == e)
+                {
+                    result = &(*it);
+                    return true;
+                }
             }
-            nit = nodes_.find(p);
-        }
-        // 3) 通配
+            return false;
+        });
+        if (result) return result;
+        // 没有精确或父规则时才尝试通配
         for (auto it = transitions_.rbegin(); it != transitions_.rend(); ++it)
         {
             if (it->any_from && it->event == e) return &(*it);
@@ -456,10 +474,11 @@ private:
         const TransitionT* t = findTransition(from, e);
         if (!t)
         {
-            notify(from, e, from, strict_ ? TransitionResult::StrictError
-                                          : TransitionResult::NoTransition);
-            return strict_ ? TransitionResult::StrictError
-                           : TransitionResult::NoTransition;
+            // 观察者可重入 setStrict，但不应改变已经判定的本次结果。
+            const auto result = strict_ ? TransitionResult::StrictError
+                                        : TransitionResult::NoTransition;
+            notify(from, e, from, result);
+            return result;
         }
         if (t->guard && !t->guard(ctx_))
         {
@@ -502,7 +521,7 @@ private:
 
     void commitState(const State& target)
     {
-        std::vector<ActiveTimeout> next;
+        std::list<ActiveTimeout> next;
         for (const auto& td : timeouts_)
             if (equal(td.from, target)) next.push_back(makeActive(td));
         current_ = target;
@@ -553,11 +572,10 @@ private:
         else
             return std::to_string(static_cast<std::int64_t>(v));
     }
-    template <typename T>
-    static std::string nameOf(const T& v)
+    static std::string escapeDot(const std::string& name)
     {
         std::string out;
-        for (const char c : keyOf(v))
+        for (const char c : name)
         {
             switch (c)
             {
@@ -579,7 +597,7 @@ private:
     std::unordered_map<State, StateNodeT, StateHash> nodes_;
     std::deque<TransitionT> transitions_; // Appends preserve the active transition reference.
     std::vector<TimeoutDef> timeouts_;
-    std::vector<ActiveTimeout> active_timeouts_;
+    std::list<ActiveTimeout> active_timeouts_;
     std::deque<Observer> observers_;
     std::deque<HistoryT> history_;
     std::size_t history_limit_ = 64;

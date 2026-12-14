@@ -1,4 +1,5 @@
 #include "TcpClient.h"
+#include "EndpointText.h"
 #include "SocketSession.h"
 #include <cstring> // 包含 memset
 #include <limits> // 包含 numeric_limits
@@ -17,7 +18,7 @@ namespace LSX_LIB::DataTransfer
         std::memset(&serverAddr, 0, sizeof(serverAddr));
         serverAddr.sin_family = AF_INET;
         serverAddr.sin_port = htons(port);
-        addrValid_ = ip.find('\0') == std::string::npos &&
+        addrValid_ = detail::validEndpointText(ip) &&
                      inet_pton(AF_INET, ip.c_str(), &serverAddr.sin_addr) == 1;
     }
 

@@ -176,7 +176,8 @@ std::size_t extractFrames(const std::uint8_t* data, std::size_t len,
                           const std::vector<std::uint8_t>& ender,
                           std::vector<std::vector<std::uint8_t>>& out)
 {
-    FrameParser p(len + 16);
+    // 短批次也要能追踪完整帧头的匹配进度，供调用方留存尾部前缀。
+    FrameParser p(std::max(len, header.size()));
     p.setHeader(header);
     p.setEnder(ender);
     p.onFrame([&out](const std::uint8_t* f, std::size_t n) {

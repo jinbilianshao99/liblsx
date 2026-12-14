@@ -13,6 +13,7 @@
 #include <functional>    // 用于 std::function (回调处理器)
 #include <stdexcept>     // 用于标准异常 (例如 runtime_error, out_of_range, invalid_argument)
 #include <map>
+#include <mutex>
 #include <atomic>        // ADDED: 用于 std::atomic，确保线程安全的数据标志
 
 #include "Http/httplib.h"               // HTTP库，用于创建HTTP服务器 (cpp-httplib)
@@ -50,18 +51,8 @@ namespace LSX_LIB
          * // 初始化数据库表和API路由
          * server.initialize();
          *
-         * // 启动服务器 (在一个单独的线程中，以允许主线程执行其他任务)
-         * std::thread server_thread([&server](){ server.run(); });
-         *
-         * // 主线程可以轮询检查是否有新数据提交
-         * while (true) {
-         * if (server.hasNewData()) {
-         * std::cout << "A new configuration was submitted!" << std::endl;
-         * }
-         * std::this_thread::sleep_for(std::chrono::seconds(1));
-         * }
-         *
-         * server_thread.join();
+         * // 默认仅本机，阻塞运行；绑定或监听失败时返回 false。
+         * if (!server.run()) return 1;
          * return 0;
          * }
          * @endcode
@@ -79,8 +70,8 @@ namespace LSX_LIB
             ConfigServer(const std::string& dbPath, const std::string& baseDir = ".", int port = 3000)
                 : db_(dbPath), port_(port), baseDir_(baseDir), newDataFlag_(false)
             {
-                // db_ 使用您提供的 LSX_LIB::SQLiteDB
-                // 构造函数体，如有需要可添加初始化逻辑
+                // 不能让 cpp-httplib 默认的 SO_REUSEPORT 把两个配置库的请求随机分流。
+                svr_.set_socket_options([](socket_t) {});
             }
 
             /**
@@ -102,15 +93,39 @@ namespace LSX_LIB
                 }
             }
 
+            /// 阻塞运行，默认仅监听 IPv4 回环；成功停止返回 true，绑定或监听失败返回 false。
+            bool run() { return runOn("127.0.0.1"); }
+
             /**
-             * @brief 启动 HTTP 服务器。
-             *
-             * 服务器将开始在指定的 IP 地址 (0.0.0.0，表示所有可用网络接口) 和端口上监听传入的 HTTP 请求。
+             * @brief 显式选择监听地址（建议填写数字 IP）；端口 0 请求系统分配空闲端口。
+             * 默认路由不提供认证。非回环部署必须先配置访问控制，勿直接暴露到公网。
+             * 请先 initialize()，后台运行时先 stop() 并等待 run 返回，再销毁对象。
              */
-            void run()
+            bool runOn(const std::string& host)
             {
-                std::cout << "服务器正在运行于 http://localhost:" << port_ << std::endl;
-                svr_.listen("0.0.0.0", port_); // 监听所有网络接口
+                std::unique_lock<std::mutex> lock(runMutex_, std::try_to_lock);
+                if (!lock || host.empty() || host.find('\0') != std::string::npos ||
+                    port_ < 0 || port_ > 65535) return false;
+
+                // 本项目所带 cpp-httplib 在 bind_to_* 中完成 bind 和 listen。
+                const int port = port_ == 0 ? svr_.bind_to_any_port(host)
+                                            : (svr_.bind_to_port(host, port_) ? port_ : -1);
+                if (port <= 0) return false;
+                boundPort_ = port;
+                const auto address = host.find(':') == std::string::npos ? host : "[" + host + "]";
+                std::cout << "服务器已监听 " << address << ":" << port << std::endl;
+                const bool ok = svr_.listen_after_bind();
+                boundPort_ = 0;
+                return ok;
+            }
+
+            /// 正在接收请求时返回实际端口，否则返回 0。
+            int listeningPort() const { return svr_.is_running() ? boundPort_.load() : 0; }
+
+            /// 等待 listeningPort() 非零后可从控制线程停止服务。
+            void stop()
+            {
+                if (svr_.is_running() && boundPort_.exchange(0) != 0) svr_.stop();
             }
 
             /**
@@ -150,7 +165,7 @@ namespace LSX_LIB
             /**
              * @brief 检查是否有新数据提交。
              *
-             * 此接口用于检查自上次调用以来，是否有新的配置项通过API成功添加。
+             * 此接口用于检查自上次调用以来，是否有配置项通过 API 成功添加、更新或删除。
              * 调用此方法会“消耗”掉这个状态，即它会将内部标志重置为 false。
              * @return 如果有新数据提交，则返回 true；否则返回 false。
              */
@@ -918,8 +933,9 @@ namespace LSX_LIB
                         return;
                     }
 
-                    auto existing = db_.query("config", {"id"}, "id = " + std::to_string(id_val), "", 1, 0);
-                    if (existing.empty())
+                    const int changed = db_.updateAffected("config", {"key", "value"}, {key, value},
+                                                           "id = " + std::to_string(id_val));
+                    if (changed == 0)
                     {
                         res.status = 404;
                         json error_res = {{"message", "未找到ID为 " + std::to_string(id_val) + " 的配置项，无法更新。"}};
@@ -927,7 +943,6 @@ namespace LSX_LIB
                         return;
                     }
 
-                    db_.update("config", {"key", "value"}, {key, value}, "id = " + std::to_string(id_val));
                     newDataFlag_ = true;
                     returnAllConfigs(res);
                 }
@@ -1028,17 +1043,15 @@ namespace LSX_LIB
 
                     id_val = std::stoll(req.path_params.at("id"));
 
-                    auto existing = db_.query("config", {"id"}, "id = " + std::to_string(id_val), "", 1, 0);
-                    if (existing.empty())
+                    if (db_.removeAffected("config", "id = " + std::to_string(id_val)) == 0)
                     {
                         res.status = 404;
                         json error_res = {{"message", "未找到ID为 " + std::to_string(id_val) + " 的配置项，无法删除。"}};
                         res.set_content(error_res.dump(), "application/json; charset=utf-8");
                         return;
                     }
-                    db_.remove("config", "id = " + std::to_string(id_val));
-                    returnAllConfigs(res);
                     newDataFlag_ = true;
+                    returnAllConfigs(res);
                 }
                 catch (const std::invalid_argument& ia_id)
                 {
@@ -1109,6 +1122,8 @@ namespace LSX_LIB
             }
 
         private:
+            std::mutex runMutex_;
+            std::atomic<int> boundPort_{0};
             Server svr_; ///< httplib 的 HTTP 服务器实例。
             LSX_LIB::SQLiteDB db_; ///< SQLite 数据库操作实例
             int port_; ///< 服务器监听的端口号。

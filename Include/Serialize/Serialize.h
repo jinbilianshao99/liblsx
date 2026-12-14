@@ -262,7 +262,10 @@ public:
 
     // ---- 缓冲区访问 ----
 
-    const std::vector<std::uint8_t>& data() const { return buf_; }
+    /// 左值只借用；右值交出独立容器，避免 Reader 借用即将销毁的 Writer。
+    const std::vector<std::uint8_t>& data() const & noexcept { return buf_; }
+    std::vector<std::uint8_t> data() && noexcept { return std::move(buf_); }
+    std::vector<std::uint8_t> data() const && { return buf_; }
     std::size_t size() const { return buf_.size(); }
     void clear() { buf_.clear(); }
 
@@ -459,7 +462,7 @@ public:
     {
         std::uint32_t tag = 0;
         WireType type = WireType::Varint;
-        std::uint64_t varint = 0;                      ///< Varint 类型载荷
+        std::uint64_t varint = 0;                      ///< Varint、Fixed32 或 Fixed64 载荷
         std::vector<std::uint8_t> bytes;               ///< LengthDelimited 载荷
     };
 

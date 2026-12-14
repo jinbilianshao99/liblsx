@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "Timer/Timer.h"
@@ -202,6 +203,56 @@ LSX_TEST(TimerWheel, MultipleWheelsIndependent) {
     t1.shutdown();
     t2.shutdown();
     LSX_EXPECT_TRUE(a.load() >= 3 && b.load() >= 2);
+}
+
+LSX_TEST(TimerWheel, HandlesAreBoundToTheirWheel) {
+    Timer::TimerWheel a, b;
+    a.start();
+    b.start();
+    const auto once = a.scheduleOnce(60000, [] {});
+    const auto periodic = b.schedulePeriodic(60000, [] {});
+    LSX_EXPECT_TRUE(once.isValid() && periodic.isValid());
+    LSX_EXPECT_TRUE(!(once == periodic));
+
+    std::unordered_map<Timer::TimerId, int, Timer::TimerIdHash> tasks;
+    tasks.emplace(once, 1);
+    tasks.emplace(periodic, 2);
+    LSX_EXPECT_EQ(tasks.size(), 2u);
+    LSX_EXPECT_TRUE(!a.isActive(periodic) && !b.isActive(once));
+    LSX_EXPECT_TRUE(!a.cancel(periodic) && !b.cancel(once));
+    LSX_EXPECT_TRUE(a.isActive(once) && b.isActive(periodic));
+    LSX_EXPECT_TRUE(a.cancel(once) && b.cancel(periodic));
+    LSX_EXPECT_TRUE(!a.isActive(once) && !b.isActive(periodic));
+}
+
+LSX_TEST(TimerWheel, HandlesStayUniqueAcrossConcurrentAndRetiredWheels) {
+    Timer::TimerId retired;
+    {
+        Timer::TimerWheel old;
+        old.start();
+        retired = old.scheduleOnce(60000, [] {});
+    }
+    LSX_EXPECT_TRUE(retired.isValid());
+
+    Timer::TimerWheel a, b;
+    a.start();
+    b.start();
+    const auto schedule = [](Timer::TimerWheel& wheel) {
+        std::vector<Timer::TimerId> ids;
+        for (int i = 0; i < 64; ++i)
+            ids.push_back(wheel.scheduleOnce(60000, [] {}));
+        return ids;
+    };
+    auto pending = std::async(std::launch::async, schedule, std::ref(a));
+    const auto second = schedule(b);
+    const auto first = pending.get();
+    LSX_EXPECT_TRUE(!a.cancel(retired) && !b.cancel(retired));
+    for (const auto id : first) {
+        LSX_EXPECT_TRUE(!b.isActive(id) && a.cancel(id));
+    }
+    for (const auto id : second) {
+        LSX_EXPECT_TRUE(b.cancel(id));
+    }
 }
 
 LSX_TEST(TimerWheel, InvalidParamsRejected) {

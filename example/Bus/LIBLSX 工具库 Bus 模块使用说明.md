@@ -76,12 +76,17 @@ void i2cExample() {
 | open() / close() / isOpen() | Result/void/bool | 设备生命周期 |
 | writeRegister8(reg, value) | Result&lt;void&gt; | 8 位地址 + 1 字节 |
 | readRegister8(reg) | Result&lt;uint8_t&gt; | 8 位地址读 1 字节 |
-| writeRegister16 / readRegister16 | 同上 | 16 位大端地址 |
+| writeRegister16 / readRegister16 | 同上 | 16 位大端地址，如 0x1234 发送 12 34 |
+| writeRegister16LE / readRegister16LE | 同上 | 16 位小端地址，如 0x1234 发送 34 12，仍读写 1 字节数据 |
 | readBlock(reg, len) / writeBlock(reg, data) | Result | 读 1～8192 字节，写 1～8191 字节载荷（另有一字节地址） |
 | writeRaw / readRaw | Result | 无寄存器地址；读 1～8192 字节，写 1～65535 字节；驱动可能另有限制 |
 | probe() | bool | 从机探测 |
 
 时序说明：寄存器读用 I2C_RDWR 组合消息，先写地址，再读数据；寄存器写把地址和数据放在同一消息。只有驱动报告所有消息完成才算成功。若部分完成，错误会列出期望数和完成数；写入可能已生效，库不会自动重发。打开节点成功不等于从机应答。
+
+**地址低字节在前的器件**：如果数据手册要求先发低字节，再重复起始（Repeated START）后读取数据，用 `auto value = i2c.readRegister16LE(0x1234);`，先判断 `value.isOk()` 再读取 `value.value()`。它与大端版本一样，只提交一次 `I2C_RDWR`：第一条消息写地址，第二条消息读 1 字节。写入时用 `i2c.writeRegister16LE(0x1234, 0xAB)`，同样要检查结果。这里的 16 位指地址长度，不是数据长度。
+
+`writeRaw()` 加 `readRaw()` 是两笔独立事务，中间可出现 STOP，外面再加互斥锁也不会变成组合读。只有器件明确允许分离事务时才可这样用。
 
 ## SpiBus 使用说明
 
@@ -113,6 +118,8 @@ void spiExample() {
 | open() / close() / isOpen() | 设备生命周期 |
 | setMode(0..3) / mode() | SPI 模式（CPOL/CPHA 组合） |
 | setBitsPerWord / setSpeedHz / setLsbFirst | 位宽/时钟/位序配置 |
+| speedHz() | 兼容的 int 查询：失败为 -1，配置值超过 INT_MAX 时返回 INT_MAX |
+| speedHzExact() | Result&lt;uint32_t&gt;，保留完整的速率配置值（Hz），不是时钟实测值 |
 | transfer(tx) | 非空全双工，返回 Result&lt;vector&lt;uint8_t&gt;&gt; |
 | write(tx) / read(len) | 仅发 / 仅读。read 接受 1～4096 字节，真实设备由驱动发零 |
 
@@ -123,10 +130,20 @@ void spiExample() {
 ```cpp
 #include "Bus/Bus.h"
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 void injectedExample() {
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return;
+    const timeval timeout{2, 0};
+    for (int fd : fds) {
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
+            close(fds[0]);
+            close(fds[1]);
+            return;
+        }
+    }
     {
         LSX_LIB::Bus::I2cBus test_bus(fds[0], 0x50, false);
         if (test_bus.open().isOk()) { /* 模拟端可用 fds[1] 应答 */ }
@@ -136,11 +153,15 @@ void injectedExample() {
 }
 ```
 
-真实设备走 ioctl，注入 fd 走 write/read。注入的 SPI 只写不等回包、只读不发占位字节，全双工才先写再读。注入对象关闭后不能再次打开，需重新构造；own=false 时 fd 仍由调用方关闭，在对象使用期间必须保持有效。模拟成功不表示真实硬件已验收。
+真实设备走 ioctl，注入 fd 走流式读写。socket 发送使用 `MSG_NOSIGNAL`；对管道写入只在当前线程临时屏蔽 SIGPIPE，不修改进程的信号处理器。对端不再接收时检查 `Result` 的错误，例如 EPIPE；短写不自动重发。双向交互请使用 socketpair，单根 pipe 只适合单方向测试。
+
+注入的 SPI 只写不等回包、只读不发占位字节，全双工才先写再读。注入对象关闭后不能再次打开，需重新构造；own=false 时 fd 仍由调用方关闭，在对象使用期间必须保持有效。模拟成功不表示真实硬件已验收。
+
+**关闭不会取消传输**：两个类的 `close()` 都要等当前持锁的读写结束。如果对端一直不回包又没有超时，关闭也可能一直等待。上例给每次 socket 收发设置 2 秒超时，这不是整笔事务的总时限。收尾时先停止发起新请求，让模拟端补齐响应或在**对端**执行 `shutdown(fds[1], SHUT_RDWR)`，等待工作线程退出后再关闭总线、释放借用的 fd。不要在其他线程直接关闭总线仍在使用的 fd，也不要让对象在调用期间析构。
 
 ## 常见错误用法与规避
 
 1. **忘记检查 Result**：不要在 Err 状态访问 value()，用 isOk() 或 valueOr()。
 2. **7 位地址写成 8 位**：构造函数要 7 位从机地址（0x03~0x77），不要传含 R/W 位的 8 位值。
-3. **16 位寄存器字节序**：本模块固定大端发送地址，小端器件请用 writeRaw/readRaw 自行组织。
+3. **16 位寄存器字节序**：默认大端；小端地址用 writeRegister16LE/readRegister16LE，不能用两次裸操作代替组合读。
 4. **SPI 模式不匹配**：mode 0~3 必须与从设备 datasheet 一致，否则数据全错。

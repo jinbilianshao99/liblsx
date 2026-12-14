@@ -9,10 +9,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -40,11 +43,13 @@ struct FdPair
         a = fds[0]; b = fds[1];
         const timeval timeout{2, 0};
         if (::setsockopt(a, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-            ::setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
+            ::setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+            ::setsockopt(a, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
+            ::setsockopt(b, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)))
         {
             ::close(a);
             ::close(b);
-            throw std::runtime_error("cannot set mock bus receive timeout");
+            throw std::runtime_error("cannot set mock bus timeout");
         }
         if (with_echo)
         {
@@ -55,7 +60,7 @@ struct FdPair
                     ssize_t n = ::recv(b, buf, sizeof(buf), MSG_DONTWAIT);
                     if (n > 0)
                     {
-                        ::send(b, buf, static_cast<std::size_t>(n), 0);  // 原样回显
+                        ::send(b, buf, static_cast<std::size_t>(n), MSG_NOSIGNAL);  // 原样回显
                     }
                     else if (n == 0) break;
                     else std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -165,6 +170,32 @@ LSX_TEST(I2cBus, ReadRegister16AndBlockWireOrder) {
     p.expectRequest({0xF0});
 }
 
+LSX_TEST(I2cBus, LittleEndianRegisterAddress) {
+    FdPair p(false);
+    I2cBus bus(p.a, 0x50);
+    LSX_EXPECT_TRUE(bus.writeRegister16LE(0x1234, 0xCD).isOk());
+    p.expectRequest({0x34, 0x12, 0xCD});
+    p.reply({0x5A});
+    const auto result = bus.readRegister16LE(0x1234);
+    LSX_EXPECT_TRUE(result.isOk() && result.value() == 0x5A);
+    p.expectRequest({0x34, 0x12});
+    bus.close();
+    LSX_EXPECT_TRUE(bus.readRegister16LE(1).isErr() && bus.writeRegister16LE(1, 2).isErr());
+}
+
+LSX_TEST(I2cBus, CloseWaitsForOutstandingReply) {
+    FdPair p(false);
+    I2cBus bus(p.a, 0x50);
+    auto read = std::async(std::launch::async, [&] { return bus.readRegister8(0x22); });
+    p.expectRequest({0x22}); // request issued; reading with bounded timeout while holding the lock
+    auto close = std::async(std::launch::async, [&] { bus.close(); });
+    LSX_EXPECT_TRUE(close.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    p.reply({0xAB});
+    const auto result = read.get();
+    close.get();
+    LSX_EXPECT_TRUE(result.isOk() && result.value() == 0xAB && !bus.isOpen());
+}
+
 LSX_TEST(I2cBus, BlockLengthValidation) {
     FdPair p(true);
     I2cBus bus(p.a, 0x50, false);
@@ -243,6 +274,47 @@ LSX_TEST(SpiBus, ConfigInjectPath) {
     LSX_EXPECT_EQ(bus.mode(), 3);
     LSX_EXPECT_EQ(bus.bitsPerWord(), 8);
     LSX_EXPECT_EQ(bus.speedHz(), 1000000);
+}
+
+LSX_TEST(SpiBus, ClosedSocketAndPipeReportErrors) {
+    struct sigaction before{}, after{};
+    sigset_t original, current;
+    LSX_EXPECT_EQ(::sigaction(SIGPIPE, nullptr, &before), 0);
+    LSX_EXPECT_EQ(::pthread_sigmask(SIG_BLOCK, nullptr, &original), 0);
+    FdPair pair(false);
+    LSX_EXPECT_EQ(::shutdown(pair.b, SHUT_RD), 0);
+    const auto socketResult = I2cBus(pair.a, 0x50).readRegister8(0x12);
+    const auto code = "errno=" + std::to_string(EPIPE) + ")";
+    LSX_EXPECT_TRUE(socketResult.isErr() && socketResult.error().find(code) != std::string::npos);
+
+    int fds[2];
+    LSX_EXPECT_EQ(::pipe(fds), 0);
+    SpiBus writer(fds[1], true);
+    const auto first = writer.write({0xCD});
+    std::uint8_t byte{};
+    const auto n = first.isOk() ? ::read(fds[0], &byte, 1) : -1;
+    ::close(fds[0]);
+    LSX_EXPECT_TRUE(first.isOk() && n == 1 && byte == 0xCD);
+    const auto pipeResult = writer.transfer({1, 2});
+    LSX_EXPECT_TRUE(pipeResult.isErr() && pipeResult.error().find(code) != std::string::npos);
+    LSX_EXPECT_EQ(::sigaction(SIGPIPE, nullptr, &after), 0);
+    LSX_EXPECT_EQ(::pthread_sigmask(SIG_BLOCK, nullptr, &current), 0);
+    LSX_EXPECT_TRUE(before.sa_handler == after.sa_handler);
+    LSX_EXPECT_EQ(::sigismember(&original, SIGPIPE), ::sigismember(&current, SIGPIPE));
+}
+
+LSX_TEST(SpiBus, ExactSpeedAndLegacySaturation) {
+    FdPair p(false);
+    SpiBus bus(p.a);
+    const auto limit = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    for (const std::uint32_t hz : {1u, limit, limit + 1u, UINT32_MAX}) {
+        LSX_EXPECT_TRUE(bus.setSpeedHz(hz).isOk());
+        const auto exact = bus.speedHzExact();
+        LSX_EXPECT_TRUE(exact.isOk() && exact.value() == hz);
+        LSX_EXPECT_EQ(bus.speedHz(), static_cast<int>(std::min(hz, limit)));
+    }
+    bus.close();
+    LSX_EXPECT_TRUE(bus.speedHzExact().isErr() && bus.speedHz() == -1);
 }
 
 LSX_TEST(SpiBus, TransferInjectEcho) {

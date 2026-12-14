@@ -28,7 +28,7 @@ tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 
 
 ### 使用自定义目标
 
-    make run_tests                 # 等价于运行 lsx_tests
+    make run_tests                 # 运行 lsx_test 标签下的测试，不含 LAN 主动发包项
 
 ### 交叉编译平台说明
 
@@ -46,7 +46,7 @@ cmake --build build/ws --target lsx_tests -j 2
 (cd build/ws && ctest --output-on-failure -R '^lsx_websocket_tests$')
 ```
 
-`lsx_websocket_tests` 是 CTest 条目，直接执行 `lsx_tests test_websocket.cpp` 也可运行这组用例。专项仅在本机回环接口使用临时端口，不访问外网。全量套件另含广播、组播、Unix 域套接字等用例，需要相应网络与系统权限。
+`lsx_websocket_tests` 是 CTest 条目，直接执行 `lsx_tests test_websocket.cpp` 也可运行这组用例。专项仅在本机回环接口使用临时端口，不访问外网。全量套件另含 Unix 域套接字等需要系统权限的用例。广播、组播只标为 `lan`，且默认跳过；获准在隔离网络发包后，可在构建目录执行 `LSX_ENABLE_LAN_TESTS=1 ctest --output-on-failure -L '^lan$'`。详见[传输验证清单](../docs/coverage/transport.md)。
 
 ## 输出格式
 

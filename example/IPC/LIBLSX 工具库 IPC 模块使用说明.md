@@ -128,7 +128,8 @@ server.setReceiveTimeout(100);   // 100ms
 ```
 
 * timeout <= 0：永久阻塞（默认）
-* `acceptClient()` 超时返回 false；`receive()` 超时或收到 EOF 都返回 **0**。`isListening()`、`hasClient()`、`isConnected()` 仅反映本地对象是否持有相应资源，不能判断对端是否存活。重新连接前请显式 `close()`，服务端切换客户端前使用 `closeClient()`。
+* 同一监听器每次只允许一个线程等待新连接。并发调用 `acceptClient()` 时，排队和等待连接共用调用开始时的超时预算；到期返回 false。之后再修改超时不会改变已经开始等待的调用。需要立即停止监听时请调用 `close()`，再等待工作线程退出。
+* `receive()` 超时或收到 EOF 都返回 **0**。`isListening()`、`hasClient()`、`isConnected()` 仅反映本地对象是否持有相应资源，不能判断对端是否存活。重新连接前请显式 `close()`，服务端切换客户端前使用 `closeClient()`。
 * `setReceiveTimeout(ms)` 也用于后续接入和发送。发送时，排队和分段进度共用一份预算。接收超时针对单次系统读取，不保证在读锁队列中等待的总时长。
 * `send()` 返回 false 不代表发送了 0 字节。用 `sendWithProgress()` 查看 `bytes` 和 `error`（0 表示全部提交，ETIMEDOUT 表示超时），没有确认或恢复机制时不要整段重发。提交到内核不等于对端已经处理。
 
@@ -145,6 +146,8 @@ case ReceiveStatus::PeerWriteClosed: /* 停止读取；本端仍可能需要回�
 case ReceiveStatus::Error:           /* 检查 r.error */ break;
 }
 ```
+
+如果应用要派生子进程，建议先 `fork()` 再创建监听器。即使子进程暂时持有继承的描述符，父进程调用 `close()` 也会主动通知自己的等待线程。不要在子进程继续使用或析构继承的服务端对象，以免干扰父进程的监听路径和连接；应尽快 `exec()` 或 `_exit()`。
 
 本端主动关闭也会唤醒读取；此时应结束循环并等待工作线程退出，不能仅凭唤醒结果推断远端状态。
 

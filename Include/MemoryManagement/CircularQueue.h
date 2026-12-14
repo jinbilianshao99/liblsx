@@ -12,7 +12,7 @@
  * @version 1.0
  *
  * ### 核心功能
- * - **模板类**: 可存储任意类型 T 的元素。
+ * - **模板类**: 入队时复制元素，队列仅在槽位占用时保有对象。
  * - **固定可用容量**: 在构造时指定队列的最大可用元素数量。
  * - **循环队列**: 利用底层线性缓冲区模拟循环队列的行为，高效利用内存。
  * - **非阻塞操作**: 提供 `Enqueue`/`Put` 和 `Dequeue`/`Get` 方法，在队列满或空时立即返回。
@@ -99,9 +99,10 @@
  * - **固定可用容量**: 队列创建后，其可用容量是固定的。底层 vector 的实际大小是可用容量加一，用于区分满和空的状态。
  * - **非阻塞**: `Enqueue`/`Put` 和 `Dequeue`/`Get` 方法是非阻塞的。在队列满或空时会立即返回，而不是等待。如果需要阻塞行为，可以考虑在此基础上使用条件变量或使用专门的阻塞队列实现。
  * - **线程安全**: 所有公共方法都通过互斥锁保护，支持多线程访问。
- * - **数据复制/移动**: `Enqueue`/`Put` 涉及元素的复制或移动（取决于 T 的类型）。`Dequeue`/`Get` 返回元素的拷贝或移动后的值。`Peek` 返回 std::optional<T>。
- * - **异常处理**: 构造函数可能因容量为 0 抛出 `std::invalid_argument`，或因内存分配失败抛出 `std::bad_alloc`。`Peek` 在队列为空时返回 std::nullopt（v0.6.1 起不再抛异常，与 Dequeue 语义一致）。其他非阻塞操作在失败时返回 false 或 std::nullopt。
- * - **拷贝/移动**: 类禁用了拷贝构造和赋值，因为直接拷贝一个包含线程同步原语（mutex）和状态（head, tail, size）的队列通常是不安全或没有意义的。如果需要传递队列对象，应考虑使用智能指针（如 `std::shared_ptr`）。移动语义已默认启用。
+ * - **数据复制/移动**: `Enqueue`/`Put` 复制元素。`Dequeue`/`Get` 返回元素的拷贝或移动后的值。`Peek` 返回 std::optional<T>。
+ * - **异常处理**: 容量为 0 抛出 std::invalid_argument。满时入队返回 false，空时取出/查看返回 std::nullopt。
+ *   内存分配和元素构造异常向上传递；支持复制时，返回值构造失败不会移除队首。元素构造期间不得重入同一队列。
+ * - **拷贝/移动**: 队列自身含有互斥锁，不能拷贝或移动。
  * - **底层实现细节**: 底层 vector 的大小比可用容量大 1 是循环队列的标准实现技巧，用于区分队列满和空的状态。
  */
 
@@ -114,7 +115,10 @@
 #include "LockManager/LockGuard.h"
 #include <vector> // For std::vector
 #include <optional>
-#include <limits> // For std::optional (C++17)
+#include <limits>
+#include <exception>
+#include <memory>
+#include <type_traits>
 #include <stdexcept> // For exceptions (std::invalid_argument, std::out_of_range)
 #include <algorithm> // For std::min (not directly used in provided code, but common)
 #include <mutex>    // For thread safety (std::mutex, std::lock_guard)
@@ -135,7 +139,7 @@ namespace LSX_LIB {
 
         /**
          * @brief 循环队列类 (模板)。
-         * 实现一个线程安全的、固定可用容量的循环队列，可存储任意类型 T 的元素。
+         * 实现一个线程安全的、固定可用容量的循环队列，入队时复制元素，队列仅在槽位占用时保有对象。
          * 提供非阻塞的放入和取出操作。
          * @tparam T 队列中存储的元素类型。
          */
@@ -150,7 +154,12 @@ namespace LSX_LIB {
              * @brief 存储队列数据的底层 vector。
              * 实际大小为 capacity_，等于可用容量加一。
              */
-            std::vector<T> data_vector_;
+            // 普通数值仍使用预分配的槽位。带析构的对象用独立节点，
+            // 以便在锁内只移交所有权、锁外析构（即使 T 只能复制）。
+            static constexpr bool inline_slot = std::is_trivially_destructible_v<T> &&
+                                                std::is_copy_constructible_v<T>;
+            using Slot = std::conditional_t<inline_slot, std::optional<T>, std::unique_ptr<T>>;
+            std::vector<Slot> data_vector_;
             /**
              * @brief 底层 vector 的实际大小。
              * 等于可用容量加一，用于区分队列满和空的状态。
@@ -229,24 +238,26 @@ namespace LSX_LIB {
             // --- Management Functions ---
             /**
              * @brief 清空队列。
-             * 重置队列的头部、尾部和当前大小，但不擦除底层数据。
-             * 使队列回到初始的空状态。
+             * 在锁内移除所有元素，锁外释放资源；不保证擦除底层字节。
+             * 若临时指针数组分配失败，队列不变。
              */
             void Clear() {
-                std::lock_guard<std::mutex> lock(mutex_); // Thread safe clear
-                head_ = 0;
-                tail_ = 0;
-                current_size_ = 0;
-                // Data is not erased from vector, just logically reset pointers
-                // std::cout << "CircularQueue: Cleared." << std::endl; // Use logging
-                // cv_write_.notify_all(); // Notify potential waiting writers (if blocking was enabled)
-                // cv_read_.notify_all(); // Notify potential waiting readers (if blocking was enabled)
+                std::vector<std::unique_ptr<T>> retired;
+                std::lock_guard<std::mutex> lock(mutex_);
+                if constexpr (!inline_slot) retired.reserve(current_size_);
+                while (current_size_ != 0) {
+                    auto& slot = data_vector_[head_];
+                    if constexpr (inline_slot) slot.reset();
+                    else retired.push_back(std::move(slot));
+                    head_ = (head_ + 1) % capacity_;
+                    --current_size_;
+                }
             }
 
             // --- Data Access Functions (Non-blocking) ---
             /**
              * @brief 将一个元素添加到队列尾部 (非阻塞)。
-             * 将指定元素复制或移动到队列尾部的下一个可用位置。
+             * 将指定元素复制到队列尾部的下一个可用位置。
              * 如果队列已满，立即返回 false。
              *
              * @param value 要放入的元素。
@@ -255,12 +266,21 @@ namespace LSX_LIB {
             // Add an element to the back (Enqueue / Put)
             // Returns true on success, false if full
             bool Enqueue(const T& value) {
-                std::lock_guard<std::mutex> lock(mutex_); // Thread safe enqueue
-                if (IsFullUnlocked()) {  // 已持锁，走不加锁内部检查（原实现重复加锁导致死锁）
-                    // std::cout << "CircularQueue: Queue is full, cannot enqueue." << std::endl; // Use logging
-                    return false;
+                std::unique_ptr<T> candidate;
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (IsFullUnlocked()) return false;
+                if constexpr (inline_slot) {
+                    data_vector_[tail_].emplace(value);
+                } else {
+                    if constexpr (std::is_copy_constructible_v<T>) {
+                        candidate = std::make_unique<T>(value);
+                    } else {
+                        // 兼容原先可默认构造、可复制赋值但没有复制构造的元素。
+                        candidate = std::make_unique<T>();
+                        *candidate = value;
+                    }
+                    data_vector_[tail_] = std::move(candidate);
                 }
-                data_vector_[tail_] = value; // Copy assignment
                 tail_ = (tail_ + 1) % capacity_;
                 current_size_++;
                 // std::cout << "CircularQueue: Enqueued value." << std::endl; // Use logging
@@ -288,17 +308,25 @@ namespace LSX_LIB {
              */
             // Remove and return the element from the front (Dequeue / Get)
             std::optional<T> Dequeue() {
-                std::lock_guard<std::mutex> lock(mutex_); // Thread safe dequeue
-                if (IsEmptyUnlocked()) {  // 已持锁，走不加锁内部检查
-                    // std::cout << "CircularQueue: Queue is empty, cannot dequeue." << std::endl; // Use logging
-                    return std::nullopt; // Use std::optional
-                }
-                T value = std::move(data_vector_[head_]); // Use move to potentially improve performance
-                head_ = (head_ + 1) % capacity_;
-                current_size_--;
-                // std::cout << "CircularQueue: Dequeued value." << std::endl; // Use logging
-                // cv_write_.notify_one(); // Notify potential waiting writers (if blocking was enabled)
-                return value;
+                std::unique_ptr<T> retired; // 在 lock 析构之后才释放原节点。
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (IsEmptyUnlocked()) return std::nullopt;
+
+                // C++17 直接构造返回对象。仅在构造成功后提交，防止复制抛错丢队首。
+                struct CommitOnSuccess {
+                    CircularQueue& queue;
+                    std::unique_ptr<T>& old;
+                    int exceptions = std::uncaught_exceptions();
+                    ~CommitOnSuccess() {
+                        if (std::uncaught_exceptions() != exceptions) return;
+                        auto& slot = queue.data_vector_[queue.head_];
+                        if constexpr (inline_slot) slot.reset();
+                        else old = std::move(slot);
+                        queue.head_ = (queue.head_ + 1) % queue.capacity_;
+                        --queue.current_size_;
+                    }
+                } commit{*this, retired};
+                return std::optional<T>(std::in_place, std::move_if_noexcept(*data_vector_[head_]));
             }
 
             /**
@@ -327,7 +355,7 @@ namespace LSX_LIB {
                 // Peek 是"查看不移除"：必须拷贝而非 move。
                 // 旧实现用 std::move 会掏空队首元素（std::string/vector 内容被搬走），
                 // 而 head_/current_size_ 不变，队首变成被破坏的对象留在队列里。
-                return std::optional<T>(data_vector_[head_]);
+                return std::optional<T>(std::in_place, std::as_const(*data_vector_[head_]));
             }
 
 

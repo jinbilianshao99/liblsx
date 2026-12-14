@@ -1,4 +1,5 @@
 #include "UdpMulticast.h"
+#include "EndpointText.h"
 #include "UdpRead.h"
 #include <cstring>
 #include <limits>
@@ -18,22 +19,8 @@ namespace LSX_LIB::DataTransfer
         std::memset(&groupAddr, 0, sizeof(groupAddr));
         groupAddr.sin_family = AF_INET;
         groupAddr.sin_port = htons(port);
-        // 使用 inet_pton
-#ifdef _WIN32
-    if (inet_pton(AF_INET, mcastIp.c_str(), &(groupAddr.sin_addr)) != 1) {
-        addr_valid_ = false;
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-        std::cerr << "[LIBLSX] UdpMulticast::UdpMulticast: inet_pton failed for address " << mcastIp << ". Error: " << WSAGetLastError() << std::endl;
-    }
-#else
-        if (inet_pton(AF_INET, mcastIp.c_str(), &(groupAddr.sin_addr)) != 1)
-        {
-            addr_valid_ = false;
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] UdpMulticast::UdpMulticast: inet_pton failed for address " << mcastIp << ". Error: " <<
-                strerror(errno) << std::endl;
-        }
-#endif
+        addr_valid_ = port != 0 && detail::validEndpointText(mcastIp) &&
+                      inet_pton(AF_INET, mcastIp.c_str(), &groupAddr.sin_addr) == 1;
     }
 
     bool UdpMulticast::create()
@@ -45,7 +32,7 @@ namespace LSX_LIB::DataTransfer
         if (!addr_valid_)
         {
             std::lock_guard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] UdpMulticast::create: invalid multicast address (inet_pton failed in ctor)" << std::endl;
+            std::cerr << "[LIBLSX] UdpMulticast::create: invalid destination IPv4 address or port (expected 1-65535)" << std::endl;
             return false;
         } // 锁定互斥锁
 

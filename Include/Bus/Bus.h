@@ -9,7 +9,8 @@
  *  - RAII 管理 fd，析构自动关闭
  *  - 打开、配置和收发返回 Result；系统调用出错时包含 errno
  *  - **可注入 fd**：构造时可传入已打开的 fd（测试用），也可 open() 打开设备，
- *    使 CI 无需真实硬件即可用 socketpair/pipe 验证逻辑
+ *    使 CI 无需真实硬件即可用 socketpair/pipe 验证逻辑。对端不再接收时写失败返回 Err，
+ *    不更改进程的 SIGPIPE 处理器。借用 fd 须保持有效直到操作和 close 全部结束。
  *  - 线程安全（每次 ioctl 加互斥锁）
  *
  * @author 连思鑫（jinbilianshao）
@@ -54,7 +55,7 @@ using OpResult = Result::Result<void, std::string>;
  * @brief Linux I2C 从设备封装（/dev/i2c-N）
  *
  * 采用 I2C_RDWR 复合消息实现"写寄存器地址 + 读/写数据"的标准时序，
- * 支持 8 位与 16 位寄存器地址（大端序，符合绝大多数传感器约定）。
+ * 支持 8 位与 16 位寄存器地址（默认大端，LE 后缀表示小端地址）。
  */
 class I2cBus
 {
@@ -75,6 +76,7 @@ public:
 
     /// 打开设备。注入 fd 不可重开，close 后请重新构造。
     OpResult open();
+    /// 等待在途操作结束，不中断阻塞 I/O。模拟端须设超时或可控地结束应答。
     void close();
     bool isOpen() const { std::lock_guard<std::mutex> lock(mtx_); return fd_ >= 0 && validAddress(); }
 
@@ -86,6 +88,10 @@ public:
     /// 16 位寄存器地址（大端）
     OpResult writeRegister16(std::uint16_t reg, std::uint8_t value);
     Result::Result<std::uint8_t> readRegister16(std::uint16_t reg);
+
+    /// 16 位寄存器地址（小端）；读仍以一次 I2C_RDWR 提交写地址和读数据。
+    OpResult writeRegister16LE(std::uint16_t reg, std::uint8_t value);
+    Result::Result<std::uint8_t> readRegister16LE(std::uint16_t reg);
 
     /// 连续读（8 位寄存器地址起，读 len 字节）
     Result::Result<std::vector<std::uint8_t>> readBlock(std::uint8_t reg, std::size_t len);
@@ -136,6 +142,7 @@ public:
     SpiBus& operator=(const SpiBus&) = delete;
 
     OpResult open();
+    /// 等待在途操作结束，不中断阻塞 I/O。模拟端须设超时或可控地结束应答。
     void close();
     bool isOpen() const { std::lock_guard<std::mutex> lock(mtx_); return fd_ >= 0; }
 
@@ -151,7 +158,10 @@ public:
     /// 获取以上配置的当前值（-1 表示读取失败）
     int mode() const;
     int bitsPerWord() const;
+    /// 兼容接口：失败返回 -1，超过 INT_MAX 时饱和为 INT_MAX。
     int speedHz() const;
+    /// 获取完整的 32 位速率配置（Hz），不是实测时钟。
+    Result::Result<std::uint32_t> speedHzExact() const;
 
     /// 全双工传输：发送 tx，返回等长的接收数据（tx 不可为空；speed_hz 为 0 时跟随设备默认值）
     Result::Result<std::vector<std::uint8_t>> transfer(

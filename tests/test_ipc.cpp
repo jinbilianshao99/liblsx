@@ -4,6 +4,9 @@
  */
 #include "test_framework.h"
 #include "IPC/IpcSocket.h"
+#include "../src/IPC/ListenerWait.h"
+
+#include <poll.h>
 
 #include <cerrno>
 #include <chrono>
@@ -125,7 +128,11 @@ LSX_TEST(IpcSocket, LargePayloadRoundtrip) {
 }
 
 LSX_TEST(IpcSocket, ConnectToNonexistentServerFails) {
-    IPC::IpcClient client(sock_path("ghost"));
+    requireLocalSockets();
+    const auto path = sock_path("ghost");
+    struct stat state{};
+    LSX_EXPECT_TRUE(::lstat(path.c_str(), &state) == -1 && errno == ENOENT);
+    IPC::IpcClient client(path);
     LSX_EXPECT_TRUE(!client.create() && !client.isConnected());
 }
 
@@ -142,6 +149,7 @@ LSX_TEST(IpcSocket, ReceiveTimeoutReturnsZero) {
 }
 
 LSX_TEST(IpcSocket, FailedCreateAndClosePreserveExistingFile) {
+    requireLocalSockets();
     char path[] = "/tmp/lsx_ipc_file_XXXXXX";
     const int fd = ::mkstemp(path);
     LSX_EXPECT_TRUE(fd >= 0);
@@ -191,7 +199,7 @@ LSX_TEST(IpcSocket, ClientDetectsServerClose) {
         connectLocal(server, client);
     }
     std::uint8_t buf[16];
-    LSX_EXPECT_TRUE(client.receive(buf, sizeof(buf)) <= 0);
+    LSX_EXPECT_EQ(client.receiveWithStatus(buf, sizeof(buf)).status, IPC::ReceiveStatus::PeerWriteClosed);
 }
 
 LSX_TEST(IpcSocket, SequentialClientsOnSameServer) {
@@ -211,6 +219,90 @@ LSX_TEST(IpcSocket, SendBeforeClientAcceptedFails) {
     listenLocal(server);
     LSX_EXPECT_TRUE(!server.send(reinterpret_cast<const std::uint8_t*>("x"), 1));
     LSX_EXPECT_EQ(server.receive(nullptr, 0), -1);
+}
+
+// These two primitive tests are independent of AF_UNIX permissions.
+LSX_TEST(IpcSocket, WakePipeSignalsWithAnotherWriterOpen) {
+    int wake[2]{-1, -1};
+    LSX_EXPECT_TRUE(IPC::detail::openWakePipe(wake));
+    const int flags = ::fcntl(wake[1], F_GETFL);
+    const int duplicate = ::dup(wake[1]);
+    IPC::detail::interruptListener(wake[1]);
+    IPC::detail::interruptListener(wake[1]);
+    pollfd signal{wake[0], POLLIN, 0};
+    const int ready = ::poll(&signal, 1, 0);
+    if (duplicate >= 0) ::close(duplicate);
+    ::close(wake[0]);
+    LSX_EXPECT_TRUE(duplicate >= 0 && flags >= 0 && (flags & O_NONBLOCK));
+    LSX_EXPECT_EQ(wake[1], -1);
+    LSX_EXPECT_TRUE(ready == 1 && (signal.revents & POLLIN) && !(signal.revents & POLLHUP));
+}
+
+LSX_TEST(IpcSocket, AcceptDeadlineIncludesQueue) {
+    using Clock = std::chrono::steady_clock;
+    std::timed_mutex queue;
+    std::unique_lock<std::timed_mutex> first(queue);
+    auto waiter = std::async(std::launch::async, [&] {
+        IPC::detail::AcceptDeadline limit(Clock::now(), 80);
+        std::unique_lock<std::timed_mutex> next(queue, std::defer_lock);
+        return !limit.acquire(next) && limit.remainingMs() == 0;
+    });
+    const auto status = waiter.wait_for(1s);
+    first.unlock();
+    LSX_EXPECT_TRUE(waiter.get());
+    LSX_EXPECT_EQ(status, std::future_status::ready);
+    LSX_EXPECT_EQ(IPC::detail::AcceptDeadline(Clock::now(), 0).remainingMs(), -1);
+}
+
+LSX_TEST(IpcSocket, QueuedAcceptRespectsOwnTimeout) {
+    IPC::IpcServer server(sock_path("queue"));
+    listenLocal(server);
+    auto first = std::async(std::launch::async, [&] { return server.acceptClient(); });
+    const auto pending = first.wait_for(50ms);
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(100));
+    const auto start = std::chrono::steady_clock::now();
+    const bool accepted = server.acceptClient();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto stillWaiting = first.wait_for(0ms);
+    server.close();
+    LSX_EXPECT_TRUE(!first.get() && !accepted);
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_EQ(stillWaiting, std::future_status::timeout);
+    LSX_EXPECT_TRUE(elapsed >= 70ms && elapsed < 1s);
+}
+
+LSX_TEST(IpcSocket, CloseInterruptsAcceptWhileChildHasListener) {
+    const auto path = sock_path("fork");
+    IPC::IpcServer server(path);
+    listenLocal(server);
+    int gate[2];
+    LSX_EXPECT_EQ(::pipe(gate), 0);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        // Hold inherited descriptors only. Wait for the parent to finish closing;
+        // the child must not call inherited methods or destruct the server.
+        ::close(gate[1]);
+        pollfd release{gate[0], POLLIN, 0};
+        const int result = ::poll(&release, 1, 4000);
+        ::_exit(result == 1 && (release.revents & POLLHUP) ? 0 : 1);
+    }
+    ::close(gate[0]);
+    if (child < 0) ::close(gate[1]);
+    LSX_EXPECT_TRUE(child > 0);
+    auto waiting = std::async(std::launch::async, [&] { return server.acceptClient(); });
+    const auto pending = waiting.wait_for(50ms);
+    server.close();
+    const auto stopped = waiting.wait_for(1s);
+    ::close(gate[1]);
+    int status = 0;
+    LSX_EXPECT_EQ(::waitpid(child, &status, 0), child);
+    LSX_EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    LSX_EXPECT_TRUE(!waiting.get());
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_EQ(stopped, std::future_status::ready);
+    listenLocal(server);
+    IPC::IpcClient client(path);
+    roundtrip(server, client, "after fork");
 }
 
 LSX_TEST(IpcSocket, CloseInterruptsAcceptAndAllowsReuse) {

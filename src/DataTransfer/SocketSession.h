@@ -25,7 +25,7 @@ inline constexpr SocketHandle invalidHandle = -1;
 struct SocketSession {
     SocketHandle handle = invalidHandle;
     std::atomic_bool cancelled{false};
-    std::mutex reading;
+    std::timed_mutex reading;
     std::timed_mutex writing;
     int sendTimeoutMs = 0; // TCP only; protected by writing once published.
 

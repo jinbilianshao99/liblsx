@@ -144,10 +144,12 @@ static void demo_condition()
 
     // 消费者：等待 ready 为真
     std::thread consumer([&]() {
-        std::unique_lock<std::mutex> lock(m);
-        // 不带谓词的重载须写成 while (!ready) cv.wait(lock)，不能用 if。
-        cv.wait(lock, [&] { return ready; });
-        received = value;
+        {
+            std::unique_lock<std::mutex> lock(m);
+            // 不带谓词的重载须写成 while (!ready) cv.wait(lock)，不能用 if。
+            cv.wait(lock, [&] { return ready; });
+            received = value;
+        } // wait 返回时仍持锁，先取出数据，释放锁后再输出。
         std::cout << "  [consumer] 收到 value = " << received << "\n";
     });
 

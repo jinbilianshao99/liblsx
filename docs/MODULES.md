@@ -1,4 +1,4 @@
-# LIBLSX v0.8.4 功能模块使用手册 / Module guide
+# LIBLSX v0.8.5 功能模块使用手册 / Module guide
 
 ## 先分清你要做哪件事
 

@@ -20,7 +20,14 @@ inline UdpReceive readDatagram(const std::shared_ptr<SocketSession>& session,
     peer = {};
     if (!session || !buffer || capacity == 0 || capacity > INT_MAX) return {};
     const auto deadline = steady_clock::now() + milliseconds(timeoutMs > 0 ? timeoutMs : 0);
-    std::lock_guard<std::mutex> read(session->reading);
+    // A queued receiver shares one deadline between reader admission and I/O.
+    // A previous call may have captured a much longer (or unlimited) timeout.
+    std::unique_lock<std::timed_mutex> read(session->reading, std::defer_lock);
+    if (timeoutMs <= 0) {
+        read.lock();
+    } else if (!read.try_lock_until(deadline)) {
+        return session->cancelled.load() ? UdpReceive{} : UdpReceive{UdpStatus::Timeout};
+    }
     while (!session->cancelled.load()) {
         int slice = 50;
         if (timeoutMs > 0) {

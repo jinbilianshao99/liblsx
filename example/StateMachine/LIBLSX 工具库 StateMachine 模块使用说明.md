@@ -26,7 +26,7 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
 
 | 目标 | 实现方式 |
 |------|----------|
-| 泛型 | State/Event 可为枚举、字符串、整数或任意可哈希类型；Context 为业务数据引用 |
+| 泛型 | State/Event 可为枚举、字符串、整数或自定义值类型（要求见下文）；Context 为业务数据引用 |
 | 可扩展 | 转换表运行时注册（addTransition / setParent / addTimeout），无需改类 |
 | 层次状态 | 子状态未定义转换时回退到父状态（父子继承 + 子覆盖） |
 | 可观测 | 转换历史、全局观察钩子、Graphviz DOT 导出 |
@@ -75,6 +75,8 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
     fsm.addTransition(S::Paused, E::Reset, S::Fault);    // 子可覆盖特定事件
     fsm.isIn(S::Running);   // 层次查询：Paused 时也返回 true
 
+父链不限制为 32 层。查询和事件匹配都从当前状态开始，沿父链逐级向上找，优先选择最近的一层。不要用 `setParent(A, A)` 标记根节点，根节点不指定父状态即可。设置直接或间接环（如已设 A → B，又设 B → A）会在修改前抛出 `std::invalid_argument`，原有关系不变。
+
 ## 超时转换
 
 两种驱动方式，按工程选择：
@@ -88,6 +90,12 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
     fsm.tick(now_ms);        // 主循环用单调毫秒驱动；到期自动 dispatch，返回触发数
 
 进入状态即启动计时；自转换会**重新计时**（防抖语义）。给当前状态追加规则，只从最近一次 tick 起为新增项开始计时，不会推迟已有项。tick 先收集本轮所有到期事件，再逐条派发，因此前一事件已切换状态时后一事件可能在新状态处理。
+
+**遇到回调异常怎么办？** 例如 A、B 两个超时都在 10 ms 到期，派发 A 时抛出异常，`tick(10)` 立即停止并向外抛出：
+
+- A 已尝试过，可能产生了副作用，状态机不会自动重试它。若仍在原来的计时世代，未尝试的 B 会留到下次 `tick` 优先派发。捕获异常、处理业务错误后，继续按单调时间调用 `tick` 即可。
+- 若已提交转换（包括自转换），或调用过 `forceState`，新计时已经生效。此时不会把旧批次的 B 塞入新计时表，即使当前状态名与之前相同。
+- 这条恢复规则只适用于手动 `tick` 尚未尝试的事件。回调里重入派发且已经排队的事件仍按下文的重入队列异常规则处理。
 
 **② TimerWheel 适配器（真实时钟自动驱动）**
 
@@ -117,6 +125,7 @@ StateMachine<State, Event, Context> 是一个 **header-only、零第三方依赖
 - 动作回调里再次 dispatch(e)：事件入队，返回 Busy，由当前派发泵继续处理，**不递归**。
 - 所有公开方法由 recursive_mutex 保护；多线程 dispatch 串行执行（并发测试 4×100 事件全过）。
 
+- 对无匹配事件，观察者收到的结果与本次派发返回值一致。在观察者中调用 `setStrict` 会改变后续事件的匹配策略，不会改变本次结果。
 - 外层 dispatch 返回首个事件的结果，不会被重入排队的后续事件覆盖。dispatchIf 只在入队时同步检查谓词，不保存调用方的栈引用。等待期间如果发生状态切换、自转换或强制恢复，已入队的条件事件会被丢弃；如果业务条件还会单独变化，请在 guard 中检查。
 
 ## 错误处理
@@ -138,7 +147,29 @@ dispatch() 返回 TransitionResult：
 - 枚举类（推荐）：enum class S { ... }
 - 字符串：StateMachine<std::string, std::string, Ctx>
 - 整数：StateMachine<int, int, Ctx>
-- 自定义类型：需可 == 比较 + 提供 std::hash 特化
+- 自定义类型：状态和事件均使用可复制、可用 `==` 判等的值类型；状态还需要可赋值，且提供 `std::hash` 特化或将自定义哈希器类型作为第 4 个模板参数。相等的状态必须有相同哈希值。事件目前仅做相等比较，第 5 个事件哈希器参数为兼容保留。
+- 注册转换、父状态、入口/出口和超时，以及派发与读取历史都不要求键有默认构造函数。若自己默认构造独立的 `StateNode`、`Transition` 或 `HistoryEntry` 记录，未传入的键字段仍需能默认构造。
+- 无参 `toDot()` 支持枚举、可隐式转为 `std::string` 或可显式转为 `std::int64_t` 的键。若不能这样转换，或默认转换会让不同状态重名，改用 `toDotWith(状态命名函数, 事件命名函数)`。这两个函数接收键的常量引用，返回稳定的 `std::string`，不要在其中修改状态机。不同状态的名字须唯一。引号、反斜杠和换行由库转义。
+
+下面的键只有显式构造函数，无须添加虚构的“默认 ID”。这段代码可放在已包含状态机头文件的 `main()` 中：
+
+```cpp
+struct Id {
+    explicit Id(int n) : value(n) {}
+    int value;
+    bool operator==(const Id& rhs) const { return value == rhs.value; }
+};
+struct IdHash {
+    std::size_t operator()(const Id& id) const { return std::hash<int>{}(id.value); }
+};
+struct Context {} context;
+LSX_LIB::StateMachine::StateMachine<Id, Id, Context, IdHash> machine(Id(1), context);
+machine.addTransition(Id(1), Id(7), Id(2));
+machine.dispatch(Id(7));  // 当前状态变为 Id(2)
+const auto graph = machine.toDotWith(
+    [](const Id& s) { return "state" + std::to_string(s.value); },
+    [](const Id& e) { return "event" + std::to_string(e.value); });
+```
 
 ## 常见错误用法与规避
 

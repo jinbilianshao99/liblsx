@@ -4,6 +4,7 @@
  */
 #include "test_framework.h"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <utility>
@@ -225,4 +226,75 @@ LSX_TEST(Result, VoidAndReferenceMapAndSafeTemporaryAccess)
     static_assert(std::is_same_v<decltype(copy), R>);
     item.value() = 7;
     LSX_EXPECT_EQ(copy.value(), 42);
+}
+
+LSX_TEST(Result, ArraySnapshotAndExplicitBorrow)
+{
+    // 原生数组引用的编译期拒绝另见 check_result_arrays.sh。
+    using Bytes = std::array<unsigned char, 2>;
+    struct Packet { unsigned char bytes[2]{1, 2}; Bytes owned{1, 2}; };
+    using R = Result::Result<Packet>;
+    R source(std::in_place);
+    auto snapshot = [](const Packet& p) { return Bytes{p.bytes[0], p.bytes[1]}; };
+    const auto copied = source.map(snapshot);
+    const auto owned = source.map(&Packet::owned);
+    const auto temporary = R(std::in_place).map(snapshot);
+    const auto pointer = source.map([](const Packet& p) { return &p.bytes[0]; });
+    static_assert(std::is_same_v<decltype(owned), const Result::Result<Bytes>>);
+    static_assert(std::is_same_v<decltype(pointer), const Result::Result<const unsigned char*>>);
+    source.value().bytes[0] = source.value().owned[0] = 7;
+    LSX_EXPECT_TRUE(copied.value()[0] == 1 && owned.value()[0] == 1);
+    LSX_EXPECT_TRUE(temporary.value()[0] == 1 && temporary.value()[1] == 2);
+    LSX_EXPECT_TRUE(pointer.value()[0] == 7);  // source 仍在生存期内
+}
+
+LSX_TEST(Result, CopyOnlyErrorMap)
+{
+    struct CopyOnly {
+        int code;
+        int& copies;
+        CopyOnly(int code, int& copies) : code(code), copies(copies) {}
+        CopyOnly(const CopyOnly& e) : code(e.code), copies(e.copies) { ++copies; }
+        CopyOnly(CopyOnly&&) = delete;
+    };
+    using R = Result::Result<int, CopyOnly>;
+    static_assert(!std::is_move_constructible_v<CopyOnly>);
+    const R ok(std::in_place, 21);
+    const auto twice = [](int n) { return n * 2; };
+    LSX_EXPECT_EQ(ok.map(twice).value(), 42);
+    LSX_EXPECT_TRUE(ok.map([](int) {}).isOk());
+
+    int copies = 0, calls = 0;
+    const CopyOnly reason(23, copies);
+    R failed = Result::Err(reason);
+    copies = 0;
+    const auto mapped = failed.map([&](int) { ++calls; return 0L; });
+    const auto skipped = failed.map([&](int) { ++calls; });
+    LSX_EXPECT_TRUE(copies == 2 && calls == 0);
+    LSX_EXPECT_TRUE(failed.error().code == 23 && mapped.isErr() && mapped.error().code == 23);
+    LSX_EXPECT_TRUE(skipped.isErr() && skipped.error().code == 23);
+    const auto last = std::move(failed).map(twice).map([](int) {}).error();
+    LSX_EXPECT_EQ(last.code, 23);
+}
+
+LSX_TEST(Result, ErrorMapRespectsMoveExceptions)
+{
+    struct Error {
+        bool& throwOnMove;
+        explicit Error(bool& flag) : throwOnMove(flag) {}
+        Error(const Error&) = default;
+        Error(Error&& e) : throwOnMove(e.throwOnMove) {
+            if (throwOnMove) throw std::runtime_error("move refused");
+        }
+    };
+    bool refuse = false;
+    using R = Result::Result<int, Error>;
+    R failed = Result::Err(Error(refuse));
+    refuse = true;
+    LSX_EXPECT_TRUE(failed.map([](int) { return 0L; }).isErr());
+    LSX_EXPECT_TRUE(failed.map([](int) {}).isErr());
+    bool threw = false;
+    try { (void)std::move(failed).map([](int) {}); }
+    catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw && failed.isErr());
 }

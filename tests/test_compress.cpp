@@ -63,6 +63,27 @@ LSX_TEST(Compress, ZlibRoundtrip) {
     LSX_EXPECT_TRUE(back == data);
 }
 
+LSX_TEST(Compress, ZlibPresetDictionaryStatus) {
+    // Python zlib.compressobj() 同一条记录，分别不传字典和传 zdict=b"temperature=;humidity=;ok"。
+    const std::string text = "temperature=24.5;humidity=42.7;ok";
+    const std::vector<std::uint8_t> ordinary{
+        0x78,0x9c,0x2b,0x49,0xcd,0x2d,0x48,0x2d,0x4a,0x2c,0x29,0x2d,0x4a,0xb5,
+        0x35,0x32,0xd1,0x33,0xb5,0xce,0x28,0xcd,0xcd,0x4c,0xc9,0x2c,0xa9,0xb4,
+        0x35,0x31,0xd2,0x33,0xb7,0xce,0xcf,0x06,0x00,0xce,0x79,0x0b,0x7a
+    };
+    const std::vector<std::uint8_t> preset{
+        0x78,0xbb,0x83,0xdd,0x09,0xe6,0x2b,0x41,0x92,0x30,0x32,0xd1,0x33,0x45,
+        0x48,0x9a,0x18,0xe9,0x99,0x03,0x15,0x00,0x00,0xce,0x79,0x0b,0x7a
+    };
+    const auto plain = decode(Format::Zlib, ordinary);
+    LSX_EXPECT_TRUE(plain.ok());
+    LSX_EXPECT_EQ(std::string(plain.data.begin(), plain.data.end()), text);
+    const auto unsupported = decode(Format::Zlib, preset);
+    LSX_EXPECT_EQ(unsupported.status, Status::UnsupportedDictionary);
+    LSX_EXPECT_TRUE(unsupported.data.empty());
+    LSX_EXPECT_TRUE(zlibDecompress(preset).empty()); // 旧接口仍返回空向量。
+}
+
 LSX_TEST(Compress, ZlibRejectsCorrupted) {
     auto c = zlibCompress(textData(100));
     LSX_EXPECT_TRUE(!c.empty());
@@ -210,4 +231,21 @@ LSX_TEST(Compress, RleCallerBuffers) {
     LSX_EXPECT_EQ(rleDecodeTo(packed, sizeof(packed), plain, 4).status, Status::BufferTooSmall);
     LSX_EXPECT_EQ(rleEncodeTo(input, sizeof(input), packed, 3).status, Status::BufferTooSmall);
     LSX_EXPECT_TRUE(rleEncodeTo(nullptr, 0, nullptr, 0).ok());
+}
+
+LSX_TEST(Compress, RleCallerBufferPlainLimit) {
+    // 两种长度的输出区都足够，失败不能是空间不足。解码时复用原文区以降低内存占用。
+    std::vector<std::uint8_t> plain(MaxPlainSize + 1, 0x5a);
+    std::vector<std::uint8_t> packed(2 * ((plain.size() + 254) / 255));
+    const auto over = rleEncodeTo(plain.data(), plain.size(), packed.data(), packed.size());
+    LSX_EXPECT_EQ(over.status, Status::LimitExceeded);
+    LSX_EXPECT_EQ(over.written, 0u);
+    LSX_EXPECT_TRUE(std::all_of(packed.begin(), packed.end(), [](auto v) { return v == 0; }));
+    const auto exact = rleEncodeTo(plain.data(), MaxPlainSize, packed.data(), packed.size());
+    LSX_EXPECT_TRUE(exact.ok());
+    std::fill(plain.begin(), plain.end(), 0);
+    const auto back = rleDecodeTo(packed.data(), exact.written, plain.data(), MaxPlainSize);
+    LSX_EXPECT_TRUE(back.ok() && back.written == MaxPlainSize);
+    LSX_EXPECT_TRUE(std::all_of(plain.begin(), plain.end() - 1, [](auto v) { return v == 0x5a; }));
+    LSX_EXPECT_EQ(plain.back(), 0u);
 }

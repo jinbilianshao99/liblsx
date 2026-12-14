@@ -133,7 +133,8 @@ namespace LSX_LIB
             /**
              * @brief 绑定要在此线程中执行的任务。
              * 将一个可调用对象及其参数绑定到 ThreadWrapper 内部，作为线程启动后要执行的任务。
-             * 只能在线程未运行时调用。
+             * 只能在线程未运行时调用。在旧任务已 STOPPED、外部 stop/restart 仍等待旧线程退出时，
+             * 新绑定不会被旧线程的清理覆盖。
              *
              * @tparam F 可调用对象类型。
              * @tparam Args 可调用对象的参数类型。
@@ -164,7 +165,7 @@ namespace LSX_LIB
             /**
              * @brief 请求停止线程并等待其退出 (join)。
              * 设置停止标志，通知线程退出其任务循环，然后等待线程完成执行并 join。
-             * 工作线程自身调用时只发出停止请求。
+             * 请求停止时解除当时的绑定。工作线程自身调用时不等待自己退出。
              */
             void stop();
 
@@ -182,7 +183,7 @@ namespace LSX_LIB
 
             /**
              * @brief 停止当前线程（如果正在运行）并重新启动。
-             * 调用 stop() 停止并等待当前线程，然后调用 start() 启动一个新的线程执行绑定的任务。
+             * 停止并等待旧线程，默认重用原任务。等待期间如有新的有效绑定，则启动新任务。
              *
              * @param detached 保留旧参数以兼容调用。新线程由对象管理。
              */
@@ -199,8 +200,8 @@ namespace LSX_LIB
             /**
              * @brief 查询是否已请求停止（stop/restart 请求后立即为 true）。
              * @details 周期性任务的循环应以本方法作为退出条件，而不是等待
-             *          getState() == STOPPED——STOPPED 状态要等 stop() 内部 join
-             *          完成后才写入，任务循环里检查它会造成互相等待的死锁。
+             *          getState() == STOPPED。后者要等任务返回后才会写入，
+             *          且不代表线程局部对象的析构已经结束。
              */
             bool isStopRequested() const { return control_->stopFlag_.load(); }
 
@@ -243,7 +244,7 @@ namespace LSX_LIB
             static void threadFunc(Control& control, const std::function<void()>& task);
             void startLocked();
             void stopLocked(std::shared_ptr<std::function<void()>>& retired);
-            void requestStop();
+            void requestStop(std::shared_ptr<std::function<void()>>* retired = nullptr);
             bool waitForStop(std::chrono::milliseconds delay);
             friend class Scheduler;
             inline static thread_local ThreadWrapper* current_worker_ = nullptr;
@@ -272,6 +273,8 @@ namespace LSX_LIB
                 std::atomic<bool> stopFlag_{false};
                 std::atomic<bool> pauseFlag_{false};
                 std::atomic<ThreadState> state_{ThreadState::INIT};
+                // 仅由 Scheduler 在线程启动前设置。取消时仍进入包装函数完成注销。
+                bool schedulerDispatch_ = false;
             };
             std::shared_ptr<Control> control_ = std::make_shared<Control>();
 

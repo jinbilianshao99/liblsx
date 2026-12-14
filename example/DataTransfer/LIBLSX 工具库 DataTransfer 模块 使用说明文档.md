@@ -2,14 +2,16 @@
 
 ## 第一次运行
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+在 liblsx 根目录运行以下命令（Linux 单配置构建）。首次只检查本机回环、配置校验和伪终端，不会向局域网发广播或多播，也不需要物理串口。
 
 ```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
+cmake -S . -B build/examples -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_datatransfer lsx_tests
 (cd build/examples && ctest --output-on-failure -R '^example_datatransfer$')
-./build/examples/x86/bin/lsx_tests test_datatransfer.cpp
+(cd build/examples && ctest --output-on-failure -L '^datatransfer$' -E 'BroadcastSendSucceeds|MulticastJoinAndSend')
 ```
+
+请确认 CTest 列出了用例且没有失败。`Skipped` 表示没有验证通过该项，应查看原因。如果看见 `No tests were found`，请检查构建目录和测试选项。
 
 [可运行源码](../../examples/example_datatransfer.cpp) · [验证入口和环境要求](../../examples/README.md)
 
@@ -219,7 +221,8 @@ auto udpC = CommunicationFactory::create(
     * 记录服务器地址
 * **send()** → `sendto`
 * **receive()** → 只返回数据长度，不保留发件人。可用下节的 `receiveDatagram()` 获取数据报状态及来源。
-* **超时**：通过 `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)`
+* **目标配置**：客户端、广播和多播的目的端口必须为 1–65535。地址应是合法 IPv4 文本，不能含内嵌 NUL。工厂创建对象不等于设备或套接字已打开，必须检查对象的 `create()` 结果。只有服务端本地绑定才可用 0 让系统分配端口，成功后调用 `port()` 查看。
+* **超时**：正数接收超时覆盖等待读锁与取包，两者共用同一份时间预算。客户端、服务端、广播、多播均按本次接收开始时取得的超时设置等待；后续修改不延长或缩短已经开始的接收。调度影响实测耗时，这不是硬实时保证。
 
 ### UDP 服务器（UdpServer）
 
@@ -278,6 +281,12 @@ auto udpM = CommunicationFactory::create(
 * **send()** → 组播地址
 * **receive()** → 组播数据
 
+**可选：仅在获准发包的隔离局域网验证广播与多播。** 以下命令只为本次执行开启两个 `lan` 用例，分别向 `255.255.255.255:39084` 和 `239.255.0.1:39083` 发送测试报文。默认不设置这个变量，即使按文件运行 `lsx_tests test_datatransfer.cpp`，也会在创建网络对象前跳过这两项。成功发送并不代表另一台机器已收到。
+
+```bash
+(cd build/examples && LSX_ENABLE_LAN_TESTS=1 ctest --output-on-failure -L '^lan$')
+```
+
 ---
 
 ### TCP 客户端（TcpClient）
@@ -321,18 +330,26 @@ auto tcpS = CommunicationFactory::create(
 
 ```cpp
 auto sp = CommunicationFactory::create(
-    CommType::SERIAL, "", 0, "/dev/ttyUSB0", 115200, 100);
+    CommType::SERIAL, "", 0, "/dev/ttyUSB0", 115200);
+if (!sp || !sp->create()) {
+    // 检查设备名、权限、波特率及驱动配置；不要继续收发。
+    return 1; // 本片段假设写在 main() 中
+}
+// 使用完成后调用 sp->close()。
 ```
 
 * **create()**
 
-    * Windows：`CreateFileA` + `DCB` + `COMMTIMEOUTS`
-    * POSIX：`open()` + `termios(c_cflag, VTIME/VMIN)`
-* **send()** → `WriteFile` / `write()` 循环全发
+    * 设备名不得含内嵌 NUL；Windows 可用 `"COM12"`，Linux 请按实际设备名替换示例路径。
+    * Windows：二进制 8N1，不删除零字节，不启用 XON/XOFF、CTS/DSR 流控。已有固定 DTR/RTS 电平不变，握手或切换模式改为固定启用。每次同步读写配置 100 ms 超时；若超时设置失败，尝试恢复原 DCB、释放句柄并返回 `false`。
+    * POSIX：以非阻塞方式打开，使用 `poll()` 分段等待。每次实际读取等待 100 ms，同向排队不计入这个时间。
+* **send()** → 处理短写，全部交给系统后才返回成功。POSIX 不设整次发送的总时限；如果设备不再读取，另一线程可用 `close()` 取消。失败时对端可能已收到一部分数据，不要直接重发整个报文。
 * **receive()** → `ReadFile` / `read()`，超时返回 0
-* **close()** → `CloseHandle` / `close()` + 恢复原设置
+* **close()** → Windows 关闭句柄；POSIX 先请求取消，等正在使用设备的读写操作退出后恢复终端设置并关闭。销毁对象前仍需等待工作线程退出。
 * **波特率**：工厂省略或传入 0 时保留设备已有速率；不主动设置 B0。新手建议显式提供与设备一致的速率。POSIX 关闭时恢复原始配置。
-* **超时接口**：暂不支持通用毫秒设置，返回 `false`
+* **超时接口**：通用毫秒设置返回 `false`。创建串口时请省略工厂最后的 `timeout_ms`，显式传入非负超时会让工厂返回空指针。
+
+**从旧版升级**：POSIX 的 `LSX_LIB::DataTransfer::SerialPort` 现在把读写状态放到每次打开独有的会话中，类布局已变化。请同步更新头文件和库，清理旧构建目录并重新编译链接使用方，不能只替换动态库。
 
 ---
 
@@ -403,7 +420,7 @@ int main() {
 
 ## 线程安全与日志
 
-* **实例锁**：TCP 和 UDP 可以在等待读取时发送。TCP 的同向操作串行，关闭连接会先请求中断读写；发送中尝试修改发送超时可能返回 `false`。UDP 用短轮询检查接收取消，关闭后仍需等待旧调用退出再释放对象或复用固定端口。串口仍按实例串行。应在开始 I/O 前设置有限超时。
+* **实例锁**：TCP 和 UDP 可以在等待读取时发送。TCP 的同向操作串行，关闭连接会先请求中断读写；发送中尝试修改发送超时可能返回 `false`。UDP 用短轮询检查接收取消，关闭后仍需等待旧调用退出再释放对象或复用固定端口。Windows 串口按实例串行；POSIX 串口读写可以并行，同方向仍串行。应在开始 I/O 前设置有限超时。
 * **Windows**：TCP/UDP 构造时按需初始化 Winsock，不需要宿主另行启动；`create()` 会检查启动结果。
 * **全局错误锁**：`extern std::mutex g_error_mutex` 保护 `std::cerr` / `std::cout`
 * **建议**：使用上述 `LOG_INFO` / `LOG_ERROR` 宏
@@ -444,10 +461,10 @@ int main() {
     * 此类一次管理一个客户端。关闭当前客户端后，可以继续接受下一个连接。需要同时维护多个连接时使用支持多连接的服务端实现。
 3. **串口超时精度不准？**
 
-    * POSIX `VTIME` 单位 0.1s，Windows `COMMTIMEOUTS` 精度有限。需根据需求自定义。
+    * POSIX 使用单调时钟和短轮询，Windows 使用 `COMMTIMEOUTS`。100 ms 是读取等待配置，不包括排队和系统调度延迟。
 4. **setSend/ReceiveTimeout 总为 false？**
 
-    * 串口超时接口仅占位，需根据注释自行实现。
+    * 串口不接受这两个通用设置。POSIX 写入如需提前停止，可由另一线程调用 `close()`。
 5. **在多线程中安全使用？**
 
     * 普通传输应按各类的阻塞与关闭约定使用，销毁前先等待调用线程退出；同一个 WebSocket 对象不并发调用。不同实例互不影响；日志请使用 `LOG_*` 宏。

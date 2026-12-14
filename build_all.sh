@@ -9,6 +9,7 @@
 #   ./build_all.sh                      # 默认：三平台 both（静态 + 动态）
 #   ./build_all.sh -p x86               # 只编 x86
 #   ./build_all.sh -p x86,arm64         # 编 x86 和 arm64
+#   ./build_all.sh -p x86,arm64 --strict # 缺任一目标工具链即失败，不启动构建
 #   ./build_all.sh -t static            # 只编静态库
 #   ./build_all.sh -t shared            # 只编动态库
 #   ./build_all.sh -p arm32 -t both     # 组合使用
@@ -34,6 +35,7 @@ TARGET_TYPE="both"
 JOBS="${JOBS:-2}"
 RUN_TESTS=0
 BUILD_EXAMPLES=0
+STRICT=0
 BUILD_ROOT=build
 BUILD_TYPE="Release"
 
@@ -58,7 +60,10 @@ usage() {
 # ---- 解析参数 ----
 while [ $# -gt 0 ]; do
     case "$1" in
-        -p|--platforms)  PLATFORMS="$2"; shift 2 ;;
+        -p|--platforms)
+            [ "$#" -ge 2 ] || { error "请指定平台列表"; exit 1; }
+            PLATFORMS="$2"; shift 2 ;;
+        --strict)        STRICT=1; shift ;;
         -t|--type)       TARGET_TYPE="$2"; shift 2 ;;
         -j|--jobs)       JOBS="${2:?请指定并行数}"; shift 2 ;;
         -j*)             JOBS="${1#-j}"; shift ;;
@@ -97,6 +102,28 @@ compiler_missing() {
                command -v "$pfx-g++" >/dev/null 2>&1 && return 1 || return 0 ;;
     esac
 }
+
+# 先校验完整列表，再探测工具链；避免拼写错误被当成可选目标跳过。
+if [[ -z "$PLATFORMS" || "$PLATFORMS" == *, || "$PLATFORMS" == *$'\n'* ]]; then
+    error "平台列表无效，请用逗号分隔 x86、arm32、arm64"
+    exit 1
+fi
+IFS=, read -ra PLAT_LIST <<< "$PLATFORMS"
+for i in "${!PLAT_LIST[@]}"; do
+    plat="${PLAT_LIST[i]}"
+    plat="${plat#"${plat%%[![:space:]]*}"}"
+    plat="${plat%"${plat##*[![:space:]]}"}"
+    toolchain_for "$plat" >/dev/null || { error "未知平台: $plat（仅支持 x86、arm32、arm64）"; exit 1; }
+    PLAT_LIST[i]="$plat"
+done
+if [ "$STRICT" = 1 ]; then
+    for plat in "${PLAT_LIST[@]}"; do
+        if compiler_missing "$plat"; then
+            error "严格模式：平台 $plat 缺少编译器，未开始构建"
+            exit 1
+        fi
+    done
+fi
 
 # ---- 单平台编译 ----
 build_one() {
@@ -170,13 +197,13 @@ FAILED=""
 SKIPPED=""
 OK=""
 
-IFS="," read -ra PLAT_LIST <<< "$PLATFORMS"
 for plat in "${PLAT_LIST[@]}"; do
-    plat="$(echo "$plat" | xargs)"   # 去空白
-    [ -z "$plat" ] && continue;
-
     # 工具链缺失 -> 跳过并警告（不中断其余平台）
     if compiler_missing "$plat"; then
+        if [ "$STRICT" = 1 ]; then
+            error "严格模式：平台 $plat 的编译器不可用"
+            exit 1
+        fi
         warn "平台 $plat 的编译器不存在，跳过";
         SKIPPED="$SKIPPED $plat";
         continue;

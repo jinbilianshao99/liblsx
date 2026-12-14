@@ -1,4 +1,6 @@
 #include "SharedMemory.h"
+#include "SharedMemoryCleanup.h"
+#include <cstdio>
 
 #include <iostream>
 #include <cstring> // For strncpy, memcpy
@@ -44,7 +46,7 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
         std::cerr << "[LIBLSX] SharedMemory: Create failed. Size must be greater than 0." << std::endl;
         return false;
     }
-    if (IsAttachedLocked() || IsOwnerLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
+    if (!CanAcquireLocked()) {
          std::cerr << "[LIBLSX] SharedMemory: Create failed. Already managing a segment ('" << key_name_ << "'). Detach first; owners must Destroy before reuse." << std::endl;
          return false;
     }
@@ -89,8 +91,7 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
 
     if (lpBaseAddress_ == NULL) {
         std::cerr << "[LIBLSX] SharedMemory [Win]: MapViewOfFile failed (" << GetLastError() << ")." << std::endl;
-        CloseHandle(hMapFile_); hMapFile_ = NULL;
-        key_name_ = ""; size_ = 0; is_owner_ = false; // Reset state
+        if (DetachLocked()) is_owner_ = false; // Keep pending handle on close failure.
         return false;
     }
     // std::cout << "SharedMemory [Win]: Attached to segment at address: " << lpBaseAddress_ << std::endl; // Use logging
@@ -129,8 +130,8 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
     if (shm_address_ == (void*)-1) {
         std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to attach segment ID " << shm_id_ << " (" << errno << ": " << strerror(errno) << ")." << std::endl;
         // If we created it, clean up the segment ID as we couldn't attach
-        shmctl(shm_id_, IPC_RMID, nullptr); // Mark for deletion
-        shm_id_ = -1; shm_address_ = nullptr; key_name_ = ""; size_ = 0; is_owner_ = false; // Reset state
+        shm_address_ = nullptr;
+        DestroyLocked(); // Keep ownership if marking for deletion fails.
         return false; // Attachment failed
     }
 
@@ -149,7 +150,7 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
          return false;
      }
 #endif
-      if (IsAttachedLocked() || IsOwnerLocked() || !key_name_.empty()) { // Check if already managing a segment (locked by lock_guard)
+      if (!CanAcquireLocked()) {
          std::cerr << "[LIBLSX] SharedMemory: Open failed. Already managing a segment ('" << key_name_ << "'). Detach first; owners must Destroy before reuse." << std::endl;
          return false;
       }
@@ -180,8 +181,7 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
 
      if (lpBaseAddress_ == NULL) {
          std::cerr << "[LIBLSX] SharedMemory [Win]: MapViewOfFile failed during open (" << GetLastError() << ")." << std::endl;
-         CloseHandle(hMapFile_); hMapFile_ = NULL;
-         key_name_ = ""; size_ = 0; // Reset state
+         DetachLocked(); // Keep pending handle on close failure.
          return false;
      }
      // std::cout << "SharedMemory [Win]: Opened and attached to segment '" << key_or_name << "' at address: " << lpBaseAddress_ << std::endl; // Use logging
@@ -227,102 +227,69 @@ bool SharedMemory::Open(const std::string& key_or_name, size_t size) {
 }
 
 
-void SharedMemory::Detach() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    DetachLocked();
+bool SharedMemory::CanAcquireLocked() const {
+#ifdef _WIN32
+    if (hMapFile_ != nullptr) return false; // A failed close may outlive the view.
+#endif
+    return !IsAttachedLocked() && !IsOwnerLocked() && key_name_.empty();
 }
 
-void SharedMemory::DetachLocked() {
+void SharedMemory::Detach() {
+    (void)TryDetach();
+}
 
-    if (!IsAttachedLocked()) { // Check locked by lock_guard
-        // std::cout << "SharedMemory: Not attached, nothing to detach." << std::endl; // Use logging
-        return;
-    }
+bool SharedMemory::TryDetach() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return DetachLocked();
+}
 
+bool SharedMemory::DetachLocked() {
 #ifdef _WIN32
-    if (lpBaseAddress_ != nullptr) {
-        if (!UnmapViewOfFile(lpBaseAddress_)) {
-             std::cerr << "[LIBLSX] SharedMemory [Win]: Failed to detach view of file (" << GetLastError() << ")." << std::endl;
-        } else {
-            // std::cout << "SharedMemory [Win]: Detached view of file." << std::endl; // Use logging
-        }
-        lpBaseAddress_ = nullptr; // Reset pointer
-    }
-    if (hMapFile_ != nullptr) {
-         // On Windows, closing the handle decrement's the reference count.
-         // The object is destroyed when the count reaches zero and all views are unmapped.
-         if (!CloseHandle(hMapFile_)) {
-             std::cerr << "[LIBLSX] SharedMemory [Win]: Failed to close file mapping handle (" << GetLastError() << ")." << std::endl;
-         } else {
-             // std::cout << "SharedMemory [Win]: Closed file mapping handle." << std::endl; // Use logging
-         }
-         hMapFile_ = nullptr; // Reset handle
-    }
-#else // POSIX
-    if (shm_address_ != nullptr && shm_address_ != (void*)-1) {
-        if (shmdt(shm_address_) == -1) {
-            std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to detach segment (" << errno << ": " << strerror(errno) << ")." << std::endl;
-        } else {
-            // std::cout << "SharedMemory [POSIX]: Detached segment." << std::endl; // Use logging
-        }
-        shm_address_ = nullptr; // Reset pointer
-    }
-    // Note: POSIX shm_id_ persists after detach until shmctl(IPC_RMID) is called by the owner.
-    // It's reset in Destroy().
+    const bool detached = detail::detachWindows(lpBaseAddress_, hMapFile_,
+        [](void* view) {
+            if (UnmapViewOfFile(view)) return true;
+            std::fprintf(stderr, "[LIBLSX] SharedMemory: UnmapViewOfFile failed (%lu).\n",
+                         static_cast<unsigned long>(GetLastError()));
+            return false;
+        },
+        [](void* handle) {
+            if (CloseHandle(handle)) return true;
+            std::fprintf(stderr, "[LIBLSX] SharedMemory: CloseHandle failed (%lu).\n",
+                         static_cast<unsigned long>(GetLastError()));
+            return false;
+        });
+#else
+    const bool detached = detail::releaseMapping(shm_address_, [](void* address) {
+        if (shmdt(address) == 0) return true;
+        std::fprintf(stderr, "[LIBLSX] SharedMemory: shmdt failed (%d).\n", errno);
+        return false;
+    });
 #endif
-    key_name_ = ""; // Clear key/name state on detach
-    size_ = 0; // Clear size state on detach
-    // is_owner_ state is kept, as the instance might still be responsible for destroy
+    if (!IsAttachedLocked()) size_ = 0;
+    if (detached) key_name_.clear();
+    return detached;
 }
 
 bool SharedMemory::Destroy() {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_); // Protect instance state
+    std::lock_guard<std::mutex> lock(mutex_);
+    return DestroyLocked();
+}
 
-    if (!IsOwnerLocked()) { // Check locked by lock_guard
-         // std::cout << "SharedMemory: Not owner, cannot destroy." << std::endl; // Use logging
-         return false;
-    }
-    // If attached, detach first before trying to destroy (especially on POSIX)
-    // Although POSIX allows destroying while attached, it's cleaner to detach first.
-    // Windows destroy is implicit on detach.
-    if (IsAttachedLocked()) { // Check locked by lock_guard
-        // std::cout << "SharedMemory: Detaching before destroying..." << std::endl; // Use logging
-        DetachLocked();
-    }
-
+bool SharedMemory::DestroyLocked() {
+    if (!IsOwnerLocked()) return false;
+    const bool detached = DetachLocked();
 #ifdef _WIN32
-    // On Windows, the mapping object is destroyed when the last handle is closed
-    // and all views are unmapped. Detach() handles closing the handle and unmapping.
-    // We just confirm if the handle/view are null, implying cleanup is done/initiated.
-    if (hMapFile_ == nullptr && lpBaseAddress_ == nullptr) {
-        // std::cout << "SharedMemory [Win]: Owned shared memory object implicitly destroyed after detach." << std::endl; // Use logging
-        is_owner_ = false; // No longer the owner after destruction is handled
-        return true;
-    } else {
-        // This state suggests detach failed or wasn't called correctly before destroy
-        std::cerr << "[LIBLSX] SharedMemory [Win]: Destroy called but handle/view still active? (Internal logic error)" << std::endl;
+    if (!detached) return false;
+#else
+    if (!detail::removeSysVSegment(shm_id_, detached, [](int id) {
+        if (shmctl(id, IPC_RMID, nullptr) == 0) return true;
+        std::fprintf(stderr, "[LIBLSX] SharedMemory: IPC_RMID failed for %d (%d).\n", id, errno);
         return false;
-    }
-#else // POSIX
-    if (shm_id_ != -1) { // Check locked by lock_guard
-        // shmctl with IPC_RMID marks the segment for deletion.
-        // The segment is actually removed when the last process detaches.
-        if (shmctl(shm_id_, IPC_RMID, nullptr) == -1) {
-            std::cerr << "[LIBLSX] SharedMemory [POSIX]: Failed to destroy segment ID " << shm_id_ << " (" << errno << ": " << strerror(errno) << ")." << std::endl;
-            return false;
-        } else {
-            // std::cout << "SharedMemory [POSIX]: Marked segment ID " << shm_id_ << " for destruction." << std::endl; // Use logging
-            shm_id_ = -1; // Reset state after marking for deletion
-            creator_pid_ = -1;
-            is_owner_ = false; // No longer the owner
-            return true;
-        }
-    } else {
-         // std::cout << "SharedMemory [POSIX]: No valid segment ID to destroy." << std::endl; // Use logging
-         is_owner_ = false; // Ensure owner flag is false if ID is invalid
-         return false; // No segment to destroy
-    }
+    })) return false;
+    creator_pid_ = -1;
 #endif
+    is_owner_ = false;
+    return true;
 }
 
 void* SharedMemory::GetAddress() const {

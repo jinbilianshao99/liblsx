@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <string>
+#include <stdexcept>
 #include <future>
 #include <thread>
 #include <vector>
@@ -527,4 +528,137 @@ LSX_TEST(StateMachine, DotEscapesAndMatchesNodeIds) {
     LSX_EXPECT_TRUE(dot.find("\"S*\" -> \"SC\\\\D\"") != std::string::npos);
     LSX_EXPECT_TRUE(dot.find("a\\\"b") != std::string::npos);
     LSX_EXPECT_TRUE(dot.find("\"ANY\" -> \"S*\"") != std::string::npos);
+}
+
+LSX_TEST(StateMachine, StrictnessChangesApplyToNextEvent) {
+    for (bool strict : {false, true}) {
+        Ctx ctx;
+        StateMachine<S,E,Ctx> fsm(S::Idle,ctx,strict);
+        std::vector<TransitionResult> seen;
+        fsm.onTransition([&](S, E, S, TransitionResult r) {
+            seen.push_back(r);
+            fsm.setStrict(!strict);
+        });
+        const auto first = strict ? TransitionResult::StrictError : TransitionResult::NoTransition;
+        const auto next = strict ? TransitionResult::NoTransition : TransitionResult::StrictError;
+        LSX_EXPECT_EQ(fsm.dispatch(E::Stop), first);
+        LSX_EXPECT_EQ(fsm.dispatch(E::Stop), next);
+        LSX_EXPECT_EQ(seen.size(), 2u);
+        LSX_EXPECT_EQ(seen.at(0), first);
+        LSX_EXPECT_EQ(seen.at(1), next);
+    }
+}
+
+LSX_TEST(StateMachine, DeepParentsBeatWildcard) {
+    for (int depth : {1, 31, 32, 33, 40, 256}) {
+        Ctx ctx;
+        StateMachine<int,E,Ctx> fsm(0,ctx);
+        for (int i = 0; i < depth; ++i) fsm.setParent(i,i+1);
+        fsm.addTransition(depth,E::Start,-1);
+        fsm.addAnyTransition(E::Start,-2);
+        LSX_EXPECT_TRUE(fsm.isIn(depth));
+        LSX_EXPECT_TRUE(!fsm.isIn(depth+1));
+        LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+        LSX_EXPECT_EQ(fsm.currentState(), -1);
+        fsm.forceState(0);
+        fsm.addTransition(depth-1,E::Start,-3);
+        LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+        LSX_EXPECT_EQ(fsm.currentState(), -3);
+    }
+}
+
+LSX_TEST(StateMachine, TickPreservesOnlyUnattemptedTimeoutsBeforeCommit) {
+    Ctx ctx;
+    StateMachine<S,E,Ctx> fsm(S::Idle,ctx);
+    fsm.addTimeout(S::Idle,10,E::Start);
+    fsm.addTimeout(S::Idle,10,E::Tick);
+    fsm.addTimeout(S::Idle,20,E::Stop);
+    fsm.addTransition(S::Idle,E::Start,S::Running,{},[&](Ctx& c) {
+        ++c.ticks;
+        fsm.addTimeout(S::Idle,5,E::Pause);
+        throw 11;
+    });
+    fsm.addTransition(S::Idle,E::Stop,S::Stopped);
+    std::vector<E> seen;
+    fsm.onTransition([&](S, E e, S, TransitionResult) { seen.push_back(e); });
+    bool caught = false;
+    try { fsm.tick(10); } catch (int n) { caught = n == 11; }
+    LSX_EXPECT_TRUE(caught);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Idle);
+    LSX_EXPECT_EQ(fsm.historySize(), 0u);
+    LSX_EXPECT_EQ(fsm.tick(11), 1u);
+    LSX_EXPECT_EQ(fsm.tick(12), 0u);
+    LSX_EXPECT_EQ(fsm.tick(15), 1u);
+    LSX_EXPECT_EQ(fsm.tick(20), 1u);
+    LSX_EXPECT_EQ(ctx.ticks, 1);
+    LSX_EXPECT_EQ(seen.size(), 3u);
+    LSX_EXPECT_EQ(seen.at(0), E::Tick);
+    LSX_EXPECT_EQ(seen.at(1), E::Pause);
+    LSX_EXPECT_EQ(seen.at(2), E::Stop);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Stopped);
+}
+
+LSX_TEST(StateMachine, TickDoesNotReviveOldGenerationAfterEntryException) {
+    Ctx ctx;
+    StateMachine<S,E,Ctx> fsm(S::Idle,ctx);
+    fsm.addTimeout(S::Idle,10,E::Start);
+    fsm.addTimeout(S::Idle,10,E::Stop);
+    fsm.addTransition(S::Idle,E::Start,S::Idle);
+    fsm.addTransition(S::Idle,E::Stop,S::Stopped);
+    fsm.onEntry(S::Idle, [](Ctx& c) { if (++c.entries == 1) throw 12; });
+    bool caught = false;
+    try { fsm.tick(10); } catch (int n) { caught = n == 12; }
+    LSX_EXPECT_TRUE(caught);
+    LSX_EXPECT_EQ(fsm.historySize(), 1u);
+    LSX_EXPECT_EQ(fsm.tick(11), 0u); // self-transition committed and rearmed a new generation
+    LSX_EXPECT_EQ(fsm.tick(20), 2u);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Stopped);
+}
+
+LSX_TEST(StateMachine, ParentCycleRejectedWithoutChangingLinks) {
+    Ctx ctx;
+    StateMachine<int,E,Ctx> fsm(0,ctx);
+    for (int i = 0; i < 40; ++i) fsm.setParent(i,i+1);
+    for (int i : {0,20,40}) {
+        bool rejected = false;
+        try { fsm.setParent(i,0); } catch (const std::invalid_argument&) { rejected = true; }
+        LSX_EXPECT_TRUE(rejected);
+        LSX_EXPECT_TRUE(fsm.isIn(40)); // old link is intact after a rejected replacement
+    }
+}
+
+namespace {
+struct Key {
+    explicit Key(int value) : id(value) {}
+    int id;
+    bool operator==(const Key& rhs) const { return id == rhs.id; }
+};
+struct KeyHash {
+    std::size_t operator()(const Key& key) const { return std::hash<int>{}(key.id); }
+};
+}
+
+LSX_TEST(StateMachine, NonDefaultConstructibleKeysAndCustomDot) {
+    Ctx ctx;
+    StateMachine<Key,Key,Ctx,KeyHash,KeyHash> fsm(Key(1),ctx);
+    fsm.setParent(Key(1),Key(2));
+    fsm.onExit(Key(1), [](Ctx& c) { ++c.exits; });
+    fsm.onEntry(Key(3), [](Ctx& c) { ++c.entries; });
+    fsm.addTransition(Key(2),Key(7),Key(3));
+    fsm.addAnyTransition(Key(8),Key(1));
+    fsm.addTimeout(Key(1),10,Key(7));
+    LSX_EXPECT_TRUE(fsm.isIn(Key(2)));
+    LSX_EXPECT_EQ(fsm.tick(9), 0u);
+    LSX_EXPECT_EQ(fsm.tick(10), 1u);
+    LSX_EXPECT_EQ(fsm.currentState().id, 3);
+    LSX_EXPECT_EQ(ctx.exits, 1);
+    LSX_EXPECT_EQ(ctx.entries, 1);
+    LSX_EXPECT_EQ(fsm.dispatch(Key(8)), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.history().at(1).event.id, 8);
+    const auto dot = fsm.toDotWith(
+        [](const Key& s) { return "node" + std::to_string(s.id); },
+        [](const Key& e) { return "e\"" + std::to_string(e.id); });
+    LSX_EXPECT_TRUE(dot.find("\"Snode2\" -> \"Snode3\" [label=\"e\\\"7\"]") != std::string::npos);
+    LSX_EXPECT_TRUE(dot.find("\"ANY\" -> \"Snode1\"") != std::string::npos);
+    LSX_EXPECT_TRUE(dot.find("\"Snode1\" -> \"Snode2\" [style=dotted]") != std::string::npos);
 }

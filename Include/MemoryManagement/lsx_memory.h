@@ -35,10 +35,13 @@
  * std::cout << "FIFO size: " << int_fifo.Size() << std::endl;
  *
  * // 使用 FixedSizeQueue
- * LSX_LIB::Memory::FixedSizeQueue byte_queue(10, 5);
+ * LSX_LIB::Memory::FixedSizeQueue byte_queue(3, 5); // 每块 3 字节，最多 5 块
  * std::vector<uint8_t> data = {1, 2, 3};
  * if (byte_queue.Put(data)) {
- * std::cout << "FixedSizeQueue size: " << byte_queue.Size() << std::endl;
+ *     std::cout << "FixedSizeQueue size: " << byte_queue.Size() << std::endl;
+ * } else {
+ *     std::cerr << "Put failed: check block size and queue capacity." << std::endl;
+ *     return 1;
  * }
  *
  * // ... 可以使用包含的所有其他内存模块类 ...

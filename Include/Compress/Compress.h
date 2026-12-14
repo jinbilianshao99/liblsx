@@ -3,7 +3,7 @@
  * @brief LIBLSX 工具库 - 压缩模块
  * @details 提供 LSX_LIB::Compress 命名空间下的压缩能力：
  *  - deflate / inflate：基于 vendor 的 miniz 3.1.2（MIT），RFC 1951 原始 DEFLATE
- *  - zlibCompress / zlibDecompress：RFC 1950 zlib 封装（带 Adler-32 校验头）
+ *  - zlibCompress / zlibDecompress：RFC 1950 zlib 封装（带 Adler-32 校验尾，不支持预置字典）
  *  - gzipCompress / gzipDecompress：RFC 1952 gzip 封装
  *  - rleEncode / rleDecode：自实现的游程编码（MCU 上比 DEFLATE 轻，适合传感器连续重复数据）
  *  - crc32 / adler32：直接复用 miniz 的实现
@@ -41,7 +41,11 @@ enum class Level : int
 // ---------- 带状态的配对接口 ----------
 inline constexpr std::size_t MaxPlainSize = 64u * 1024u * 1024u;
 enum class Format { RawDeflate, Zlib, Gzip, Rle };
-enum class Status { Ok, InvalidData, LimitExceeded, CodecError, BufferTooSmall };
+enum class Status
+{
+    Ok, InvalidData, LimitExceeded, CodecError, BufferTooSmall,
+    UnsupportedDictionary  ///< zlib 头声明了预置字典；未校验后续数据。
+};
 
 struct CodecResult
 {
@@ -54,6 +58,7 @@ struct CodecResult
 /// 允许空原文：DEFLATE、zlib、gzip 生成标准空流，RLE 生成空序列。
 [[nodiscard]] CodecResult encode(Format format, const std::vector<std::uint8_t>& data,
                                  std::size_t maxPlain = MaxPlainSize, Level level = Level::Default);
+/// zlib 仅支持无预置字典的流；遇到带 DICTID 的 FDICT 头返回 UnsupportedDictionary。
 [[nodiscard]] CodecResult decode(Format format, const std::vector<std::uint8_t>& data,
                                  std::size_t maxPlain = MaxPlainSize);
 
@@ -65,8 +70,10 @@ struct BufferResult
 };
 
 /// 无堆 RLE：输入和输出区域不可重叠。失败时 written 为 0，忽略输出区内容。
+/// 单帧原文不得超过 MaxPlainSize，否则返回 LimitExceeded。编码结果最多为原文的两倍。
 [[nodiscard]] BufferResult rleEncodeTo(const std::uint8_t* data, std::size_t len,
                                        std::uint8_t* out, std::size_t capacity) noexcept;
+/// 上限针对还原后的原文，不是编码后的输入长度。超限返回 LimitExceeded。
 [[nodiscard]] BufferResult rleDecodeTo(const std::uint8_t* data, std::size_t len,
                                        std::uint8_t* out, std::size_t capacity) noexcept;
 
@@ -113,6 +120,7 @@ std::vector<std::uint8_t> gzipDecompress(const std::vector<std::uint8_t>& data);
 /**
  * @brief 游程编码：连续相同字节压成 [value, count] 对（count 1..255）
  * @details 对不重复数据会膨胀（最差 2 倍），仅适合重复度高的场景（如 ADC 采样、位图）。
+ * 旧 rleEncode 仍允许为外部工具编码超过 MaxPlainSize 的原文；同库回环请分帧。
  */
 std::vector<std::uint8_t> rleEncode(const std::uint8_t* data, std::size_t len);
 inline std::vector<std::uint8_t> rleEncode(const std::vector<std::uint8_t>& d)

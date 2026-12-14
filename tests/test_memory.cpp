@@ -50,6 +50,15 @@ LSX_TEST(Buffer, ConstructAndResize) {
     LSX_EXPECT_EQ(p[127], 0xAB);
 }
 
+LSX_TEST(Buffer, CapacityIsWritableBytes) {
+    Memory::Buffer buf(64);
+    LSX_EXPECT_TRUE(buf.Resize(8));
+    LSX_EXPECT_EQ(buf.Capacity(), 8u);
+    LSX_EXPECT_EQ(buf.Capacity(), buf.GetSize());
+    buf.Clear();
+    LSX_EXPECT_EQ(buf.Capacity(), 0u);
+}
+
 LSX_TEST(Buffer, WriteReadAtOffsets) {
     Memory::Buffer buf(32);
     std::vector<uint8_t> data = {1, 2, 3, 4};
@@ -174,7 +183,61 @@ LSX_TEST(CircularQueue, EmptyCheckAfterDrain) {
     LSX_EXPECT_TRUE(!q.Dequeue().has_value());  // 空队列取不出
 }
 
+LSX_TEST(CircularQueue, ReleasesCopyOnlyEventAfterRead) {
+    struct Event {
+        std::shared_ptr<int> token;
+        ~Event() = default; // Suppress move construction.
+    };
+    Memory::CircularQueue<Event> q(2);
+    std::weak_ptr<int> observed;
+    {
+        Event event{std::make_shared<int>(7)};
+        observed = event.token;
+        LSX_EXPECT_TRUE(q.Put(event));
+    }
+    {
+        auto result = q.Get();
+        LSX_EXPECT_TRUE(result && *result->token == 7);
+        LSX_EXPECT_EQ(observed.use_count(), 1);
+    }
+    LSX_EXPECT_TRUE(q.IsEmpty() && observed.expired());
+}
+
+LSX_TEST(CircularQueue, ExceptionsDoNotCommitQueueChanges) {
+    struct Event {
+        bool& fail;
+        explicit Event(bool& f) : fail(f) {}
+        Event(const Event& e) : fail(e.fail) {
+            if (fail) throw std::runtime_error("copy");
+        }
+        Event(Event&& e) : fail(e.fail) { throw std::runtime_error("unsafe move"); }
+        ~Event() {}
+    };
+    bool fail = true;
+    Event event(fail);
+    Memory::CircularQueue<Event> q(1);
+    bool threw = false;
+    try { q.Put(event); } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw && q.IsEmpty());
+    fail = false;
+    LSX_EXPECT_TRUE(q.Put(event));
+    fail = true;
+    LSX_EXPECT_TRUE(!q.Put(event)); // No copy if already full.
+    threw = false;
+    try { (void)q.Get(); } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw && q.IsFull());
+    fail = false;
+    LSX_EXPECT_TRUE(q.Peek() && q.Get() && q.IsEmpty());
+}
+
 // ---------- FixedSizeQueue ----------
+
+LSX_TEST(FixedSizeQueue, UmbrellaHeaderExample) {
+    Memory::FixedSizeQueue q(3, 5);
+    LSX_EXPECT_TRUE(q.Put(std::vector<uint8_t>{1, 2, 3}));
+    LSX_EXPECT_EQ(q.Size(), 1u);
+    LSX_EXPECT_TRUE(!q.Put(std::vector<uint8_t>{1, 2}));
+}
 
 LSX_TEST(FixedSizeQueue, PutGetRoundtripInBlocks) {
     Memory::FixedSizeQueue q(16 /*block_size*/, 4 /*block_count*/);
@@ -355,19 +418,19 @@ LSX_TEST(Buffer, VectorReadsAreSizedToAvailableData) {
 }
 
 namespace {
-template<class Queue>
-void verifyClearOutsideLock() {
-    Queue queue;
+template<class Queue, class... Args>
+void verifyClearOutsideLock(Args... args) {
     std::promise<void> entered, released;
     auto proceed = released.get_future();
-    queue.Push(std::shared_ptr<int>(new int(1), [&](int* value) {
+    Queue queue{args...};
+    queue.Put(std::shared_ptr<int>(new int(1), [&](int* value) {
         delete value;
         entered.set_value();
         proceed.wait_for(3s);
     }));
     auto clear = std::async(std::launch::async, [&] { queue.Clear(); });
     auto enteredState = entered.get_future().wait_for(1s);
-    auto writer = std::async(std::launch::async, [&] { queue.Push(std::make_shared<int>(2)); });
+    auto writer = std::async(std::launch::async, [&] { queue.Put(std::make_shared<int>(2)); });
     auto written = writer.wait_for(1s);
     released.set_value();
     clear.get();
@@ -375,13 +438,17 @@ void verifyClearOutsideLock() {
     LSX_EXPECT_EQ(enteredState, std::future_status::ready);
     LSX_EXPECT_EQ(written, std::future_status::ready);
     LSX_EXPECT_EQ(queue.Size(), 1u);
-    LSX_EXPECT_EQ(**queue.Pop(), 2);
+    LSX_EXPECT_EQ(**queue.Get(), 2);
 }
 } // namespace
 
 LSX_TEST(FIFO, ClearReleasesOldElementsAfterUnlock) {
     verifyClearOutsideLock<Memory::FIFO<std::shared_ptr<int>>>();
     verifyClearOutsideLock<Memory::Queue<std::shared_ptr<int>>>();
+}
+
+LSX_TEST(CircularQueue, ClearReleasesOldElementsAfterUnlock) {
+    verifyClearOutsideLock<Memory::CircularQueue<std::shared_ptr<int>>>(std::size_t{1});
 }
 
 #ifdef __linux__

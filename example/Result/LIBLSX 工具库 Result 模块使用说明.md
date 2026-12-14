@@ -9,6 +9,7 @@ cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
 cmake --build build/examples --target example_result lsx_tests
 (cd build/examples && ctest --output-on-failure -R '^example_result$')
 ./build/examples/x86/bin/lsx_tests test_result.cpp
+sh tests/check_result_arrays.sh  # 独立的编译期检查，预期打印 4 条 Rejected
 ```
 
 [可运行源码](../../examples/example_result.cpp) · [验证入口和环境要求](../../examples/README.md)
@@ -95,7 +96,27 @@ int main() {
 | `auto map(Fn&&)` | Ok 时变换值，Err 时传播错误；只适用于非 void 的成功值 |
 | `Result(std::in_place, args...)` | 在成功分支直接构造 T，无需先构造标签 |
 
-**移动与映射。** 对具名对象调用 `valueOr` 会复制成功值；`map` 将成功值以 `const T&` 交给回调，错误分支需要复制 E。若 T 或 E 仅可移动，可对非 const 对象调用 `std::move(r).valueOr(...)` 或 `std::move(r).map(...)` 交出所有权。后者将成功值按右值传入、出错则移动 E。回调返回 void 时得到 `Result<void,E>`；返回普通对象引用会形成独立值，须能从该引用构造。回调返回指针或视图并不延长其所指数据的寿命。回调自身抛出的异常会传给调用方。
+**移动与映射。** 对具名对象调用 `valueOr` 会复制成功值；`map` 将成功值以 `const T&` 交给回调，错误分支直接复制 E 一次（包括映射到 void），即使 E 显式删除了移动构造也可使用。若 T 或 E 仅可移动，可对非 const 对象调用 `std::move(r).valueOr(...)` 或 `std::move(r).map(...)` 交出所有权。后者将成功值按右值传入、出错则移动 E；若 E 不能移动但可复制，则复制。可用的移动构造若抛出异常，异常会传给调用方，不再尝试复制。回调返回 void 时得到 `Result<void,E>`；返回普通对象引用会形成独立值，须能从该引用构造。回调返回指针或视图并不延长其所指数据的寿命。回调自身抛出的异常会传给调用方。
+
+**映射数组时保留数据。** 若 `Packet::bytes` 是原生数组，`r.map(&Packet::bytes)` 或返回数组引用的回调会在编译时被拒绝，避免把数组悄悄变为借用指针。请直接使用 `std::array` 成员，或在回调里复制字节：
+
+```cpp
+#include "Result/Result.h"
+#include <array>
+
+struct Packet { unsigned char bytes[2]{1, 2}; };
+
+int main() {
+    LSX_LIB::Result::Result<Packet> r(std::in_place);
+    auto snapshot = r.map([](const Packet& p) {
+        return std::array<unsigned char, 2>{p.bytes[0], p.bytes[1]};
+    });
+    r.value().bytes[0] = 7;
+    return snapshot.value()[0] == 1 ? 0 : 1;  // 快照不会随原对象变化
+}
+```
+
+注意：`[](const Packet& p) { return p.bytes; }` 的返回类型由 C++ 自动推导成指针，在进入 `map` 前就丢失了数组类型。如果只需借用，请显式返回 `&p.bytes[0]`，保持原对象存活且地址有效，不要从临时结果借用。
 
 **从候选版迁移。** 重新编译库、SDK 和所有使用者，不混用旧版头文件和二进制。非 void 的 `Result<T,E>` 只有 T、E 均能无异常移动构造时才允许赋值，且仍须满足底层变体对复制或移动的要求。这避免跨分支切换时出现既无值也无错误的情形。若自定义类型的移动构造可能抛出，请直接以 `auto next = make_result();` 构造新对象，不要反复给旧结果赋值；也可以用独占指针传递大对象。不要为绕过约束而把可抛出的移动构造标为 `noexcept`。具名结果上的引用只在该对象仍生存且分支未切换时有效；对临时结果取值时请按值接收。
 

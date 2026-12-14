@@ -266,11 +266,10 @@
             bool IsEmpty() const;
 
             /**
-             * @brief 获取缓冲区的容量。
-             * 对于 std::vector，容量是实际分配的内存大小，可能大于当前 size。
-             * (注意：此实现基于 std::vector，Capacity 通常与 size 相同，除非 vector 预留了空间或增长策略不同)。
+             * @brief 获取当前可读写的字节数，等于 GetSize()。
+             * 不代表底层 vector 的预留空间。Clear() 后为 0，不保证归还已分配内存。
              *
-             * @return 缓冲区的容量（字节）。
+             * @return 当前可读写长度（字节）。
              */
             size_t Capacity() const;
         };

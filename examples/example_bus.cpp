@@ -27,15 +27,18 @@ struct SimulatedBus
     void setTimeouts() const
     {
         const timeval timeout{2, 0};
-        for (int socket : fd)
+        for (int socket : fd) {
             example::check(::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
                            "设置模拟设备的接收超时");
+            example::check(::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0,
+                           "设置模拟设备的发送超时");
+        }
     }
 
     // 模拟设备预先提供该次事务的响应。
     void respond(const Bytes& bytes) const
     {
-        example::check(::write(fd[1], bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()),
+        example::check(::send(fd[1], bytes.data(), bytes.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(bytes.size()),
                        "写入模拟设备响应");
     }
 
@@ -69,6 +72,14 @@ int main() try
     example::check(register16.isOk() && register16.value() == 0xCD, "读取 16 位地址的寄存器");
     mock.expectRequest({0x12, 0x34});
 
+    // 小端器件只改变地址的字节序，不要拆成 writeRaw 和 readRaw 两次调用。
+    example::check(i2c.writeRegister16LE(0x1234, 0xEF).isOk(), "写入小端地址的寄存器");
+    mock.expectRequest({0x34, 0x12, 0xEF});
+    mock.respond({0xCD});
+    const auto little = i2c.readRegister16LE(0x1234);
+    example::check(little.isOk() && little.value() == 0xCD, "读取小端地址的寄存器");
+    mock.expectRequest({0x34, 0x12});
+
     mock.respond({0x01, 0x02});
     const auto block = i2c.readBlock(0x20, 2);
     example::check(block.isOk() && block.value() == Bytes{0x01, 0x02}, "按寄存器地址读取 I2C 数据块");
@@ -91,6 +102,8 @@ int main() try
     example::check(spi.setMode(3).isOk() && spi.setBitsPerWord(8).isOk() &&
                    spi.setSpeedHz(500000).isOk() && spi.setLsbFirst(false).isOk(),
                    "配置 SPI 模式、位宽、速率及位序");
+    const auto speed = spi.speedHzExact();
+    example::check(speed.isOk() && speed.value() == 500000, "读取完整 SPI 速率配置");
     example::check(spi.setMode(4).isErr() && spi.setSpeedHz(0).isErr() &&
                    spi.setBitsPerWord(0).isErr() && spi.mode() == 3 &&
                    spi.bitsPerWord() == 8 && spi.speedHz() == 500000,

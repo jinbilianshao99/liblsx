@@ -85,7 +85,7 @@ RAII 是 C++ 中一种强大的资源管理范式。其核心思想是：将资�
 
 模块完全遵循 C++17 标准，并利用了以下关键特性：
 
-* **`if constexpr`**: 用于编译时分支选择，根据模板参数的类型进行不同的代码生成，例如在 `try_lock_for` 中区分定时互斥量和非定时互斥量。这使得代码更简洁、更高效。
+* **`if constexpr`**: 用于编译时分支选择，根据模板参数的类型进行不同的代码生成，例如检查底层互斥量能否用传入的时长类型调用 `try_lock_for`。这使得代码更简洁、更高效。
 * **`std::scoped_lock`**: C++17 引入，用于多锁成组获取，其死锁避免机制已在前述章节详细说明。
 * **`std::is_same_v`**: C++17 引入，是 `std::is_same<T, U>::value` 的便捷别名。
 
@@ -133,7 +133,9 @@ LIBLSX/
     * `LockGuard(MutexType& m, std::defer_lock_t)`: 构造时不立即获取锁，而是将 `m` 的所有权延迟管理。这对于需要在对象创建后手动调用 `try_lock()` 非常有用。若要配合 `std::lock()`，请直接使用延迟构造的 `std::unique_lock`。
 * **成员函数**:
     * `bool try_lock()`: 尝试非阻塞地获取锁。如果成功，返回 `true`；否则返回 `false`。仅当 `LockGuard` 对象处于延迟锁定状态时（通过 `std::defer_lock_t` 构造）才可调用。
-    * `template <typename Rep, typename Period> bool try_lock_for(const std::chrono::duration<Rep, Period>& timeout)`: 尝试在指定超时时间内获取锁。仅对 `std::timed_mutex` 和 `std::recursive_timed_mutex` 类型有效。如果成功或在超时前获取，返回 `true`；否则返回 `false`。如果互斥量类型不支持定时锁定，它会退化为调用 `try_lock()`。
+    * `template <typename Rep, typename Period> bool try_lock_for(const std::chrono::duration<Rep, Period>& timeout)`: 用 `std::defer_lock` 构造且尚未持锁时调用。获取锁返回 `true`，否则返回 `false`。
+        * 如果底层互斥量能调用 `m.try_lock_for(timeout)`（允许隐式转换），就把时长交给它，不限于标准库的定时互斥量。
+        * 否则只立即调用一次 `m.try_lock()`，不等待、不重试，因此底层需要支持这个方法。例：自定义锁的定时接口只接受 `std::chrono::milliseconds`，传入 `std::chrono::milliseconds(10)` 会走定时接口，传入 `std::chrono::microseconds(100)` 则不会。编译器看的是时长**类型**，不会自动把微秒截断成整毫秒。
     * `bool owns_lock() const noexcept`: 返回 `true` 如果当前 `LockGuard` 对象持有互斥量的所有权，否则返回 `false`。
 * **示例**:
 
@@ -322,12 +324,15 @@ LIBLSX/
     * `void notify_all() noexcept`: 唤醒所有（如果存在的话）正在等待该条件变量的线程。
 * **示例**: 生产者-消费者模型
 
+    `wait` 返回时已经重新持有队列锁。只在锁内检查停止条件、取出消息并记录当时的队列长度，退出作用域后再打印和处理。这样即使一个消费者要忙 200 毫秒，其他线程仍可操作队列。日志里的长度是当时的快照，不是打印时的实时值。线程调度可能让消费日志先于对应的生产日志出现。
+
     ```cpp
     #include "LockManager/Condition.h"
     #include <iostream>
     #include <thread>
     #include <vector>
     #include <deque>
+    #include <cstddef>
     #include <mutex>
     #include <chrono>
 
@@ -336,14 +341,24 @@ LIBLSX/
     LSX_LIB::LockManager::Condition g_producer_condition; // 生产者通知消费者
     bool g_stop_producing = false;
 
+    // 用独立的锁防止多线程输出交错。调用时不持有队列锁。
+    std::mutex g_log_mutex;
+    template<typename... Args>
+    void log_line(const Args&... args) {
+        std::lock_guard<std::mutex> guard(g_log_mutex);
+        (std::cout << ... << args) << '\n';
+    }
+
     void producer_thread() {
         for (int i = 0; i < 5; ++i) {
-            { // 生产者临界区，确保队列操作的原子性
-                std::unique_lock<std::mutex> ul(g_queue_mutex); // 使用 std::unique_lock
+            std::size_t queued;
+            {
+                std::lock_guard<std::mutex> guard(g_queue_mutex);
                 g_messages.push_back(i);
-                std::cout << "Producer: Produced " << i << ". Queue size: " << g_messages.size() << std::endl;
-            } // 锁在此处释放
+                queued = g_messages.size();
+            }
             g_producer_condition.notify_one(); // 通知一个消费者有新数据
+            log_line("Producer: Produced ", i, ". Queue size: ", queued);
             std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 模拟生产耗时
         }
         { // 生产者结束信号
@@ -351,32 +366,31 @@ LIBLSX/
             g_stop_producing = true;
         }
         g_producer_condition.notify_all(); // 通知所有消费者可以停止了
-        std::cout << "Producer finished." << std::endl;
+        log_line("Producer finished.");
     }
 
     void consumer_thread(int id) {
-        std::cout << "Consumer " << id << " started." << std::endl;
+        log_line("Consumer ", id, " started.");
         while (true) {
-            std::unique_lock<std::mutex> ul(g_queue_mutex);
-            
-            // 使用带谓词的 wait，避免虚假唤醒和在队列为空时消费
-            g_producer_condition.wait(ul, [&]{
-                return !g_messages.empty() || g_stop_producing;
-            });
-
-            // 检查是否是停止信号且队列已空
-            if (g_stop_producing && g_messages.empty()) {
-                std::cout << "Consumer " << id << ": Stop signal received and queue empty. Exiting." << std::endl;
-                break;
+            int message;
+            std::size_t remaining;
+            {
+                std::unique_lock<std::mutex> ul(g_queue_mutex);
+                g_producer_condition.wait(ul, [] {
+                    return !g_messages.empty() || g_stop_producing;
+                });
+                // 收到停止信号后仍要取完剩余消息；break 同样会释放锁。
+                if (g_stop_producing && g_messages.empty()) {
+                    break;
+                }
+                message = g_messages.front();
+                g_messages.pop_front();
+                remaining = g_messages.size();
             }
-
-            // 消费数据
-            int message = g_messages.front();
-            g_messages.pop_front();
-            std::cout << "Consumer " << id << ": Consumed " << message 
-                      << ". Remaining in queue: " << g_messages.size() << std::endl;
+            log_line("Consumer ", id, ": Consumed ", message, ". Remaining in queue: ", remaining);
             std::this_thread::sleep_for(std::chrono::milliseconds(200)); // 模拟消费耗时
         }
+        log_line("Consumer ", id, ": Stop signal received and queue empty. Exiting.");
     }
 
     // int main() {

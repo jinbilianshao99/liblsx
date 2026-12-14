@@ -113,10 +113,10 @@
  * @endcode
  *
  * ### 注意事项
- * - **锁类型要求**: LockGuard 要求 MutexType 满足 BasicLockable 要求。`try_lock_for` 方法额外要求 MutexType 是定时互斥量类型（如 `std::timed_mutex`, `std::recursive_timed_mutex`）。
+ * - **锁类型要求**: 阻塞加锁要求 MutexType 满足 BasicLockable；调用 `try_lock()` 或走下述回退路径时还需支持非阻塞的 `try_lock()`。
  * - **所有权**: LockGuard 在构造时（除非使用 `std::defer_lock`）获取锁的所有权，并在析构时释放。确保 LockGuard 对象的生命周期与需要保护的临界区范围一致。
  * - **不可拷贝/赋值**: LockGuard 对象不可拷贝或赋值，以防止多个 LockGuard 对象管理同一个互斥量，导致未定义行为（如双重解锁）。
- * - **`try_lock_for` 行为**: `try_lock_for` 方法仅对定时互斥量有效。对于非定时互斥量，它会回退到调用 `try_lock`。
+ * - **`try_lock_for` 行为**: 根据互斥量和传入的时长类型选择调用方式。若底层无法直接用该时长调用 `try_lock_for`，只立即尝试一次 `try_lock()`。
  * - **等待**: 本类不提供 lock()/unlock()，不可直接传给 Condition::wait 或 std::lock。需要时请直接使用 std::unique_lock。
  */
 
@@ -201,24 +201,21 @@
             }
 
             /**
-             * @brief 尝试锁定互斥量，最多等待指定的时间。
-             * 尝试锁定关联的互斥量，最多等待 `timeout` 指定的时间。
-             * 此方法仅对定时互斥量类型 (std::timed_mutex, std::recursive_timed_mutex) 有效。
-             * 对于其他互斥量类型，它会回退到调用 `try_lock`。
+             * @brief 尝试加锁。仅在延迟构造且尚未持锁时调用。
+             * 若底层互斥量的 `try_lock_for(timeout)` 表达式有效（含隐式转换），
+             * 则转交该定时操作；否则只调用一次 `try_lock()`，不等待、不重试。
+             * 例如自定义锁仅接受整毫秒时，传入微秒类型会走回退路径。
              *
              * @tparam Rep 表示时间间隔的算术类型。
              * @tparam Period 表示时间单位的 std::ratio 类型。
-             * @param timeout 最大等待时间。
+             * @param timeout 传给底层定时操作的时长；回退时忽略。
              * @return 如果成功获取锁，返回 true；如果超时或未能获取锁，返回 false。
              */
             template<typename Rep, typename Period>
             bool try_lock_for(const std::chrono::duration<Rep, Period> &timeout) {
-                // 使用 if constexpr 在编译时根据 MutexType 选择不同的行为
                 if constexpr (SupportsTimedLock<MutexType, std::chrono::duration<Rep, Period>>::value) {
-                    // 对于定时互斥量，调用其 try_lock_for 方法
                     return lock_.try_lock_for(timeout);
                 } else {
-                    // 对于非定时互斥量，只调用 try_lock
                     return lock_.try_lock();
                 }
             }

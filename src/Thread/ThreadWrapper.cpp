@@ -54,10 +54,13 @@ namespace LSX_LIB::Thread
         }
     }
 
-    void ThreadWrapper::requestStop()
+    void ThreadWrapper::requestStop(std::shared_ptr<std::function<void()>>* retired)
     {
         {
             std::lock_guard<std::mutex> lock(control_->mtx_);
+            // 在同一次加锁中取走旧绑定并发布停止请求；join 期间产生的新绑定归下次启动。
+            // Scheduler 只请求取消，仍由其包装函数持有并释放任务。
+            if (retired) retired->swap(task_);
             control_->stopFlag_.store(true);
             control_->pauseFlag_.store(false);
         }
@@ -69,9 +72,7 @@ namespace LSX_LIB::Thread
         std::shared_ptr<std::function<void()>> retired;
         if (current_worker_ == this)
         {
-            requestStop();
-            std::lock_guard<std::mutex> lock(control_->mtx_);
-            retired.swap(task_); // 当前工作线程仍持有运行中的任务。
+            requestStop(&retired); // 当前工作线程仍持有运行中的任务。
             return;
         }
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
@@ -80,14 +81,11 @@ namespace LSX_LIB::Thread
 
     void ThreadWrapper::stopLocked(std::shared_ptr<std::function<void()>>& retired)
     {
-        requestStop();
+        requestStop(&retired);
         if (worker_.joinable()) worker_.join();
 
-        {
-            std::lock_guard<std::mutex> lock(control_->mtx_);
-            control_->state_.store(ThreadState::STOPPED);
-            retired.swap(task_);
-        }
+        std::lock_guard<std::mutex> lock(control_->mtx_);
+        control_->state_.store(task_ ? ThreadState::INIT : ThreadState::STOPPED);
     }
 
     void ThreadWrapper::pause()
@@ -115,13 +113,9 @@ namespace LSX_LIB::Thread
     {
         if (current_worker_ == this) return;
         // 先声明持有者，确保即使抛出异常也先释放生命周期锁。
-        std::shared_ptr<std::function<void()>> saved, retired;
+        std::shared_ptr<std::function<void()>> saved;
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-        {
-            std::lock_guard<std::mutex> lock(control_->mtx_);
-            saved = task_;
-        }
-        stopLocked(retired);
+        stopLocked(saved);
         {
             std::lock_guard<std::mutex> lock(control_->mtx_);
             if (!task_) task_ = std::move(saved);
@@ -144,7 +138,7 @@ namespace LSX_LIB::Thread
 
         try
         {
-            if (!control.stopFlag_) task();
+            if (!control.stopFlag_ || control.schedulerDispatch_) task();
         }
         catch (const std::exception& e)
         {

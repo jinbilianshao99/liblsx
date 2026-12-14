@@ -54,7 +54,9 @@ namespace Timer {
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
 
-/// 定时器唯一句柄，cancel/isActive 以此为凭据
+/// 同一份已加载的 liblsx 中，各 TimerWheel 分配的有效句柄互不重复。
+/// 仅在原实例上使用 cancel/isActive；isValid() 只判断非零，不表示任务仍在队列中。
+/// 不要自行构造、持久化或跨进程、跨独立库副本传递句柄。
 struct TimerId
 {
     std::uint64_t value = 0;
@@ -135,6 +137,7 @@ private:
         std::condition_variable cv_;
         Queue queue_;
         std::unordered_map<std::uint64_t, Queue::iterator> alive_;
+        // 兼容旧头文件内联构造器和 isRunning() 的布局；不再按实例分配 ID。
         std::uint64_t next_id_ = 1;
         std::atomic<bool> running_{false};
         bool shutdown_requested_ = false; // 由 mtx_ 保护

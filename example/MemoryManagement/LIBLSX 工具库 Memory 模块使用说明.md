@@ -203,9 +203,9 @@ std::cout << "Pipe peeked " << peeked.size() << " byte." << std::endl;
 > std::mutex 重入死锁，首次入队即阻塞。现已通过内部不加锁检查修复，
 > 下方接口签名与行为描述均以修复后为准。 (`CircularQueue<T>`)
 
-实现一个通用的循环队列，可以存储任意类型 `T` 的数据。它具有固定的容量，并循环利用底层存储空间。
+实现一个通用的循环队列，按先进先出顺序保存元素。容量固定的是元素个数，不是总字节数。
 
-* **用途:** 需要固定内存占用、高效存取元素的缓冲场景。
+* **用途:** 需要限定排队数量的缓冲场景。普通整数等直接放在预分配槽位里；带非平凡析构的对象每次入队会分配一个独立节点。
 * **特点:** 有界，固定容量，线程安全。
 
 **类定义:**
@@ -223,7 +223,7 @@ CircularQueue(size_t usable_capacity); // 创建指定可用容量的循环队�
 
 **管理函数:**
 
-* `void Clear();` : 清空队列（逻辑上重置指针，不擦除数据）。
+* `void Clear();` : 移除全部元素，解锁后释放旧节点。并发写入的新元素不会被旧节点的清理移除。不会保证将内存字节清零。
 
 **数据存取函数:**
 
@@ -232,6 +232,8 @@ CircularQueue(size_t usable_capacity); // 创建指定可用容量的循环队�
 * `std::optional<T> Dequeue();` : 移除并返回队列头部的元素。如果队列为空，返回 `std::nullopt`。
 * `std::optional<T> Get();` : `Dequeue` 的别名。
 * `std::optional<T> Peek() const;` : 返回队首元素的副本，不移除；为空时返回 `std::nullopt`。
+
+例如，队列保存带 `std::shared_ptr` 的可复制事件时，`Get()` 成功后原槽位不再持有该引用，返回值仍持有它。元素复制时不要重入同一队列。内存分配或复制构造可能抛异常；返回值构造失败不会提交出队。清空独立节点需要临时指针数组，分配失败则队列不变。升级后请用新头文件重编所有使用此模板的代码。
 
 **状态函数:**
 
@@ -324,8 +326,11 @@ SharedMemory(); // 创建一个 SharedMemory 对象实例
 
 * `bool Create(const std::string& key_or_name, size_t size);` : 创建并附加到一个新的共享内存段。如果已存在同名段，通常会失败（取决于 OS 实现和标志）。`key_or_name` 用于标识共享内存段（在 POSIX 系统上通常是用于 `ftok` 的文件路径，在 Windows 上是对象名称）。`size` 为段的大小（字节）。成功返回 `true`。
 * `bool Open(const std::string& key_or_name, size_t size);` : 附加到已存在的共享内存段。`size` 用于指定映射视图的大小（通常等于或小于实际段大小）。成功返回 `true`。
-* `void Detach();` : 从当前进程的地址空间分离共享内存段。分离后不能读写；创建者仍需 Destroy 后才能复用对象。
-* `bool Destroy();` : 标记共享内存段进行销毁。通常只有创建者才应该调用此方法。段会在最后一个进程分离后被 OS 实际删除。成功返回 `true`。
+* `bool TryDetach();` : 解除本地映射并在 Windows 关闭本地句柄。全部成功或已完成返回 `true`。失败可重试，只重试尚未完成的步骤；不能仅凭 `IsAttached() == false` 推断句柄已关闭。
+* `void Detach();` : 兼容旧调用，忽略 `TryDetach()` 的结果。分离后不能读写，创建者仍须调用 `Destroy()` 后才能复用对象。
+* `bool Destroy();` : 创建者可直接调用，内部完成本地清理，Linux 还会标记段待删除。全部成功返回 `true` 并放弃所有权；其他映射或句柄仍在时，系统可能稍后才回收。非所有者调用（含成功后再次调用）返回 `false`，不重复清理。
+
+如果创建或打开失败后还需要复用实例，先检查 `IsOwner()`。所有者调用 `Destroy()`，其余调用 `TryDetach()`。失败时保留该实例，记录错误并排除原因后重试，不要把析构当成成功回执。
 
 **数据存取函数:**
 
@@ -342,28 +347,26 @@ SharedMemory(); // 创建一个 SharedMemory 对象实例
 * `bool IsOwner() const;` : 检查当前进程中的实例是否为创建者。Linux 单线程 fork 后，继承的副本不是所有者，Destroy 返回 false，析构只解除自己的映射。不要在多线程 fork 的子进程中继续使用可能持锁的 C++ 对象。Windows 映射名采用窄字符串系统 API，跨进程建议使用一致的 ASCII 名称。
 * `static bool Exists(const std::string& key_or_name);` : （概念性接口，未实现）检查一个共享内存段是否存在。
 
-**示例:**
+**示例:** 先用两个对象演示读写顺序。Linux 需先创建一个仅供测试的普通文件作为键；Windows 则改用唯一的 ASCII 映射名。在真实的两个进程间，请额外同步写入完成、读取完成这两个时刻。
 
 ```cpp
-// Process 1 (Creator)
-SharedMemory shm_creator;
-if (shm_creator.Create("/tmp/my_shm_file", 1024)) { // Use a file path for POSIX ftok
-    if (shm_creator.IsOwner()) {
-        uint8_t* addr = static_cast<uint8_t*>(shm_creator.GetAddress());
-        if (addr) {
-            shm_creator.Write(0, (const uint8_t*)"Hello SHM", 9);
-        }
-        shm_creator.Detach();
-        // In a real app, Process 1 might wait here, then call shm_creator.Destroy();
+// 需要 <iostream>、<string>、<vector> 和 MemoryManagement/SharedMemory.h
+bool roundTrip(const std::string& key) {
+    LSX_LIB::Memory::SharedMemory creator, reader;
+    if (!creator.Create(key, 1024) || !creator.IsOwner()) return false;
+    const std::vector<uint8_t> message{'H', 'i'};
+    bool ok = creator.Write(0, message) == message.size()
+           && reader.Open(key, 1024)
+           && reader.Read(0, message.size()) == message;
+    if (!reader.TryDetach()) {
+        std::cerr << "Reader cleanup failed\n";
+        ok = false;
     }
-}
-
-// Process 2 (Reader)
-SharedMemory shm_reader;
-if (shm_reader.Open("/tmp/my_shm_file", 1024)) {
-     std::vector<uint8_t> data = shm_reader.Read(0, 10); // Read 10 bytes
-     std::cout << "Read from SHM: " << std::string(data.begin(), data.end()) << std::endl;
-     shm_reader.Detach();
+    if (!creator.Destroy()) {
+        std::cerr << "Owner cleanup failed\n";
+        ok = false;
+    }
+    return ok;
 }
 ```
 
@@ -406,7 +409,7 @@ Buffer(size_t size); // 创建指定初始大小的缓冲区
 
 * `size_t GetSize() const;` : 返回缓冲区当前的大小（字节数）。
 * `bool IsEmpty() const;` : 检查缓冲区是否为空。
-* `size_t Capacity() const;` : 返回缓冲区的容量（等同于当前大小）。
+* `size_t Capacity() const;` : 返回当前可读写的字节数，等于 `GetSize()`，不是底层预留空间。缩至 8 字节后为 8，`Clear()` 后为 0，不代表已归还全部分配内存。
 
 **示例:**
 

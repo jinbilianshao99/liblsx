@@ -90,31 +90,77 @@ for (auto b : recv_bytes) parser.feed(b);
 | reset / pending / framesAccepted / framesRejected | 状态与统计 |
 | static contentOf(...) | 去掉头尾取内容区间 |
 
-批量提帧：extractFrames(data, len, header, ender, frames) 返回末尾未成帧的字节数，保留到下一批继续。
+批量提帧：`extractFrames(data, len, header, ender, frames)` 返回末尾未成帧的字节数，包含只收到一部分的帧头。把这段尾部原样拼到下一批开头，已成帧的部分不要重复提交。这个便捷函数仅按帧头、帧尾拆帧；需要转义或校验时，请像下例一样复用同一个 `FrameParser`。
 
 ## 与 Serialize / Checksum 组合
+
+假设两端约定：帧头 `AA 55`，内容是 2 字节小端采样值和 1 字节异或校验码，帧尾 `0D 0A`。例如采样值 `0x0A0D` 的两个字节正好是 `0D 0A`。如果直接发送，接收端会把数据当成帧尾。
+
+1. **发送端**先对原始 2 字节求异或，再逐字节处理采样值和校验码。遇到 `1B`、`0D` 或 `0A`，在原字节前插入 `1B`。真正的帧头、帧尾不转义。
+2. **接收端**用 `setEscapeByte(0x1B)` 还原内容，检查长度和校验码，再读出采样值。
+
+因此，`0x0A0D` 的线上字节是 `AA 55 1B 0D 1B 0A 07 0D 0A`。这是示例双方约定的格式，不是库的默认行为。对接已有设备时不能单方面开启转义；若双方采用长度字段定帧，请按该协议配置。
 
 ```cpp
 #include "Protocol/FrameParser.h"
 #include "Checksum/Checksum.h"
 #include "Serialize/Serialize.h"
+#include <cstdint>
+#include <functional>
+#include <vector>
 
-// 示例：帧头 AA 55 + 2 字节小端采样值 + 1 字节异或校验 + 帧尾 0D 0A。
-void configure(LSX_LIB::Protocol::FrameParser& parser) {
+std::vector<std::uint8_t> encodeSample(std::uint16_t sample) {
+    LSX_LIB::Serialize::BinaryWriter body(3);
+    body.writeU16(sample);
+    body.writeU8(LSX_LIB::Checksum::xor8(body.data().data(), body.size()));
+
+    std::vector<std::uint8_t> wire = {0xAA, 0x55};
+    for (auto b : body.data()) {
+        if (b == 0x1B || b == 0x0D || b == 0x0A) wire.push_back(0x1B);
+        wire.push_back(b);
+    }
+    wire.push_back(0x0D);
+    wire.push_back(0x0A);
+    return wire;
+}
+
+void configure(LSX_LIB::Protocol::FrameParser& parser,
+               std::function<void(std::uint16_t)> onSample) {
     parser.setHeader({0xAA, 0x55});
     parser.setEnder({0x0D, 0x0A});
+    parser.setEscapeByte(0x1B);
     parser.setCheckCallback([](const std::uint8_t* d, std::size_t n) {
-        return n >= 1 && LSX_LIB::Checksum::xor8(d, n - 1) == d[n - 1];
+        return n == 3 && LSX_LIB::Checksum::xor8(d, 2) == d[2];
     });
-    parser.onFrame([](const std::uint8_t* f, std::size_t n) {
+    parser.onFrame([onSample](const std::uint8_t* f, std::size_t n) {
         const std::uint8_t* body; std::size_t len;
         if (!LSX_LIB::Protocol::FrameParser::contentOf(f, n, 2, 2, &body, &len)
             || len != 3) return;
         LSX_LIB::Serialize::BinaryReader r(body, len - 1);  // 不含校验字节
         const auto sample = r.readU16();
         if (r.fail() || r.remaining() != 0) return;
-        (void)sample;  // 在这里提交给业务层
+        onSample(sample);
     });
+}
+```
+
+在上面的代码后追加以下入口即可做内存回环自测，不需要串口或网络。所有 65,536 个采样值都应各收到一次，顺序一致，程序退出码为 0。
+
+```cpp
+int main() {
+    std::uint32_t received = 0;
+    bool inOrder = true;
+    LSX_LIB::Protocol::FrameParser parser(7);  // 容量按去掉转义前缀后的整帧计算
+    configure(parser, [&](std::uint16_t sample) {
+        if (sample != received) inOrder = false;
+        ++received;
+    });
+    for (std::uint32_t i = 0; i < 65536; ++i) {
+        const auto wire = encodeSample(static_cast<std::uint16_t>(i));
+        for (auto b : wire) parser.feed(b);  // 转义前缀与后续字节可以分开到达
+    }
+    return inOrder && received == 65536 && parser.framesRejected() == 0
+           && parser.pending() == 0 ? 0 : 1;
 }
 ```
 

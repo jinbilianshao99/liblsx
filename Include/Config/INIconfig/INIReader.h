@@ -547,33 +547,36 @@ namespace LSX_LIB::Config {
 
         /**
          * @brief 从 INI 文件中获取整数 (long) 值。
-         * @details 如果未找到或不是有效的整数（十进制 "1234"，"-1234" 或十六进制 "0x4d2"），则返回 default_value。
+         * @details 兼容旧行为：strtol 以基数 0 读取数字前缀（0 前缀为八进制，0x 为十六进制）。
+         *          例如 "09" 得到 0，"8000ms" 得到 8000；严格读取请改用 ConfigStore::getInt。
          * @param section 节名。
          * @param name 名称（键名）。
-         * @param default_value 默认值，当配置项不存在或无效时返回。
-         * @return 找到的整数值，如果未找到或无效则返回 default_value。
+         * @param default_value 缺少配置项或未读到任何数值前缀时返回。
+         * @return strtol 的转换结果；不检查尾缀或范围错误。
          */
         long GetInteger(const std::string &section, const std::string &name,
                         long default_value) const;
 
         /**
          * @brief 从 INI 文件中获取实数（浮点 double）值。
-         * @details 如果未找到或不是有效的浮点数值（根据 strtod()），则返回 default_value。
+         * @details 兼容旧行为：strtod 按当前 C 数值区域读取前缀，不要求消耗整个字符串。
+         *          例如 C 区域下 "1.25s" 得到 1.25；严格读取请改用 ConfigStore::getDouble。
          * @param section 节名。
          * @param name 名称（键名）。
-         * @param default_value 默认值，当配置项不存在或无效时返回。
-         * @return 找到的浮点数值，如果未找到或无效则返回 default_value。
+         * @param default_value 缺少配置项或未读到任何数值前缀时返回。
+         * @return strtod 的转换结果；不检查尾缀或范围错误。
          */
         double GetReal(const std::string &section, const std::string &name,
                        double default_value) const;
 
         /**
          * @brief 从 INI 文件中获取单精度浮点数值 (float)。
-         * @details 如果未找到或不是有效的浮点数值（根据 strtof()），则返回 default_value。
+         * @details 兼容旧行为：strtof 按当前 C 数值区域读取前缀，不要求消耗整个字符串。
+         *          需要严格解析请使用 ConfigStore::get<float>。
          * @param section 节名。
          * @param name 名称（键名）。
-         * @param default_value 默认值，当配置项不存在或无效时返回。
-         * @return 找到的单精度浮点数值，如果未找到或无效则返回 default_value。
+         * @param default_value 缺少配置项或未读到任何数值前缀时返回。
+         * @return strtof 的转换结果；不检查尾缀或范围错误。
          */
         float GetFloat(const std::string &section, const std::string &name,
                        float default_value) const;

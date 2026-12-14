@@ -187,6 +187,9 @@ namespace LSX_LIB {
             FileWriter& operator=(const FileWriter&) = delete;
 
         private:
+            friend class Logger;
+            // Reuse the exact path chosen by the writer, without resolving cwd a second time.
+            void RememberPath(std::string& configured) const;
             struct State;
             std::shared_ptr<State> state_;
         };

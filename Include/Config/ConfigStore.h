@@ -86,7 +86,7 @@ public:
 
     // ---- 读写文件 ----
 
-    /// @brief 从 INI 文件加载；返回 Result（文件不存在/解析出错时携带说明）
+    /// @brief 从 INI 文件加载；返回 Result（打开、读取或解析失败时携带路径，保留旧配置）
     // 成功加载会替换所有键，并在锁外通知变化。
     OpResult load(const std::string& path);
 
@@ -109,7 +109,7 @@ public:
     std::int64_t getInt(const std::string& section, const std::string& key,
                         std::int64_t default_value = 0) const;
 
-    /// 取浮点；不存在或非法返回 default_value
+    /// 浮点数使用固定的小数点 .；不存在或非法返回 default_value
     double getDouble(const std::string& section, const std::string& key,
                      double default_value = 0.0) const;
 
@@ -224,6 +224,7 @@ private:
     static std::string valueToString(const std::string& v) { return v; }
     static std::string valueToString(std::int64_t v);
     static std::string valueToString(double v);
+    static bool parseFloating(const std::string& text, long double& value);
     static std::string valueToString(bool v) { return v ? "true" : "false"; }
 
     /// 模板转发：消除 bind<T> 中 int/long 等整型默认值的重载歧义
@@ -252,19 +253,19 @@ private:
         {
             const auto t = trim(s);
             if (t.empty()) return def;
-            std::size_t n = 0;
             try
             {
                 if constexpr (std::is_floating_point_v<T>)
                 {
-                    const auto value = std::stold(t, &n);
-                    if (n != t.size() || !std::isfinite(value) ||
+                    long double value;
+                    if (!parseFloating(t, value) ||
                         std::abs(value) > (std::numeric_limits<T>::max)()) return def;
                     const auto converted = static_cast<T>(value);
                     return converted == 0 && value != 0 ? def : converted;
                 }
                 else
                 {
+                    std::size_t n = 0;
                     const std::size_t start = t.front() == '-' || t.front() == '+' ? 1 : 0;
                     const int base = t.size() >= start + 2 && t[start] == '0' &&
                         (t[start + 1] == 'x' || t[start + 1] == 'X') ? 16 : 10;

@@ -138,11 +138,22 @@ bool readGzipHeader(const std::uint8_t* data, std::size_t len, std::size_t& pos)
     return len - pos > 8;
 }
 
+bool needsZlibDictionary(const std::uint8_t* data, std::size_t len) noexcept
+{
+    // RFC 1950：只有合法的 CMF/FLG、FDICT 标志及完整的 4 字节 DICTID 才能判定。
+    if (len < 6) return false;
+    const unsigned cmf = data[0], flg = data[1];
+    return (cmf & 0x0f) == 8 && (cmf >> 4) <= 7 &&
+           ((cmf << 8) + flg) % 31 == 0 && (flg & 0x20) != 0;
+}
+
 CodecResult unpack(const std::uint8_t* data, std::size_t len, Format format,
                    std::size_t limit, std::size_t hint = 0)
 {
     if (!data || len == 0) return {Status::InvalidData, {}};
     if (len > maxInput || hint > limit) return {Status::LimitExceeded, {}};
+    if (format == Format::Zlib && needsZlibDictionary(data, len))
+        return {Status::UnsupportedDictionary, {}};
     const auto initial = std::min(len, limit / 4) * 4;
     Bytes out(hint ? hint : std::min(limit, std::max<std::size_t>(1024, initial)));
     std::size_t pos = 0, used = 0;
@@ -219,6 +230,7 @@ BufferResult rleEncodeTo(const std::uint8_t* data, std::size_t len, std::uint8_t
                          std::size_t capacity) noexcept
 {
     if (!out && capacity) return {Status::InvalidData, 0};
+    if (len > MaxPlainSize) return {Status::LimitExceeded, 0};
     return rle(data, len, out, capacity, true);
 }
 

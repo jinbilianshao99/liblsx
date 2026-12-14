@@ -14,7 +14,7 @@ inline int receiveTcp(const std::shared_ptr<SocketSession>& session,
                       std::uint8_t* buffer, std::size_t size)
 {
     if (!session || !buffer || !size || size > INT_MAX) return -1;
-    std::lock_guard<std::mutex> read(session->reading);
+    std::lock_guard<std::timed_mutex> read(session->reading);
     while (!session->cancelled.load()) {
         const auto received = ::recv(session->handle, reinterpret_cast<char*>(buffer),
                                      static_cast<int>(size), 0);

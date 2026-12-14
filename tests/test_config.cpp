@@ -8,6 +8,13 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "../examples/example_temp_file.h"
 #include "Config/GpioConfig/GPIOReader.h"
 
@@ -105,3 +112,50 @@ LSX_TEST(GPIOReader, MissingValueFileReportsError) {
     LSX_EXPECT_TRUE(!gpio.readGPIOState());
     LSX_EXPECT_TRUE(!gpio.WriteGPIOState(true));
 }
+
+LSX_TEST(INIReader, LegacyNumericPrefixes) {
+    // 旧接口按数值前缀解析，不能无提示改为 ConfigStore 的严格规则。
+    auto ini = readIni("[s]\ncount=09\nport=8000ms\nrate=1.25s\nmissing=auto\n");
+    LSX_EXPECT_EQ(ini.ParseError(), 0);
+    LSX_EXPECT_EQ(ini.GetInteger("s", "count", -1), 0);
+    LSX_EXPECT_EQ(ini.GetInteger("s", "port", -1), 8000);
+    LSX_EXPECT_EQ(ini.GetReal("s", "rate", -1), 1.25);
+    LSX_EXPECT_EQ(ini.GetFloat("s", "rate", -1), 1.25f);
+    LSX_EXPECT_EQ(ini.GetInteger("s", "missing", -1), -1);
+}
+
+#ifndef _WIN32
+LSX_TEST(GPIOReader, ReportsBufferedWriteFailure) {
+    char dir[] = "/tmp/liblsx-test-gpio-XXXXXX";
+    LSX_EXPECT_TRUE(::mkdtemp(dir) != nullptr);
+    struct Cleanup {
+        const char* dir;
+        std::string path;
+        ~Cleanup() { std::remove(path.c_str()); ::rmdir(dir); }
+    } cleanup{dir, std::string(dir) + "/value"};
+    std::ofstream(cleanup.path).put('0');
+    Config::GPIOReader gpio(dir);
+    LSX_EXPECT_TRUE(!gpio.hanError());
+    LSX_EXPECT_TRUE(gpio.WriteGPIOState(true) && gpio.readGPIOState());
+
+    // 仅在子进程限制自建普通文件的写入；不修改父进程限额或连接硬件。
+    const auto pid = ::fork();
+    LSX_EXPECT_TRUE(pid >= 0);
+    if (pid == 0) {
+        struct rlimit limit{};
+        if (::getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) ::_exit(77);
+        limit.rlim_cur = 0;
+        if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) ::_exit(77);
+        ::_exit(gpio.WriteGPIOState(false) ? 1 : 0);
+    }
+    int status = 0;
+    pid_t waited;
+    do { waited = ::waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    LSX_EXPECT_EQ(waited, pid);
+    LSX_EXPECT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) LSX_SKIP("无法设置子进程单文件写入上限");
+    LSX_EXPECT_EQ(WEXITSTATUS(status), 0);
+    LSX_EXPECT_EQ(std::ifstream(cleanup.path).peek(), std::char_traits<char>::eof());
+}
+#endif

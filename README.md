@@ -5,9 +5,9 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.8.4（unified 单库版）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
+特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.8.5（unified 单库版）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
 
-> **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.8.4 正式版与 v0.8.3 和两个候选包不兼容。见[升级说明](RELEASE.md)及[验证记录](docs/VALIDATION.md)。
+> **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.8.5 的动态库 ABI 与 v0.8.4 不兼容；不要混用，也不要用软链接伪装兼容。见[升级说明](RELEASE.md)及[本版验证](docs/VALIDATION-0.8.5.md)。
 
 ## 第一次用 liblsx？先跑通一个小程序
 
@@ -195,7 +195,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 
 ## 项目状态与贡献
 
-- **当前版本**：v0.8.4
+- **当前版本**：v0.8.5
 - **模块数**：18 个；WebSocket 为 DataTransfer 内置功能，另附 HTTP／JSON／SQLite 等组件
 - **测试覆盖**：功能入口与限制见 [示例功能验证说明](examples/README.md)，平台不可用项不计为通过。
 - **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
@@ -207,7 +207,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.4（核心 SONAME 提升为 liblsx.so.2）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.5（SONAME 为 liblsx.so.3）
 ```
 
 ### 验证内置 WebSocket
@@ -236,7 +236,7 @@ arm32 同理，toolchain 前缀可通过 `-DARM32_TOOLCHAIN_PREFIX=...` 覆盖�
 - `static` / `shared`：只构建其一
 - 如需生成可执行示例，请启用 `BUILD_EXAMPLES=ON`；库目标不再支持缺少 `main()` 的 `TARGET_TYPE=executable`。
 
-启用 `ENABLE_TESTS` 或 `BUILD_EXAMPLES` 时，`both` 和 `static` 模式链接静态库，`shared` 模式链接动态库。v0.8.4 更改了部分 C++ 类布局，从 v0.8.3 或候选包升级请重新编译应用和所有依赖该库的组件。
+启用 `ENABLE_TESTS` 或 `BUILD_EXAMPLES` 时，`both` 和 `static` 模式链接静态库，`shared` 模式链接动态库。v0.8.5 更改了部分 C++ 类布局，从旧版升级请用新头文件重新编译应用和所有依赖该库的组件。
 
 ### 集成到其他 CMake 项目
 
@@ -291,7 +291,13 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 ## 更新日志
 
-### v0.8.4（正式版）
+### v0.8.5
+
+- 按 v0.8.4 审查清单处理 58 项，覆盖并发、边界处理、可选 SQLite 服务和 SDK。逐项见[整改对照](docs/REMEDIATION-0.8.5.md)，平台限制见[本版验证](docs/VALIDATION-0.8.5.md)。
+- WebSocket 仍属于 DataTransfer，只链接 liblsx；不添加 Boost、外部依赖或 WebSocket 构建开关。默认普通测试不跑局域网广播和组播。
+- Linux 动态库 SONAME 升至 `liblsx.so.3`。升级请看[迁移与构建说明](RELEASE.md)。
+
+### v0.8.4（历史记录）
 
 - unified 修订：沿用无 Boost 的 C++17 原生套接字实现，WebSocket 直接编入 liblsx；保留 DataTransfer 公开接口和兼容头，移除原扩展库及开关。请在新的构建目录中重新生成，避免误用原先的缓存和 SDK。
 

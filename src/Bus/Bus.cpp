@@ -10,7 +10,10 @@
 #include <limits>
 #include <cstring>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <linux/i2c-dev.h>
@@ -35,12 +38,43 @@ OpResult checkInjectedFd(int& fd)
     return {};
 }
 
+// Do not retry short writes: a partial request may already be visible to the peer.
+OpResult injectedWrite(int fd, const std::uint8_t* tx, std::size_t size)
+{
+    const auto sent = ::send(fd, tx, size, MSG_NOSIGNAL);
+    if (sent >= 0 || errno != ENOTSOCK)
+        return detail::checkCount("injected write", size, sent);
+
+    // Pipes do not support MSG_NOSIGNAL. Temporarily block SIGPIPE in this thread
+    // only and leave any signal already pending on entry for the caller.
+    sigset_t pipeSignal, pending;
+    ::sigemptyset(&pipeSignal);
+    ::sigaddset(&pipeSignal, SIGPIPE);
+    sigset_t previous;
+    const int error = ::pthread_sigmask(SIG_BLOCK, &pipeSignal, &previous);
+    if (error) return Result::Err(errnoMsg("block SIGPIPE", error));
+    struct RestoreMask {
+        sigset_t mask;
+        ~RestoreMask() { ::pthread_sigmask(SIG_SETMASK, &mask, nullptr); }
+    } restore{previous};
+    if (::sigpending(&pending) < 0) return Result::Err(errnoMsg("query pending signals"));
+    const auto written = ::write(fd, tx, size);
+    const int saved = errno;
+    // Linux can signal even when a reader closes after a partial pipe write.
+    if (!::sigismember(&pending, SIGPIPE) &&
+        ((written < 0 && saved == EPIPE) || (written >= 0 && std::size_t(written) < size))) {
+        const timespec nowait{};
+        while (::sigtimedwait(&pipeSignal, nullptr, &nowait) < 0 && errno == EINTR) {}
+    }
+    errno = saved;
+    return detail::checkCount("injected write", size, written);
+}
+
 OpResult injectedTransfer(int fd, const std::uint8_t* tx, std::size_t txSize,
                           std::uint8_t* rx, std::size_t rxSize)
 {
     if (txSize) {
-        const auto n = ::write(fd, tx, txSize);
-        auto result = detail::checkCount("injected write", txSize, n);
+        auto result = injectedWrite(fd, tx, txSize);
         if (result.isErr()) return result;
     }
     std::size_t got = 0;
@@ -51,6 +85,12 @@ OpResult injectedTransfer(int fd, const std::uint8_t* tx, std::size_t txSize,
         got += static_cast<std::size_t>(n);
     }
     return {};
+}
+
+// Reverse the address bytes before using the existing big-endian wire encoder.
+constexpr std::uint16_t swapAddress(std::uint16_t reg)
+{
+    return static_cast<std::uint16_t>((reg >> 8) | (reg << 8));
 }
 } // namespace
 
@@ -148,6 +188,16 @@ Result::Result<std::uint8_t> I2cBus::readRegister16(std::uint16_t reg)
     std::vector<std::uint8_t> r(1);
     if (auto status = transactLocked(w, r, true); status.isErr()) return Result::Err(status.error());
     return Result::Ok(r[0]);
+}
+
+OpResult I2cBus::writeRegister16LE(std::uint16_t reg, std::uint8_t value)
+{
+    return writeRegister16(swapAddress(reg), value);
+}
+
+Result::Result<std::uint8_t> I2cBus::readRegister16LE(std::uint16_t reg)
+{
+    return readRegister16(swapAddress(reg));
 }
 
 Result::Result<std::vector<std::uint8_t>> I2cBus::readBlock(std::uint8_t reg, std::size_t len)
@@ -307,12 +357,21 @@ int SpiBus::bitsPerWord() const
     return ::ioctl(fd_, SPI_IOC_RD_BITS_PER_WORD, &b) >= 0 ? b : -1;
 }
 
-int SpiBus::speedHz() const
+Result::Result<std::uint32_t> SpiBus::speedHzExact() const
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (fd_ < 0) return -1;
+    if (fd_ < 0) return Result::Err(std::string("SPI bus not open"));
     std::uint32_t h = speed_hz_;
-    if (!injected_ && ::ioctl(fd_, SPI_IOC_RD_MAX_SPEED_HZ, &h) < 0) return -1;
+    if (!injected_ && ::ioctl(fd_, SPI_IOC_RD_MAX_SPEED_HZ, &h) < 0)
+        return Result::Err(errnoMsg("read SPI speed failed"));
+    return Result::Ok(h);
+}
+
+int SpiBus::speedHz() const
+{
+    const auto speed = speedHzExact();
+    if (speed.isErr()) return -1;
+    const auto h = speed.value();
     // uint32 -> int 直接转换在 > INT_MAX Hz 时会变成负数，饱和到 INT_MAX
     return h > static_cast<std::uint32_t>(std::numeric_limits<int>::max())
                ? std::numeric_limits<int>::max() : static_cast<int>(h);

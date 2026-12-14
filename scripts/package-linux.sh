@@ -4,7 +4,7 @@
 # Usage: ./scripts/package-linux.sh [scratch-parent] [output-directory]
 set -euo pipefail
 export LC_ALL=C
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 scratch="$(realpath -m "${1:-$root/build/package-linux}")"
 out="$(realpath -m "${2:-$root/dist}")"
 jobs="${JOBS:-2}"
@@ -20,21 +20,45 @@ unset DESTDIR
 mkdir -p -- "$scratch" "$out"
 work="$(mktemp -d "$scratch/lsx.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
+# A checked-in allowlist also works in source archives without .git.
+# Isolate build inputs before any CMake globbing, not just before copying docs.
+files=()
+payload=()
+expected="$work/expected"
+while IFS=' ' read -r kind rel; do
+    rel="${rel%$'\r'}"
+    [[ -n "$rel" && -f "$root/$rel" && "$(realpath -e -- "$root/$rel")" == "$root/$rel" ]] ||
+        { echo "Missing or non-canonical SDK input: $rel" >&2; exit 2; }
+    files+=("$rel")
+    case "$kind" in
+        build) continue ;;
+        copy) payload+=("$rel"); dest="$rel" ;;
+        public) dest="include/lsx/${rel#Include/}" ;;
+        notice) dest="share/licenses/lsx/${rel##*/}" ;;
+        *) echo "Unknown manifest action: $kind" >&2; exit 2 ;;
+    esac
+    printf '%s\n' "$dest" >> "$expected"
+done < "$root/scripts/sdk-files.txt"
+mkdir -p "$work/source"
+(cd "$root" && cp --parents -- "${files[@]}" "$work/source")
+root="$work/source"
 build="$work/build"
 args=(
     -DCMAKE_BUILD_TYPE=Release -DTARGET_TYPE=both "-DCOMPILER_TARGET=$label"
     -DENABLE_OPENMP=OFF -DENABLE_TESTS=ON -DBUILD_EXAMPLES=ON
-    -DCMAKE_INSTALL_LIBDIR=lib
+    -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_DATADIR=share
     -DCMAKE_INSTALL_BINDIR=bin -DCMAKE_INSTALL_INCLUDEDIR=include
     "-DCMAKE_INSTALL_PREFIX=$work/stage"
 )
 cmake -S "$root" -B "$build" "${args[@]}"
-for key in LIBDIR:lib BINDIR:bin INCLUDEDIR:include; do
+for key in LIBDIR:lib BINDIR:bin INCLUDEDIR:include DATADIR:share; do
     grep -Eq "^CMAKE_INSTALL_${key%:*}:[^=]+=${key#*:}$" "$build/CMakeCache.txt" ||
         { echo "Non-relative install destination: $key" >&2; exit 2; }
 done
 version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Cannot resolve project version.' >&2; exit 2; }
+abi="$(sed -n 's/^LSX_SOVERSION:INTERNAL=//p' "$build/CMakeCache.txt")"
+[[ "$abi" =~ ^[0-9]+$ ]] || { echo 'Cannot resolve library ABI.' >&2; exit 2; }
 name="liblsx-v$version-unified-linux-$machine"
 pkg="$work/stage/$name"
 cmake --build "$build" --config Release --parallel "$jobs" --target \
@@ -52,32 +76,21 @@ require_tests() {
 require_tests "$build" 2 "$work/ctest.log" -R '^(lsx_websocket_tests|example_websocket)$'
 cmake --install "$build" --config Release --prefix "$pkg"
 cmake --install "$build" --config Release --prefix "$pkg" --component Examples
-cp -- "$root/README.md" "$root/LICENSE" "$root/RELEASE.md" "$pkg/"
-cp -R -- "$root/docs" "$root/example" "$pkg/"
-mkdir -p "$pkg/examples" "$pkg/tests"
-cp -- "$root/examples/README.md" "$root/examples/"*.cpp "$root/examples/"*.h "$pkg/examples/"
-mkdir -p "$pkg/examples/quickstart"
-cp -- "$root/examples/quickstart/"{CMakeLists.txt,main.cpp,README.md} "$pkg/examples/quickstart/"
-mkdir -p "$pkg/benchmarks"
-cp -- "$root/benchmarks/"{README.md,bench_frameparser.cpp} "$pkg/benchmarks/"
-# test_bus.cpp references this implementation detail by relative path.
-mkdir -p "$pkg/src/Bus"
-cp -- "$root/src/Bus/Transaction.h" "$pkg/src/Bus/"
-cp -- "$root/tests/README.md" "$root/tests/"*.cpp "$root/tests/"*.h "$pkg/tests/"
+(cd "$root" && cp --parents -- "${payload[@]}" "$pkg")
 cp -- "$root/Include/Http/httplib用法.md" "$pkg/include/lsx/Http/"
 find "$pkg/docs" -type f -name '*.md' -exec sed -i 's|\.\./Include/|../include/lsx/|g' {} +
 test -s "$pkg/lib/liblsx.a"
 test -s "$pkg/lib/liblsx.so.$version"
-test -e "$pkg/lib/liblsx.so.2"
+test -e "$pkg/lib/liblsx.so.$abi"
 # Refuse extra libraries or stale plug-ins instead of packaging a mixed SDK.
 for f in "$pkg"/lib/lib*.a "$pkg"/lib/lib*.so*; do
     case "${f##*/}" in
-        liblsx.a|liblsx.so|liblsx.so.2|"liblsx.so.$version") ;;
+        liblsx.a|liblsx.so|liblsx.so.$abi|"liblsx.so.$version") ;;
         *) echo "Unexpected library in unified SDK: $f" >&2; exit 1 ;;
     esac
 done
 if command -v readelf >/dev/null 2>&1; then
-    readelf -d "$pkg/lib/liblsx.so.$version" | grep -F '[liblsx.so.2]' >/dev/null
+    readelf -d "$pkg/lib/liblsx.so.$version" | grep -F "[liblsx.so.$abi]" >/dev/null
 fi
 test -s "$pkg/include/lsx/DataTransfer/WebSocket.h"
 test -s "$pkg/include/lsx/WebSocket/WebSocket.h"
@@ -101,6 +114,16 @@ require_tests "$work/consumer" 4 "$work/consumer.log"
         done
     fi
 } > "$pkg/BUILD-INFO.txt"
-tar -C "$work/stage" -czf "$out/$name.tar.gz" "$name"
+# Compare the actual archive (not just its source tree) against the manifest
+# plus a small, explicit set of generated outputs before publishing either file.
+printf '%s\n' BUILD-INFO.txt bin/example_websocket lib/liblsx.a lib/liblsx.so \
+    "lib/liblsx.so.$abi" "lib/liblsx.so.$version" \
+    lib/cmake/lsx/lsx{Config,ConfigVersion,Targets,Targets-release}.cmake >> "$expected"
+sort -o "$expected" "$expected"
+tar -C "$work/stage" -czf "$work/$name.tar.gz" "$name"
+tar --quoting-style=literal -tzf "$work/$name.tar.gz" |
+    sed -e '/\/$/d' -e 's|^[^/]*/||' | sort > "$work/actual"
+diff -u "$expected" "$work/actual"
+mv -- "$work/$name.tar.gz" "$out/$name.tar.gz"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 printf 'Packaged %s\n' "$out/$name.tar.gz"

@@ -85,6 +85,40 @@ LSX_TEST(LockGuard, DeferredTimedAndFallbackOwnership) {
     LSX_EXPECT_TRUE(!fallback.owns_lock() && fallback.try_lock_for(1ms) && fallback.owns_lock());
 }
 
+namespace {
+struct MillisecondMutex {
+    std::timed_mutex mutex;
+    int timed = 0, immediate = 0;
+
+    void lock() { mutex.lock(); }
+    void unlock() { mutex.unlock(); }
+    bool try_lock() { ++immediate; return mutex.try_lock(); }
+    bool try_lock_for(std::chrono::milliseconds timeout) {
+        ++timed;
+        return mutex.try_lock_for(timeout);
+    }
+};
+} // namespace
+
+// 统计实际分派次数，不用线程调度耗时推断走了哪个分支。
+LSX_TEST(LockGuard, CustomMutexAcceptsMilliseconds) {
+    MillisecondMutex mutex;
+    LockManager::LockGuard<MillisecondMutex> lock(mutex, std::defer_lock);
+    const bool acquired = lock.try_lock_for(10ms);
+    LSX_EXPECT_EQ(lock.owns_lock(), acquired);
+    LSX_EXPECT_EQ(mutex.timed, 1);
+    LSX_EXPECT_EQ(mutex.immediate, 0);
+}
+
+LSX_TEST(LockGuard, CustomMutexFallsBackOnceForMicroseconds) {
+    MillisecondMutex mutex;
+    LockManager::LockGuard<MillisecondMutex> lock(mutex, std::defer_lock);
+    const bool acquired = lock.try_lock_for(100us);
+    LSX_EXPECT_EQ(lock.owns_lock(), acquired);
+    LSX_EXPECT_EQ(mutex.timed, 0);
+    LSX_EXPECT_EQ(mutex.immediate, 1);
+}
+
 LSX_TEST(SharedLockGuard, TimedTryLockFailsWhileExclusiveHeld) {
     std::shared_timed_mutex m;
     std::unique_lock<std::shared_timed_mutex> exclusive(m);

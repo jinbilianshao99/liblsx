@@ -55,13 +55,26 @@ struct OkTag
     explicit OkTag(T&& v) : value(std::move(v)) {}
 };
 
+namespace detail {
+// 具名结果的 map 从 const E& 复制；消耗错误时仅在移动构造不可用时退回复制。
+// 可抛出的移动仍按移动语义处理，不改变异常传播。
+template <typename E>
+decltype(auto) transferError(E& error) noexcept
+{
+    if constexpr (std::is_const_v<E> || !std::is_move_constructible_v<E>)
+        return std::as_const(error);
+    else
+        return std::move(error);
+}
+} // namespace detail
+
 /// 构造失败分支的标签类型
 template <typename E>
 struct ErrTag
 {
     E error;
     explicit ErrTag(const E& e) : error(e) {}
-    explicit ErrTag(E&& e) : error(std::move(e)) {}
+    explicit ErrTag(E&& e) : error(detail::transferError(e)) {}
 };
 
 /// Ok(value) 辅助函数（推导 T）
@@ -108,7 +121,7 @@ class [[nodiscard]] Result
 {
 public:
     Result(OkTag<T> ok) : storage_(std::in_place_index<0>, std::move(ok.value)) {}
-    Result(ErrTag<E> err) : storage_(std::in_place_index<1>, std::move(err.error)) {}
+    Result(ErrTag<E> err) : storage_(std::in_place_index<1>, detail::transferError(err.error)) {}
 
     /// 直接构造成功值，无需经过标签或额外移动。
     template <typename... Args>
@@ -143,7 +156,7 @@ public:
     E error() &&
     {
         assert(isErr() && "Result::error() called on Ok state");
-        return std::move(std::get<1>(storage_));
+        return detail::transferError(std::get<1>(storage_));
     }
     E error() const && { return this->error(); }
 
@@ -173,14 +186,25 @@ public:
     }
 
 private:
+    // 不经拥有型 ErrTag 中转，直接从源错误构造目标分支（包括 void 特化）。
+    template <typename, typename> friend class Result;
+    template <typename Error>
+    Result(std::in_place_index_t<1>, Error&& error)
+        : storage_(std::in_place_index<1>, std::forward<Error>(error)) {}
+
     template <typename Self, typename Fn>
     static auto mapImpl(Self&& self, Fn&& fn)
     {
         using Arg = decltype(std::get<0>(std::forward<Self>(self).storage_));
         // 引用结果保存为独立的值；显式借用可让回调返回 std::reference_wrapper。
-        using U = std::decay_t<std::invoke_result_t<Fn, Arg>>;
+        using Raw = std::invoke_result_t<Fn, Arg>;
+        static_assert(!std::is_array_v<std::remove_reference_t<Raw>>,
+                      "Result::map cannot implicitly decay an array; return std::array by value "
+                      "or explicitly return a pointer with a valid lifetime");
+        using U = std::decay_t<Raw>;
         if (self.isErr())
-            return Result<U, E>(ErrTag<E>(std::get<1>(std::forward<Self>(self).storage_)));
+            return Result<U, E>(std::in_place_index<1>,
+                                detail::transferError(std::get<1>(self.storage_)));
         if constexpr (std::is_void_v<U>) {
             std::invoke(std::forward<Fn>(fn), std::get<0>(std::forward<Self>(self).storage_));
             return Result<void, E>();
@@ -199,7 +223,7 @@ class [[nodiscard]] Result<void, E>
 {
 public:
     Result() noexcept = default;
-    Result(ErrTag<E> err) : storage_(std::in_place, std::move(err.error)) {}
+    Result(ErrTag<E> err) : storage_(std::in_place, detail::transferError(err.error)) {}
 
     bool isOk() const noexcept { return !storage_; }
     bool isErr() const noexcept { return storage_.has_value(); }
@@ -213,11 +237,16 @@ public:
     E error() &&
     {
         assert(isErr() && "Result::error() called on Ok state");
-        return std::move(storage_).value();
+        return detail::transferError(storage_.value());
     }
     E error() const && { return this->error(); }
 
 private:
+    template <typename, typename> friend class Result;
+    template <typename Error>
+    Result(std::in_place_index_t<1>, Error&& error)
+        : storage_(std::in_place, std::forward<Error>(error)) {}
+
     std::optional<E> storage_;
 };
 

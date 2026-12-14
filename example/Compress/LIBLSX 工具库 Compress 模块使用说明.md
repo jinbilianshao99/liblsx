@@ -27,7 +27,7 @@ Compress 提供 DEFLATE 系压缩与轻量 RLE。DEFLATE 基于 vendor 的 **min
 | 接口 | 格式 | 说明 |
 |------|------|------|
 | deflate / inflate | RFC 1951 原始 DEFLATE | 最小体积，无头尾 |
-| zlibCompress / zlibDecompress | RFC 1950 zlib 流 | 带 2 字节头 + Adler-32 尾 |
+| zlibCompress / zlibDecompress | RFC 1950 zlib 流 | 2 字节头 + Adler-32 尾，不支持预置字典 |
 | gzipCompress / gzipDecompress | RFC 1952 gzip | 带 10 字节头 + CRC32/ISIZE 尾 |
 | rleEncode / rleDecode | 自定义 [value,count] | 极轻量，重复数据专用 |
 | crc32 / adler32 | 校验和 | 复用 miniz 实现 |
@@ -36,7 +36,7 @@ Compress 提供 DEFLATE 系压缩与轻量 RLE。DEFLATE 基于 vendor 的 **min
 
 ## 使用示例
 
-### 先学带状态的配对接口（v0.8.4）
+### 先学带状态的配对接口
 
 ```cpp
 #include "Compress/Compress.h"
@@ -55,6 +55,13 @@ int main() {
 
 将 `Format::Gzip` 换为 `RawDeflate`、`Zlib` 或 `Rle` 即可使用其他格式。`maxPlain` 默认且最多 64 MiB，传 0 只允许空原文；多成员 gzip 共用这一上限。该预算限制结果长度，不是进程总内存限制。空原文生成标准空流，RLE 为空序列。`Status::LimitExceeded` 表示超限，`InvalidData` 表示格式或校验错误，`CodecError` 表示底层编解码器错误；失败不交付部分结果。
 
+### 对接 PC 的 zlib 发送端
+
+请选择**不使用预置字典**的 zlib 流。例如 Python 发送端用 `zlib.compress(data)`，不要给 `compressobj` 传 `zdict`。接收端用 `decode(Format::Zlib, packet)` 检查状态：
+
+- `Status::UnsupportedDictionary`：头部声明了预置字典（FDICT 和 4 字节 DICTID）。库不提供加载字典的接口，请发送端关闭字典后重新压缩。此时尚未检查后续数据，不能由这个状态判断内容是否完整。
+- 旧版 `zlibDecompress` 对这种流仍返回空向量。若已有代码用 `switch` 穷举 `Status`，升级时请补上新分支。
+
 ### 已有向量接口
 
 ```cpp
@@ -67,7 +74,7 @@ auto c = deflate(data, Level::Best);
 auto back = inflate(c, data.size());   // 传期望大小可减少扩容
 // 或 auto back = inflate(c);         // 自动扩容
 
-// zlib 流（与 PC 端 zlib 互操作）
+// zlib 流（与未启用预置字典的 PC 端 zlib 互操作）
 auto z = zlibCompress(data);
 auto raw = zlibDecompress(z);
 
@@ -91,16 +98,19 @@ auto s = rleDecode(r);
 
 | 场景 | 推荐 |
 |------|------|
-| 与 PC/网络互操作 | zlib / gzip |
+| 与 PC/网络互操作 | zlib（无预置字典）/ gzip |
 | 板内存储、追求最小体积 | 原始 deflate |
 | MCU 无堆、重复度高的数据 | 仅 `rleEncodeTo` / `rleDecodeTo`，普通向量接口仍使用堆 |
 | 需要校验压缩完整性 | gzip（自带 CRC32）或 zlib（Adler-32） |
 
-**固定缓冲区示例**：输入和输出区域不得重叠；失败时 `written` 为 0，忽略整个输出区。预留空间不足时返回 `Status::BufferTooSmall`。
+**固定缓冲区示例**：`rleEncodeTo` 和 `rleDecodeTo` 都按单帧原文大小限制为 `MaxPlainSize`（64 MiB，含上限）。原文超过上限时，编码现在直接返回 `Status::LimitExceeded`，扩大输出区也无效。请先拆分原文，分别传递每帧的编码长度并逐帧解码，不要拼成一个超限帧。旧向量接口 `rleEncode` 仍可为外部工具编码更大原文。
+
+输入和输出区域不得重叠；失败时 `written` 为 0，忽略整个输出区。预留空间不足时返回 `Status::BufferTooSmall`。编码后的长度可能比原文大，因此编码区按最差情况预留两倍，解码时只传入实际写入的字节数。
 
 ```cpp
 const std::uint8_t raw[]{4, 4, 4, 4};
-std::uint8_t packed[2], restored[4];
+static_assert(sizeof raw <= LSX_LIB::Compress::MaxPlainSize);
+std::uint8_t packed[2 * sizeof raw], restored[sizeof raw];
 auto enc = LSX_LIB::Compress::rleEncodeTo(raw, sizeof raw, packed, sizeof packed);
 if (enc.ok()) {
     auto dec = LSX_LIB::Compress::rleDecodeTo(packed, enc.written, restored, sizeof restored);

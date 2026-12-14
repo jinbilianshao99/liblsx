@@ -82,14 +82,22 @@ bool publish(const std::string& path, const Lines& lines) {
     if (!regularOrAbsent(path)) return false;
 #ifdef _WIN32
     static std::atomic<unsigned long> sequence{0};
-    const auto tmp = path + ".tmp." + std::to_string(GetCurrentProcessId()) + "." +
-                     std::to_string(sequence.fetch_add(1));
+    // Walk ANSI characters so a multibyte trail byte cannot be mistaken for a separator.
+    const char* name = path.c_str();
+    for (const char* p = name; *p; p = CharNextA(p)) {
+        if (*p == '\\' || *p == '/') name = p + 1;
+    }
+    const auto tmp = std::string(path.c_str(), name) + (*name == '.' ? "_lsx." : ".lsx.") +
+                     std::to_string(GetCurrentProcessId()) + "." + std::to_string(sequence.fetch_add(1));
     std::FILE* out = std::fopen(tmp.c_str(), "wbx");
     if (!out) return false;
     if (writeAndClose(out, lines, 0) &&
         MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
 #else
-    auto tmp = path + ".tmp.XXXXXX";
+    // Use a short sibling even when the target already consumes NAME_MAX bytes.
+    // A distinct initial character also keeps the temporary name separate if the target vanished.
+    const auto name = path.find_last_of('/') + 1;
+    auto tmp = path.substr(0, name) + (path[name] == '.' ? "_lsx.XXXXXX" : ".lsx.XXXXXX");
     const int fd = ::mkstemp(tmp.data());
     if (fd < 0) return false;
     std::FILE* out = ::fdopen(fd, "wb");
@@ -191,6 +199,11 @@ FileWriter::FileWriter(const std::string& filepath, int max_lines) {
 }
 
 FileWriter::~FileWriter() = default;
+
+void FileWriter::RememberPath(std::string& configured) const {
+    // State::path is immutable. Keep the original configuration if resolution failed.
+    if (state_) configured = state_->path;
+}
 
 void FileWriter::Write(const std::string& text) {
     if (!state_) return;

@@ -190,6 +190,41 @@ LSX_TEST(FrameParser, ExtractFramesBatch) {
     LSX_EXPECT_EQ(pending, 3u);   // AA 55 03 留待下一批
 }
 
+LSX_TEST(FrameParser, BatchRetainsLongHeaderAtEverySplit) {
+    for (const std::size_t length : {18u, 64u}) {
+        std::vector<std::uint8_t> header(length, 'H');
+        header.back() = ':';
+        const std::vector<std::uint8_t> ender = {'\n'};
+        auto frame = header;
+        frame.push_back('1');
+        frame.push_back('\n');
+
+        for (std::size_t cut = 0; cut <= frame.size(); ++cut) {
+            FrameParser stream(frame.size());
+            stream.setHeader(header);
+            stream.setEnder(ender);
+            std::vector<std::vector<std::uint8_t>> streamed, batch;
+            stream.onFrame([&](const std::uint8_t* f, std::size_t n) {
+                streamed.emplace_back(f, f + n);
+            });
+            stream.feed(frame.data(), cut);
+            const auto keep = extractFrames(frame.data(), cut, header, ender, batch);
+            LSX_EXPECT_EQ(keep, cut == frame.size() ? 0u : cut);
+            LSX_EXPECT_EQ(keep, stream.pending());
+            LSX_EXPECT_EQ(batch, streamed);
+
+            // 将第一批末尾的 keep 字节拼到第二批前，不重放已经成帧的数据。
+            const auto start = cut - keep;
+            stream.feed(frame.data() + cut, frame.size() - cut);
+            LSX_EXPECT_EQ(extractFrames(frame.data() + start, frame.size() - start,
+                                        header, ender, batch), 0u);
+            LSX_EXPECT_EQ(batch, streamed);
+            LSX_EXPECT_EQ(batch.size(), 1u);
+            LSX_EXPECT_EQ(batch.front(), frame);
+        }
+    }
+}
+
 LSX_TEST(FrameParser, ContentOfStripsHeaderEnder) {
     std::uint8_t frame[] = {0xAA, 0x55, 0x01, 0x02, 0x0D, 0x0A};
     const std::uint8_t* content = nullptr;

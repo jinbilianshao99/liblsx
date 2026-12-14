@@ -19,6 +19,9 @@ namespace LSX_LIB::Thread
     void Scheduler::schedule(int delayMs, int intervalMs, std::function<void()> func)
     {
         auto worker = std::make_shared<ThreadWrapper>();
+        // 即使新线程先看到停止请求，也必须执行下面的释放和注销步骤。
+        // waitForStop 决定是否执行用户回调；它在零延迟时同样检查停止标志。
+        worker->control_->schedulerDispatch_ = true;
         auto tasks = tasks_;
         worker->setTask([weak_worker = std::weak_ptr<ThreadWrapper>(worker),
                          weak_tasks = std::weak_ptr<Tasks>(tasks), delayMs, intervalMs,
@@ -94,8 +97,7 @@ namespace LSX_LIB::Thread
             tasks->stopping.swap(tasks->active);
             for (const auto& worker : tasks->stopping) worker->requestStop();
         }
-        // 该批包装器只由本调度器管理，均已请求停止。仅汇合线程，
-        // 跳过尚未开始的闭包交给 finished，等 join_mutex 解锁后再析构。
+        // 仅汇合线程。任务闭包在工作线程中先释放，包装器由 finished 在解锁后析构。
         for (const auto& worker : tasks->stopping)
             if (worker->worker_.joinable()) worker->worker_.join();
         {

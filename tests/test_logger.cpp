@@ -12,6 +12,11 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "Logger.h"
 #include "LogCommon.h"
 
@@ -130,6 +135,17 @@ LSX_TEST(Logger, SwitchModeAndFlushBeforeDestruction) {
     LSX_EXPECT_EQ(logger.GetOutputMode(), Logger::OutputMode::Console);
 }
 
+LSX_TEST(Logger, SourceLabelsStripBothKindsOfSeparators) {
+    Logger::LogFormatter formatter;
+    for (const auto* file : {"app.cpp", "src/app.cpp", R"(build\src\app.cpp)",
+                             R"(build/src\app.cpp)", R"(build\src/app.cpp)"}) {
+        const auto text = formatter.Format(Logger::LogLevel::INFO, "ok", file, 101, "entry");
+        LSX_EXPECT_TRUE(text.find("[app.cpp:101 (entry)]") != std::string::npos);
+    }
+    const auto text = formatter.Format(Logger::LogLevel::INFO, "ok", nullptr, 101, nullptr);
+    LSX_EXPECT_TRUE(text.find("[UnknownFile:101 (UnknownFunc)]") != std::string::npos);
+}
+
 LSX_TEST(Logger, FormatterAndOneLineFileWriter) {
     Logger::LogFormatter formatter;
     const auto text = formatter.Format(Logger::LogLevel::ERROR, "failure", nullptr, 7, nullptr);
@@ -210,6 +226,77 @@ LSX_TEST(Logger, ModeSwitchRetainsMostRecentWindow) {
 }
 
 #ifndef _WIN32
+namespace {
+struct LogTestDirectory {
+    char path[40] = "/tmp/liblsx-log-XXXXXX";
+    LogTestDirectory() { LSX_EXPECT_TRUE(::mkdtemp(path) != nullptr); }
+    ~LogTestDirectory() { if (path[0]) ::rmdir(path); }
+    LogTestDirectory(const LogTestDirectory&) = delete;
+    LogTestDirectory& operator=(const LogTestDirectory&) = delete;
+};
+
+// The runner calls tests sequentially. Restore the process cwd even on failed assertions.
+struct RestoreWorkingDirectory {
+    const int saved = ::open(".", O_RDONLY | O_DIRECTORY);
+    RestoreWorkingDirectory() { LSX_EXPECT_TRUE(saved >= 0); }
+    ~RestoreWorkingDirectory() {
+        if (::fchdir(saved) != 0) std::terminate();
+        ::close(saved);
+    }
+    RestoreWorkingDirectory(const RestoreWorkingDirectory&) = delete;
+    RestoreWorkingDirectory& operator=(const RestoreWorkingDirectory&) = delete;
+};
+} // namespace
+
+LSX_TEST(Logger, RotationAtDirectoryNameLimit) {
+    LogTestDirectory dir;
+    const long limit = ::pathconf(dir.path, _PC_NAME_MAX);
+    if (limit < 14 || limit > 65536) LSX_SKIP("No finite, practical filename limit");
+    const auto n = static_cast<std::size_t>(limit);
+    const std::string utf8 = "\xe6\x97\xa5\xe5\xbf\x97"; // 日志
+    for (const auto& name : {std::string(n - 11, 'a'), std::string(n - 10, 'b'),
+                             std::string(n, 'c'), utf8 + std::string(n - utf8.size(), 'd')}) {
+        const auto path = std::string(dir.path) + "/" + name;
+        Logger::FileWriter writer(path, 2);
+        for (const auto* line : {"x", "y", "z", "w"}) writer.Write(line);
+        const auto contents = readLog(path);
+        LSX_EXPECT_EQ(std::remove(path.c_str()), 0);
+        LSX_EXPECT_EQ(writer.ErrorCount(), 0u);
+        LSX_EXPECT_EQ(contents, std::string("z\nw\n"));
+    }
+    // The destination was removed, so a leaked temporary file would prevent rmdir.
+    LSX_EXPECT_EQ(::rmdir(dir.path), 0);
+    dir.path[0] = 0;
+}
+
+LSX_TEST(Logger, FileModePinsFirstResolvedRelativePath) {
+    LogTestDirectory a, b;
+    RestoreWorkingDirectory restore;
+    const auto first = std::string(a.path) + "/daily.log";
+    const auto second = std::string(b.path) + "/daily.log";
+    for (const auto initial : {Logger::OutputMode::File, Logger::OutputMode::Console}) {
+        LSX_EXPECT_EQ(::chdir(initial == Logger::OutputMode::File ? a.path : b.path), 0);
+        Logger::Logger logger({Logger::LogLevel::INFO, initial, "daily.log", 3});
+        LSX_EXPECT_EQ(::chdir(a.path), 0);
+        logger.SetOutputMode(Logger::OutputMode::File);
+        LSX_LOG_INFO(logger, "entry1");
+        LSX_EXPECT_EQ(::chdir(b.path), 0);
+        LSX_LOG_INFO(logger, "entry2");
+        logger.SetOutputMode(Logger::OutputMode::Console);
+        logger.SetOutputMode(Logger::OutputMode::File);
+        LSX_LOG_INFO(logger, "entry3");
+        const auto text = readLog(first);
+        const bool other = ::access(second.c_str(), F_OK) == 0;
+        std::remove(first.c_str());
+        if (other) std::remove(second.c_str());
+        LSX_EXPECT_EQ(logger.FileErrorCount(), 0u);
+        LSX_EXPECT_TRUE(!other);
+        LSX_EXPECT_TRUE(text.find("entry1") < text.find("entry2"));
+        LSX_EXPECT_TRUE(text.find("entry2") < text.find("entry3"));
+        LSX_EXPECT_TRUE(text.find("entry3") != std::string::npos);
+    }
+}
+
 LSX_TEST(Logger, RolloverFailurePreservesSnapshotAndCanRecover) {
     char root[] = "/tmp/liblsx-rollover-XXXXXX";
     LSX_EXPECT_TRUE(::mkdtemp(root) != nullptr);

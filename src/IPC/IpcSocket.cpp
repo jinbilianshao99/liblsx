@@ -4,6 +4,7 @@
  */
 #ifndef _WIN32
 #include "IPC/IpcSocket.h"
+#include "ListenerWait.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -28,7 +29,7 @@ struct Socket
 {
     int fd = -1;
     int wake[2]{-1, -1};
-    std::mutex reading;
+    std::timed_mutex reading;
     std::timed_mutex writing;
 
     Socket() = default;
@@ -146,7 +147,7 @@ ReceiveResult receiveSome(const std::shared_ptr<detail::Socket>& socket,
 {
     if (!socket) return {ReceiveStatus::Error, 0, ENOTCONN};
     if (!buffer || !size) return {ReceiveStatus::Error, 0, EINVAL};
-    std::lock_guard<std::mutex> read(socket->reading);
+    std::lock_guard<std::timed_mutex> read(socket->reading);
     ssize_t n;
     do {
         n = ::recv(socket->fd, buffer, size > INT_MAX ? INT_MAX : size, 0);
@@ -173,34 +174,19 @@ bool setBlocking(int fd, bool blocking)
            ::fcntl(fd, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK)) == 0;
 }
 
-// 在监听套接字之外等待唤醒管道。关闭写端令 poll 返回 POLLHUP；
-// 不能依赖从另一线程 close 一个仍在 accept 中的 fd 来唤醒它。
+// 不能依赖另一线程 close 监听 fd 或最后一个管道写端来中断等待。
 bool prepareListener(detail::Socket& listener)
 {
-    if (!setBlocking(listener.fd, false)) return false;
-#ifdef __linux__
-    return ::pipe2(listener.wake, O_CLOEXEC) == 0;
-#else
-    return ::pipe(listener.wake) == 0 &&
-           ::fcntl(listener.wake[0], F_SETFD, FD_CLOEXEC) >= 0 &&
-           ::fcntl(listener.wake[1], F_SETFD, FD_CLOEXEC) >= 0;
-#endif
+    return setBlocking(listener.fd, false) && detail::openWakePipe(listener.wake);
 }
 
-int waitForClient(const detail::Socket& listener, int timeout_ms)
+int waitForClient(const detail::Socket& listener, const detail::AcceptDeadline& deadline)
 {
-    using namespace std::chrono;
-    const auto deadline = steady_clock::now() + milliseconds(timeout_ms > 0 ? timeout_ms : 0);
     pollfd events[] = {{listener.fd, POLLIN, 0}, {listener.wake[0], POLLIN, 0}};
     for (;;)
     {
-        int remaining = -1;
-        if (timeout_ms > 0)
-        {
-            const auto delta = deadline - steady_clock::now();
-            if (delta <= steady_clock::duration::zero()) return -1;
-            remaining = static_cast<int>(ceil<milliseconds>(delta).count());
-        }
+        const int remaining = deadline.remainingMs();
+        if (!remaining) return -1;
         const int status = ::poll(events, 2, remaining);
         if (status < 0 && errno == EINTR) continue;
         if (status <= 0 || events[1].revents || !(events[0].revents & POLLIN)) return -1;
@@ -290,18 +276,20 @@ bool IpcServer::create()
 
 bool IpcServer::acceptClient()
 {
+    const auto start = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(mtx_);
     auto listener = listener_;
-    if (!listener) return false;
+    if (!listener || connection_) return false;
+    const detail::AcceptDeadline deadline(start, timeout_ms_);
     lock.unlock();
-    std::lock_guard<std::mutex> read(listener->reading); // 同一监听器串行 accept
+    std::unique_lock<std::timed_mutex> read(listener->reading, std::defer_lock);
+    if (!deadline.acquire(read)) return false;
     lock.lock();
     if (listener != listener_ || connection_) return false;
-    const int timeout = timeout_ms_;
     lock.unlock();
 
     auto client = std::make_shared<detail::Socket>();
-    client->fd = waitForClient(*listener, timeout);
+    client->fd = waitForClient(*listener, deadline);
     if (client->fd < 0) return false;
     lock.lock();
     if (listener != listener_ || !prepareSending(client->fd) ||
@@ -356,8 +344,7 @@ void IpcServer::close()
     closeClientUnlocked();
     if (listener_)
     {
-        ::close(listener_->wake[1]);
-        listener_->wake[1] = -1;
+        detail::interruptListener(listener_->wake[1]);
         listener_.reset();
         unlinkOwnedSocket(socket_path_, socket_device_, socket_inode_);
     }

@@ -1,4 +1,5 @@
 #include "UdpClient.h"
+#include "EndpointText.h"
 #include "UdpRead.h"
 #include <cstring>
 #include <limits>
@@ -17,22 +18,8 @@ namespace LSX_LIB::DataTransfer
         std::memset(&serverAddr, 0, sizeof(serverAddr));
         serverAddr.sin_family = AF_INET;
         serverAddr.sin_port = htons(port);
-        // 使用 inet_pton 获取更健壮的地址转换和潜在的 IPv6 支持 (尽管结构是 IPv4)
-#ifdef _WIN32
-    if (inet_pton(AF_INET, ip.c_str(), &(serverAddr.sin_addr)) != 1) {
-        std::lock_guard<std::mutex> lock(g_error_mutex);
-        addr_valid_ = false;
-        std::cerr << "[LIBLSX] UdpClient::UdpClient: inet_pton failed for address " << ip << ". Error: " << WSAGetLastError() << std::endl;
-    }
-#else
-        if (inet_pton(AF_INET, ip.c_str(), &(serverAddr.sin_addr)) != 1)
-        {
-            std::lock_guard<std::mutex> lock(g_error_mutex);
-            addr_valid_ = false;
-            std::cerr << "[LIBLSX] UdpClient::UdpClient: inet_pton failed for address " << ip << ". Error: " << strerror(errno)
-                << std::endl;
-        }
-#endif
+        addr_valid_ = port != 0 && detail::validEndpointText(ip) &&
+                      inet_pton(AF_INET, ip.c_str(), &serverAddr.sin_addr) == 1;
     }
 
     bool UdpClient::create()
@@ -44,7 +31,7 @@ namespace LSX_LIB::DataTransfer
         if (!addr_valid_)
         {
             std::lock_guard<std::mutex> lock_err(g_error_mutex);
-            std::cerr << "[LIBLSX] UdpClient::create: invalid target address (inet_pton failed in ctor)" << std::endl;
+            std::cerr << "[LIBLSX] UdpClient::create: invalid destination IPv4 address or port (expected 1-65535)" << std::endl;
             return false;
         } // 锁定互斥锁
 

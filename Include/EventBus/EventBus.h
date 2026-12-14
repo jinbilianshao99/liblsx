@@ -203,7 +203,7 @@ public:
         }
         for (const auto& h : *snapshot)
             if (!h->cancelled->load(std::memory_order_acquire))
-                h->func(static_cast<const void*>(&event));
+                h->func(static_cast<const void*>(std::addressof(event)));
     }
 
     /// @brief 当前某事件类型的订阅者数量（0 = 无）

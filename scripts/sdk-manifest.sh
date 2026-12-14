@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Maintainers only: emit a candidate list from version-controlled files.
+# Review the diff before committing; package-linux.sh never runs this script.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+git ls-files -z -- . | while IFS= read -r -d '' path; do
+    case "$path" in
+        Include/SQL/SQLite3/sqlite3-*) continue ;;
+        Include/third_party/miniz/LICENSE|Include/third_party/README.md) kind=notice ;;
+        Include/third_party/*.h) kind=build ;;
+        Include/*.h|Include/*.hpp|Include/Http/httplib用法.md) kind=public ;;
+        README.md|RELEASE.md|LICENSE|scripts/README.md|docs/*.md|example/*.md|src/Bus/Transaction.h|\
+        examples/README.md|examples/*.cpp|examples/*.h|\
+        examples/quickstart/CMakeLists.txt|examples/quickstart/README.md|\
+        tests/README.md|tests/optional/README.md|tests/*.cpp|tests/*.h|benchmarks/README.md|benchmarks/bench_frameparser.cpp)
+            kind=copy ;;
+        CMakeLists.txt|cmake/*.cmake|cmake/*.in|cmake/*/CMakeLists.txt|\
+        examples/CMakeLists.txt|tests/CMakeLists.txt|src/*.c|src/*.cpp|src/*.h|src/*.hpp)
+            kind=build ;;
+        *) continue ;;
+    esac
+    printf '%s %s\n' "$kind" "$path"
+done

@@ -10,7 +10,12 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstdio>
-#include <fstream>
+#include <cerrno>
+#include <locale>
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 #include <iomanip>
 #include <sstream>
 
@@ -121,8 +126,38 @@ std::string ConfigStore::valueToString(std::int64_t v)
 std::string ConfigStore::valueToString(double v)
 {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
     return oss.str();
+}
+
+// 使用独立的 C 数值区域，不切换调用方的全局区域；保留原先 strtold 支持的数值语法。
+bool ConfigStore::parseFloating(const std::string& text, long double& value)
+{
+    const char* begin = text.c_str();
+    char* end = nullptr;
+#ifdef _WIN32
+    const auto numeric = ::_create_locale(LC_NUMERIC, "C");
+#else
+    const auto numeric = ::newlocale(LC_NUMERIC_MASK, "C", nullptr);
+#endif
+    if (!numeric) return false;
+    const int saved = errno;
+    errno = 0;
+#ifdef _WIN32
+    value = ::_strtod_l(begin, &end, numeric);
+#else
+    value = ::strtold_l(begin, &end, numeric);
+#endif
+    const bool valid = end != begin && end == begin + text.size() &&
+                       errno != ERANGE && std::isfinite(value);
+#ifdef _WIN32
+    ::_free_locale(numeric);
+#else
+    ::freelocale(numeric);
+#endif
+    errno = saved;
+    return valid;
 }
 
 const std::string& ConfigStore::ensureSection(const std::string& section)
@@ -242,10 +277,23 @@ OpResult ConfigStore::loadFromString(const std::string& content)
 
 OpResult ConfigStore::load(const std::string& path)
 {
-    std::ifstream f(path);
-    if (!f.is_open())
-        return Result::Err("无法打开配置文件: " + path);
-    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (path.empty() || path.find('\0') != std::string::npos)
+        return Result::Err("无效配置文件路径: " + path);
+    const auto close = [](std::FILE* f) { std::fclose(f); };
+    std::unique_ptr<std::FILE, decltype(close)> file(std::fopen(path.c_str(), "rb"), close);
+    if (!file) return Result::Err("无法打开配置文件: " + path);
+    std::string content;
+    char block[4096];
+    std::size_t n;
+    do
+    {
+        n = std::fread(block, 1, sizeof(block), file.get());
+        content.append(block, n);
+    } while (n == sizeof(block));
+    const bool complete = std::feof(file.get()) && !std::ferror(file.get());
+    if (std::fclose(file.release()) != 0 || !complete)
+        return Result::Err("无法读取配置文件: " + path);
+    // 在完整读取并关闭文件后才提交；用户回调的异常仍交给调用方处理。
     auto r = loadFromString(content);
     if (r.isErr()) return Result::Err(path + ": " + r.error());
     return OpResult();
@@ -265,11 +313,12 @@ std::string ConfigStore::toString() const
     }
     for (const auto& sec : section_order_)
     {
-        auto it = by_section.find(sec);
-        if (it == by_section.end() || it->second.empty()) continue;
-        out << "[" << sec << "]" << std::endl;
-        for (const auto& [k, v] : it->second) out << k << " = " << encodeValue(v) << "\n";
-        out << std::endl;
+        // 节名与键的生命周期不同；即使最后一个键已删除，仍应保留节和原始顺序。
+        out << "[" << sec << "]\n";
+        const auto it = by_section.find(sec);
+        if (it != by_section.end())
+            for (const auto& [k, v] : it->second) out << k << " = " << encodeValue(v) << "\n";
+        out << '\n';
     }
     return out.str();
 }

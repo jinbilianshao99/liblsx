@@ -75,23 +75,65 @@ src/Timer/
 
 ### 通过 CMake（推荐）
 
-```cmake
-# TARGET_TYPE=both/static/shared 构建出的库均包含 Timer 模块
-# 链接 liblsx 静态库或动态库即可
-target_link_libraries(your_app PRIVATE lsx_static)
+以下两种方式**任选一种**。先在自己的工程目录新建 `main.cpp`，验证能否编译、链接并立即取消任务，不需要等待 60 秒：
+
+```cpp
+#include <Timer/Timer.h>
+
+int main() {
+    LSX_LIB::Timer::TimerWheel wheel;
+    wheel.start();
+    auto id = wheel.scheduleOnce(60000, [] {});
+    return id.isValid() && wheel.cancel(id) ? 0 : 1;
+}
 ```
+
+**方式一：使用已经安装的 SDK。** 在 `main.cpp` 同目录创建 `CMakeLists.txt`：
+
+```cmake
+cmake_minimum_required(VERSION 3.15)
+project(timer_demo LANGUAGES CXX)
+find_package(lsx CONFIG REQUIRED)
+add_executable(timer_demo main.cpp)
+target_link_libraries(timer_demo PRIVATE lsx::static)
+```
+
+Linux 下将 `/path/to/sdk` 换成包含 `include/` 和 `lib/` 的安装前缀，不是源码目录：
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/sdk
+cmake --build build
+./build/timer_demo && echo OK
+```
+
+**方式二：直接使用源码。** 将 liblsx 源码放在自己工程的 `third_party/liblsx/`，改用下面的 `CMakeLists.txt`。在新的构建目录配置即可，不需要安装或设置 `CMAKE_PREFIX_PATH`。
+
+```cmake
+cmake_minimum_required(VERSION 3.15)
+project(timer_demo LANGUAGES C CXX)
+add_subdirectory(third_party/liblsx)
+add_executable(timer_demo main.cpp)
+target_link_libraries(timer_demo PRIVATE lsx::static)
+```
+
+在自己的工程目录运行：
+
+```bash
+cmake -S . -B build-src
+cmake --build build-src --target timer_demo
+./build-src/timer_demo && echo OK
+```
+
+两种方式运行成功均返回 0，终端显示 `OK`。示例默认选静态库（构建 liblsx 时 `TARGET_TYPE=both` 或 `static`）；若只构建了动态库（`shared`），将链接目标改成 `lsx::shared`。这两个目标都传递头文件路径、C++17 和线程依赖，不要在安装包中使用源码内部目标名 `lsx_static`。
 
 ### 手动集成
 
-Timer 模块只需两个文件：`Include/Timer/Timer.h` 与 `src/Timer/Timer.cpp`，
-把 cpp 加入编译、`Include/` 加入头文件搜索路径即可，无第三方依赖。
-
-### 链接要求
-
-TimerWheel 内部使用 `std::thread`，Linux 下需要链接线程库：
+Timer 模块只需两个文件：`Include/Timer/Timer.h` 与 `src/Timer/Timer.cpp`。
+不用上述库目标时，把 cpp 加入编译、`Include/` 加入头文件搜索路径并启用 C++17，另行链接线程库：
 
 ```cmake
-target_link_libraries(your_app PRIVATE pthread)
+find_package(Threads REQUIRED)
+target_link_libraries(your_app PRIVATE Threads::Threads)
 ```
 
 ---
@@ -108,6 +150,8 @@ timers.shutdown();                   // 停止线程并清空全部待触发定�
 ```
 
 * start() 之后才能 schedule；shutdown 之后 schedule 返回**无效句柄**。
+* 同一份已加载的 liblsx 为多个 `TimerWheel` 分配互不重复的句柄，可以将它们放在同一张 `std::unordered_map<TimerId, int, TimerIdHash>` 中。请记录所属实例：用 B 轮查询或取消 A 轮的句柄均返回 `false`，不会影响 B 轮的任务。
+* `id.isValid()` 只表示数字非零；结束、取消或关闭不会修改你持有的副本。要检查是否还有待执行项，请在原实例存活时用 `isActive(id)`。不要假定编号从 1 开始、手动构造或保存后跨进程/独立库副本复用。
 * 析构自动调用 shutdown——忘记 shutdown 也不会泄漏线程。
 * shutdown 会**丢弃全部未触发的定时器**，需要"停机前跑完"的场景请自行等待。
 

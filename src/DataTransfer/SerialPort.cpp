@@ -1,15 +1,52 @@
 #include "SerialPort.h"
+#include "EndpointText.h"
 #include <iostream> // 包含 std::cerr, std::cout
 #include <cstring> // 包含 memset
 #include <limits> // 包含 numeric_limits
-#ifdef _WIN32
-#include <algorithm> // For std::min
-#else
-#include <algorithm> // For std::min
+#include <algorithm>
+#ifndef _WIN32
+#include <atomic>
+#include <chrono>
+#include <poll.h>
 #endif
 
 namespace LSX_LIB::DataTransfer
 {
+#ifndef _WIN32
+    struct SerialPort::PosixSession {
+        using Clock = std::chrono::steady_clock;
+        int fd = -1;
+        termios saved{};
+        std::atomic_bool cancelled{false};
+        std::mutex reading, writing;
+
+        ~PosixSession() {
+            // Also handles errors before create() publishes the session.
+            if (fd >= 0) ::close(fd);
+        }
+
+        // Nonblocking fd, bounded cancellation latency. No total send limit:
+        // very slow baud rates and large transfers must remain possible.
+        int wait(short events, Clock::time_point deadline = Clock::time_point::max()) const {
+            using namespace std::chrono;
+            while (!cancelled.load()) {
+                int slice = 20;
+                if (deadline != Clock::time_point::max()) {
+                    const auto left = ceil<milliseconds>(deadline - Clock::now()).count();
+                    if (left <= 0) return 0;
+                    if (left < slice) slice = static_cast<int>(left);
+                }
+                pollfd pfd{fd, events, 0};
+                const int n = ::poll(&pfd, 1, slice);
+                if (n == 0 || (n < 0 && errno == EINTR)) continue;
+                if (n < 0 || cancelled.load() || !(pfd.revents & events)) return -1;
+                return 1;
+            }
+            return -1;
+        }
+    };
+#endif
+
     SerialPort::SerialPort(const std::string& port, int baud)
         : portName(port), baudRate(baud)
     {
@@ -93,12 +130,13 @@ namespace LSX_LIB::DataTransfer
 
     bool SerialPort::create()
     {
+        if (!detail::validEndpointText(portName)) return false;
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
 
 #ifdef _WIN32
         if (hComm != INVALID_HANDLE_VALUE) return true;
 #else
-        if (fd >= 0) return true;
+        if (session_) return true;
 #endif
 
 #ifdef _WIN32
@@ -147,76 +185,53 @@ namespace LSX_LIB::DataTransfer
             return false;
         }
 
-        DCB dcbSerialParams = {0}; // 设备控制块结构
-        dcbSerialParams.DCBlength = sizeof(dcbSerialParams);
-
-        if (!GetCommState(hComm, &dcbSerialParams))
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-            std::cerr << "[LIBLSX] SerialPort::create: GetCommState failed. Error: " << GetLastError() << std::endl;
+        // Capture the failing call's error before rollback, close, or logging.
+        const auto failOpen = [&](const char* step, DWORD error, DCB* restore = nullptr) {
+            if (restore) SetCommState(hComm, restore);
             CloseHandle(hComm);
             hComm = INVALID_HANDLE_VALUE;
+            {
+                std::lock_guard<std::mutex> lock_err(g_error_mutex);
+                std::cerr << "[LIBLSX] SerialPort::create: " << step
+                          << " failed. Error: " << error << std::endl;
+            }
+            SetLastError(error);
             return false;
-        }
+        };
 
-        int platformBaud = getPlatformBaudRate(baudRate);
-        if (platformBaud == -1)
-        {
-            // getPlatformBaudRate 中已报告错误
-            CloseHandle(hComm);
-            hComm = INVALID_HANDLE_VALUE;
-            return false;
-        }
-        if (baudRate != 0) dcbSerialParams.BaudRate = platformBaud;
-        dcbSerialParams.ByteSize = 8; // 8 数据位
-        dcbSerialParams.StopBits = ONESTOPBIT; // 1 停止位
-        dcbSerialParams.Parity = NOPARITY; // 无校验位
+        DCB original{};
+        original.DCBlength = sizeof(original);
+        if (!GetCommState(hComm, &original)) return failOpen("GetCommState", GetLastError());
+        const int platformBaud = getPlatformBaudRate(baudRate);
+        if (platformBaud < 0) return failOpen("baud rate", ERROR_INVALID_PARAMETER);
 
-        if (!SetCommState(hComm, &dcbSerialParams))
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-            std::cerr << "[LIBLSX] SerialPort::create: SetCommState failed. Error: " << GetLastError() << std::endl;
-            CloseHandle(hComm);
-            hComm = INVALID_HANDLE_VALUE;
-            return false;
-        }
+        // Binary 8N1: preserve fixed DTR/RTS levels but never inherit handshake
+        // modes, character filtering/replacement or software flow control.
+        DCB config = original;
+        if (baudRate != 0) config.BaudRate = platformBaud;
+        config.ByteSize = 8;
+        config.StopBits = ONESTOPBIT;
+        config.Parity = NOPARITY;
+        config.fBinary = TRUE;
+        config.fParity = FALSE;
+        config.fNull = FALSE;
+        config.fErrorChar = FALSE;
+        config.fAbortOnError = FALSE;
+        config.fInX = FALSE;
+        config.fOutX = FALSE;
+        config.fOutxCtsFlow = FALSE;
+        config.fOutxDsrFlow = FALSE;
+        config.fDsrSensitivity = FALSE;
+        if (config.fDtrControl == DTR_CONTROL_HANDSHAKE) config.fDtrControl = DTR_CONTROL_ENABLE;
+        if (config.fRtsControl == RTS_CONTROL_HANDSHAKE || config.fRtsControl == RTS_CONTROL_TOGGLE)
+            config.fRtsControl = RTS_CONTROL_ENABLE;
+        if (!SetCommState(hComm, &config)) return failOpen("SetCommState", GetLastError());
 
-        // 设置超时 (Windows COMMTIMEOUTS)
-        // ReadIntervalTimeout: 两个字符之间的最大时间间隔。如果超过，读操作完成。
-        // ReadTotalTimeoutMultiplier: 读取的每个字节的最大时间（乘以请求字节数）。
-        // ReadTotalTimeoutConstant: 读操作的总超时常数。
-        // ReadTotalTimeout = (ReadTotalTimeoutMultiplier * BytesToRead) + ReadTotalTimeoutConstant
-        // WriteTotalTimeout = (WriteTotalTimeoutMultiplier * BytesToWrite) + WriteTotalTimeoutConstant
-        //
-        // 常见配置:
-        // ReadIntervalTimeout=MAXDWORD, ReadTotalTimeoutConstant=C, ReadTotalTimeoutMultiplier=M: 读 C + M * bytes 后完成。
-        // ReadIntervalTimeout=MAXDWORD, ReadTotalTimeoutConstant=0, ReadTotalTimeoutMultiplier=0: 读阻塞直到请求字节数，无超时。
-        // ReadIntervalTimeout=0, ReadTotalTimeoutConstant=C, ReadTotalTimeoutMultiplier=0: 读最多 C ms，返回所有可用字节。
-        // ReadIntervalTimeout=0, ReadTotalTimeoutConstant=0, ReadTotalTimeoutMultiplier=0: 非阻塞，立即返回可用字节。
-        // ReadIntervalTimeout=C, ReadTotalTimeoutConstant=0, ReadTotalTimeoutMultiplier=0: 读等待第一个字节 C ms，之后非阻塞。
-        // ReadIntervalTimeout=C, ReadTotalTimeoutConstant=M, ReadTotalTimeoutMultiplier=0: 读等待第一个字节 M ms，之后每字符 C ms。
-
-        // 为了实现类似 ICommunication 的 receive 超时 (等待指定时间，返回所有可用)，使用 ReadIntervalTimeout = 0, ReadTotalTimeoutConstant = timeout_ms, ReadTotalTimeoutMultiplier = 0
-        // 但是 CreateFile 使用 0 标志打开是阻塞模式，ReadFile 会阻塞直到有数据或错误。
-        // 使用 ReadFile 时，如果设置 ReadIntervalTimeout 和 ReadTotalTimeoutConstant/Multiplier，
-        // 它会在超时时返回 FALSE，且 GetLastError() 为 WAIT_TIMEOUT。
-        // 对于阻塞模式，简单的做法是设置 ReadTotalTimeoutConstant 为超时时间，Multiplier 为 0。
-        // ReadIntervalTimeout 可以设置为 0 或一个较小值。
-        COMMTIMEOUTS timeouts = {0};
-        // 设置一个简单的总读取超时
-        timeouts.ReadTotalTimeoutConstant = 100; // 示例: 100ms 总读取超时
-        timeouts.ReadTotalTimeoutMultiplier = 0; // 无乘数
-        // 设置一个简单的总写入超时
-        timeouts.WriteTotalTimeoutConstant = 100; // 示例: 100ms 总写入超时
-        timeouts.WriteTotalTimeoutMultiplier = 0; // 无乘数
-        // 如果需要 interval timeout，可以设置 ReadIntervalTimeout
-
+        COMMTIMEOUTS timeouts{};
+        timeouts.ReadTotalTimeoutConstant = 100;
+        timeouts.WriteTotalTimeoutConstant = 100;
         if (!SetCommTimeouts(hComm, &timeouts))
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-            std::cerr << "[LIBLSX] SerialPort::create: SetCommTimeouts failed. Error: " << GetLastError() << std::endl;
-            // 不一定是致命错误，但报告
-        }
+            return failOpen("SetCommTimeouts", GetLastError(), &original);
 
         // 清空缓冲区 (可选)
         PurgeComm(hComm, PURGE_RXCLEAR | PURGE_TXCLEAR);
@@ -227,8 +242,9 @@ namespace LSX_LIB::DataTransfer
         const int speed = getPlatformBaudRate(baudRate);
         if (speed < 0) return false;
 
-        // 以阻塞模式打开串口
-        fd = open(portName.c_str(), O_RDWR | O_NOCTTY); // 移除 O_NDELAY 实现阻塞模式
+        auto pending = std::make_shared<PosixSession>();
+        const int fd = pending->fd = ::open(portName.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+        auto& oldtio = pending->saved;
         if (fd < 0)
         {
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
@@ -242,8 +258,6 @@ namespace LSX_LIB::DataTransfer
         {
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
             std::cerr << "[LIBLSX] SerialPort::create: tcgetattr failed. Error: " << strerror(errno) << std::endl;
-            ::close(fd);
-            fd = -1;
             return false;
         }
 
@@ -256,26 +270,15 @@ namespace LSX_LIB::DataTransfer
         const speed_t outputRate = baudRate ? static_cast<speed_t>(speed) : cfgetospeed(&oldtio);
         if (cfsetospeed(&newtio, outputRate) < 0 || cfsetispeed(&newtio, inputRate) < 0)
         {
-            ::close(fd);
-            fd = -1;
             return false;
         }
         newtio.c_iflag = IGNPAR; // 忽略奇偶校验错误的字节
         newtio.c_oflag = 0; // 无输出处理 (原始模式)
         newtio.c_lflag = 0; // 无行处理 (原始模式)
 
-        // 设置 VTIME 和 VMIN 控制读取行为 (阻塞模式)
-        // VTIME = 0, VMIN > 0: read 阻塞直到 VMIN 字节被接收。
-        // VTIME > 0, VMIN = 0: read 阻塞最多 VTIME * 0.1 秒，返回收到的任何字节 (或 0 如果超时)。
-        // VTIME > 0, VMIN > 0: read 阻塞直到 VMIN 字节 或 第一个字节后 VTIME * 0.1 秒。
-        // VTIME = 0, VMIN = 0: 非阻塞 read (立即返回可用字节，可能为 0)。
-
-        // 为了实现类似 ICommunication 的 receive 超时，使用 VTIME > 0, VMIN = 0。
-        // VTIME 单位是 0.1 秒，所以 timeout_ms / 100 要转换为 VTIME。
-        // 注意：VTIME 只能是 0-255。更长的超时需要多次 read 或其他机制。
-        // 这里的实现使用固定的 VTIME，以便 receive 可以返回 0 表示无数据（在阻塞模式下模拟超时）
-        newtio.c_cc[VTIME] = 1; // 等待 0.1 秒 (如果 VMIN=0)
-        newtio.c_cc[VMIN] = 0; // 返回接收到的任何字节 (如果 VTIME > 0)
+        // poll enforces the read deadline; never block in read/write itself.
+        newtio.c_cc[VTIME] = 0;
+        newtio.c_cc[VMIN] = 1;
 
         // 清除线路上的数据并激活设置
         tcflush(fd, TCIFLUSH); // 丢弃输入缓冲区中的数据
@@ -283,20 +286,19 @@ namespace LSX_LIB::DataTransfer
         {
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
             std::cerr << "[LIBLSX] SerialPort::create: tcsetattr failed. Error: " << strerror(errno) << std::endl;
-            ::close(fd);
-            fd = -1;
             return false;
         }
 
+        session_ = std::move(pending);
         return true;
 #endif
     }
 
     bool SerialPort::send(const uint8_t* data, size_t size)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
+        if (!data && size) return false;
 #ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mtx);
         if (hComm == INVALID_HANDLE_VALUE)
         {
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
@@ -304,7 +306,6 @@ namespace LSX_LIB::DataTransfer
             return false;
         }
 
-        DWORD totalWritten = 0;
         // WriteFile 一次写入的最大字节数是 DWORD 的最大值，但对于串口通常远小于此
         // 这里的循环确保所有字节都被尝试写入
         size_t totalSent = 0;
@@ -325,15 +326,7 @@ namespace LSX_LIB::DataTransfer
             {
                 // 检查 GetLastError 获取详细信息
                 DWORD err = GetLastError();
-                // 处理 WriteFile 的超时错误
-                if (err == WAIT_TIMEOUT)
-                {
-                    // LSX_LIB::LockManager::LockGuard<std::mutex> lock(g_error_mutex);
-                    // std::cerr << "SerialPort::send: WriteFile timed out." << std::endl;
-                    // 超时后继续尝试发送剩余数据，除非总超时由 COMMTIMEOUTS 控制
-                    // 这里根据 COMMTIMEOUTS 的 WriteTotalTimeout 来判断是否总超时
-                    continue; // 理论上 WriteFile 在阻塞模式+TotalTimeout 下超时会返回 FALSE，此处可能需要更精细处理
-                }
+                // A failed call may already have sent a prefix. Do not replay it.
                 LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
                 std::cerr << "[LIBLSX] SerialPort::send: WriteFile failed. Error: " << err << std::endl;
                 return false; // 写入失败
@@ -362,65 +355,34 @@ namespace LSX_LIB::DataTransfer
         }
         return true; // 所有数据发送完毕
 #else // POSIX
-        if (fd < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-            std::cerr << "[LIBLSX] SerialPort::send: Port not created or closed." << std::endl;
+        std::unique_lock<std::mutex> lock(mtx);
+        const auto session = session_;
+        lock.unlock();
+        if (!session) return false;
+        std::lock_guard<std::mutex> writer(session->writing);
+        if (session->cancelled.load()) return false;
+        for (size_t sent = 0; sent < size; ) {
+            if (session->cancelled.load()) return false;
+            const auto count = std::min<size_t>(size - sent, 64 * 1024);
+            const ssize_t n = ::write(session->fd, data + sent, count);
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                session->wait(POLLOUT) > 0) continue;
             return false;
         }
-
-        size_t totalWritten = 0;
-        // write 函数一次写入的最大字节数通常是 int 的最大值，ssize_t 也是
-        // 这里的循环确保所有字节都被尝试写入
-        while (totalWritten < size)
-        {
-            size_t remaining = size - totalWritten;
-            size_t writeSize = std::min(remaining, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
-            // 确保不超过 ssize_t 最大值
-
-            ssize_t written = ::write(fd, data + totalWritten, writeSize);
-
-            if (written < 0)
-            {
-                // 处理非阻塞 ( যদিও 我们配置了阻塞模式，但在某些 VTIME/VMIN 配置下 read/write 仍然可能返回 EAGAIN/EWOULDBLOCK) 或其他错误
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                {
-                    // 如果返回 EAGAIN/EWOULDBLOCK，表示非阻塞模式下当前无法写入
-                    // 在 VTIME/VMIN 配置下通常不会发生，除非 VTIME=0, VMIN=0
-                    // 如果配置了阻塞模式（VTIME > 0 或 VMIN > 0），write 应该阻塞直到数据写入或发生错误
-                    // 这里假设是阻塞模式，EAGAIN/EWOULDBLOCK 是意外情况，或需要更精细的非阻塞处理
-                    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-                    std::cerr << "[LIBLSX] SerialPort::send: Warning - write returned EAGAIN/EWOULDBLOCK." << std::endl;
-                    continue; // 重试
-                }
-                {
-                    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-                    std::cerr << "[LIBLSX] SerialPort::send: write failed. Error: " << strerror(errno) << std::endl;
-                }
-                return false; // 发生错误
-            }
-            if (written == 0 && writeSize > 0)
-            {
-                // 请求写入但实际写入0字节，可能是 VTIME/VMIN 配置导致的超时行为
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-                std::cerr << "[LIBLSX] SerialPort::send: Warning - write wrote 0 bytes (" << written << "/" << writeSize <<
-                    "), check VTIME/VMIN or timeout." << std::endl;
-                // 在这里，写 0 字节可能意味着超时，我们假设是失败
-                return false;
-            }
-
-            totalWritten += written; // 累计实际写入字节数
-        }
-        return true; // 所有数据发送完毕
+        return true;
 #endif
     }
 
     int SerialPort::receive(uint8_t* buffer, size_t size)
     {
-        // 修改了函数签名
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
+        if (!buffer && size) return -1;
 #ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mtx);
         if (hComm == INVALID_HANDLE_VALUE)
         {
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
@@ -431,7 +393,7 @@ namespace LSX_LIB::DataTransfer
         DWORD bytesRead = 0;
         // ReadFile 一次读取的最大字节数是 DWORD 的最大值，但对于串口通常远小于此
         // 这里读取最多 size 字节，由 COMMTIMEOUTS 控制超时行为
-        DWORD bytesToRead = static_cast<DWORD>(std::min(size, static_cast<size_t>(std::numeric_limits<DWORD>::max())));
+        DWORD bytesToRead = static_cast<DWORD>(std::min<size_t>(size, std::numeric_limits<int>::max()));
         // 确保不超过 DWORD 最大值
 
         bool ok = ReadFile(hComm, // 串口句柄
@@ -457,36 +419,23 @@ namespace LSX_LIB::DataTransfer
 
         return static_cast<int>(bytesRead); // 返回实际读取到的字节数 (>= 0)
 #else // POSIX
-        if (fd < 0)
-        {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-            std::cerr << "[LIBLSX] SerialPort::receive: Port not created or closed." << std::endl;
-            return -1; // 指示错误
+        std::unique_lock<std::mutex> lock(mtx);
+        const auto session = session_;
+        lock.unlock();
+        if (!session) return -1;
+        std::lock_guard<std::mutex> reader(session->reading);
+        if (session->cancelled.load()) return -1;
+        if (size == 0) return 0;
+        const auto deadline = PosixSession::Clock::now() + std::chrono::milliseconds(100);
+        for (;;) {
+            const auto ready = session->wait(POLLIN, deadline);
+            if (ready <= 0) return ready;
+            const auto count = std::min<size_t>(size, std::numeric_limits<int>::max());
+            const auto n = ::read(session->fd, buffer, count);
+            if (n > 0) return static_cast<int>(n);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            return -1; // hangup or device error
         }
-
-        // read 返回读取的字节数，0 如果 VTIME 超时且 VMIN=0，或 -1 错误。
-        // VTIME=1, VMIN=0 配置下，read 会阻塞最多 0.1 秒。如果在 0.1 秒内收到数据，立即返回已收到字节数。
-        // 如果 0.1 秒内没有收到数据，返回 0。
-        ssize_t received;
-        do { received = ::read(fd, buffer, size); } while (received < 0 && errno == EINTR);
-
-        if (received < 0)
-        {
-            // 处理非阻塞 (EAGAIN/EWOULDBLOCK) 或其他错误
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-            {
-                // LSX_LIB::LockManager::LockGuard<std::mutex> lock(g_error_mutex);
-                // std::cerr << "SerialPort::receive: read returned EAGAIN/EWOULDBLOCK." << std::endl; // 非阻塞模式下当前无数据
-                return 0; // 将无可读数据或超时视为读取 0 字节
-            }
-            {
-                LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-                std::cerr << "[LIBLSX] SerialPort::receive: read failed. Error: " << strerror(errno) << std::endl;
-            }
-            return -1; // 指示错误
-        }
-
-        return static_cast<int>(received); // 返回读取到的字节数 (>= 0)
 #endif
     }
 
@@ -505,17 +454,15 @@ namespace LSX_LIB::DataTransfer
             // }
         }
 #else // POSIX
-        if (fd >= 0)
-        {
-            // 恢复原始设置 (可选，但好的实践)
-            tcsetattr(fd, TCSANOW, &oldtio);
-            ::close(fd);
-            fd = -1; // 设置句柄为无效状态
-            // {
-            //     std::lock_guard<std::mutex> lock_out(g_error_mutex); // 锁定输出
-            //     std::cout << "SerialPort: POSIX port closed." << std::endl;
-            // }
-        }
+        auto session = std::move(session_);
+        if (!session) return;
+        session->cancelled.store(true);
+        // Active I/O never reacquires mtx. Queued calls hold this session,
+        // observe cancellation, and cannot touch a newly opened descriptor.
+        std::scoped_lock drain(session->reading, session->writing);
+        while (::tcsetattr(session->fd, TCSANOW, &session->saved) < 0 && errno == EINTR) {}
+        ::close(session->fd);
+        session->fd = -1;
 #endif
     }
 
@@ -524,69 +471,14 @@ namespace LSX_LIB::DataTransfer
         close(); // 确保在析构时调用 close
     }
 
-    bool SerialPort::setSendTimeout(int timeout_ms)
+    // The fixed platform policies are not configurable via ICommunication.
+    bool SerialPort::setSendTimeout(int /* timeout_ms */)
     {
-        (void)timeout_ms; // 通用毫秒超时未映射到 VTIME/VMIN，见下方注释说明
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-        // 串口的超时通常通过 VTIME/VMIN (POSIX) 或 COMMTIMEOUTS (Windows) 配置，
-        // 直接映射到 ICommunication 的通用毫秒超时比较复杂，且行为可能不完全一致。
-        // 例如，POSIX 的 VTIME 单位是 0.1 秒，且范围有限 (0-255)。
-        // Windows 的 COMMTIMEOUTS 更灵活，但需要精确配置 ReadTotalTimeoutConstant/Multiplier 等。
-        // 此处仅提供接口，具体实现需要根据所需的串口超时行为来完成。
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-        std::cerr <<
-            "[LIBLSX] SerialPort::setSendTimeout: Generic timeout setting may not be fully supported or configured via VTIME/VMIN/COMMTIMEOUTS."
-            << std::endl;
-        // 如果需要实现，您可以在这里根据 timeout_ms 配置 VTIME/VMIN 或 COMMTIMEOUTS
-        // 例如，对于 POSIX read timeout:
-        // if (fd >= 0) {
-        //     struct termios current_tio;
-        //     tcgetattr(fd, &current_tio);
-        //     if (timeout_ms >= 0) {
-        //         current_tio.c_cc[VMIN] = 0; // Return after VTIME elapsed
-        //         current_tio.c_cc[VTIME] = timeout_ms / 100; // Timeout in 0.1s intervals (max 25.5s)
-        //         if (tcsetattr(fd, TCSANOW, &current_tio) < 0) return false;
-        //     } else { // Blocking read (timeout_ms = -1)
-        //          current_tio.c_cc[VMIN] = 1; // Wait for at least 1 byte
-        //          current_tio.c_cc[VTIME] = 0; // No inter-character timer
-        //          if (tcsetattr(fd, TCSANOW, &current_tio) < 0) return false;
-        //     }
-        //     return true;
-        // }
-        // 对于 Windows Write Timeout，需要设置 COMMTIMEOUTS 的 WriteTotalTimeoutConstant/Multiplier
-        // ... Windows implementation ...
-
-        return false; // 指示未完全实现/支持通用超时
+        return false;
     }
 
-    bool SerialPort::setReceiveTimeout(int timeout_ms)
+    bool SerialPort::setReceiveTimeout(int /* timeout_ms */)
     {
-        (void)timeout_ms; // 通用毫秒超时未映射到 VTIME/VMIN，见下方注释说明
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-        // 串口的超时配置同上
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);// 锁定错误输出
-        std::cerr <<
-            "[LIBLSX] SerialPort::setReceiveTimeout: Generic timeout setting may not be fully supported or configured via VTIME/VMIN/COMMTIMEOUTS."
-            << std::endl;
-        // 如果需要实现，您可以在这里根据 timeout_ms 配置 VTIME/VMIN 或 COMMTIMEOUTS
-        // 例如，对于 POSIX read timeout (同 setSendTimeout 中的 POSIX read timeout 配置):
-        // if (fd >= 0) {
-        //     struct termios current_tio;
-        //     tcgetattr(fd, &current_tio);
-        //     if (timeout_ms >= 0) {
-        //         current_tio.c_cc[VMIN] = 0;
-        //         current_tio.c_cc[VTIME] = timeout_ms / 100;
-        //         if (tcsetattr(fd, TCSANOW, &current_tio) < 0) return false;
-        //     } else { // Blocking read
-        //          current_tio.c_cc[VMIN] = 1;
-        //          current_tio.c_cc[VTIME] = 0;
-        //          if (tcsetattr(fd, TCSANOW, &current_tio) < 0) return false;
-        //     }
-        //     return true;
-        // }
-        // 对于 Windows Read Timeout，需要设置 COMMTIMEOUTS 的 ReadIntervalTimeout/ReadTotalTimeoutConstant/Multiplier
-        // ... Windows implementation ...
-
-        return false; // 指示未完全实现/支持通用超时
+        return false;
     }
 } // namespace LSX_LIB

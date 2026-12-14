@@ -17,7 +17,7 @@ cmake --build build/examples --target example_serialize lsx_tests
 
 `BinaryWriter` 将数值和字符串写入字节向量。固定布局需让读者按同样的顺序调用对应的 `read*`。定宽多字节值使用小端。小整数用 `writeVarint()`，有符号且绝对值较小的整数用 `writeVarintZZ()`。文本和二进制使用长度前缀，二进制可以包含零字节。
 
-`BinaryReader` 借用输入内存。读完前保持原字节向量存活，避免会导致重分配的修改。把 `fail()/error()` 与读到的数值一起判断，零值可能是合法字段。可扩展协议用稳定的字段编号和 `WireType`，新版本接收端按 tag 取值并允许跳过未知 tag。示例覆盖全部定宽类型、浮点、布尔、varint、字节串、TLV 及截断输入。
+`BinaryReader` 借用输入内存。读完前保持原字节向量存活且不修改，不要移动或清空持有它的写入器。把 `fail()/error()` 与读到的数值一起判断，零值可能是合法字段。可扩展协议用稳定的字段编号和 `WireType`，接收端核对已知 tag 的类型和数值范围后再取值，按协议约定跳过未知 tag。示例覆盖全部定宽类型、浮点、布尔、varint、字节串、TLV 及截断输入。
 
 
 ---
@@ -112,6 +112,15 @@ w.clear();                   // 如果改用 const auto&，务必使用完毕再
 ---
 
 ## BinaryReader 使用说明
+
+**先确定谁保管字节**。如果写入器有名字且在读取期间保持不变，直接用 `BinaryReader r(w.data());`，不会复制字节。若工厂函数 `makeWriter()` 按值返回写入器，先保存结果，再开始读取：
+
+```cpp
+auto bytes = makeWriter().data();  // 临时写入器移出向量；const 右值则复制
+LSX_LIB::Serialize::BinaryReader reader(bytes);  // bytes 必须活到读取结束
+```
+
+直接写 `BinaryReader reader(makeWriter().data());` 会在编译期被拒绝。不要改用临时向量的裸指针绕过检查。
 
 与 BinaryWriter 对称。**格式错误置 fail 标志**，后续读取返回零值或空值；使用结果前检查状态。读取字符串、字节串和完整 TLV 的变长载荷时，容器分配失败等异常仍会传播。禁止直接从临时向量构造 Reader；从指针借用时也须自行保证缓冲区未被释放、清空或改写。
 
@@ -282,7 +291,6 @@ w.writeBytes(v);   →  r.readBytes();
 
 ### 4. 混用 wire type
 
-```cpp
-// 写入 tag=1 用 Varint，读取却按 LengthDelimited 解析 → BadWireType 或错位
-// 约定：同一个 tag 永远使用同一种 wire type（升级版本时保持不变）
-```
+`readField()` 按消息中的类型码解码，不知道应用为每个 tag 约定的类型。它识别 0（Varint）、1（Fixed64）、2（LengthDelimited）和 5（Fixed32）。不支持的类型码才会触发 `BadWireType`。
+
+例如，发送端把 tag=1 写成 Varint，而接收端约定它是字符串。只要编码合法，读端就能从 `f.varint` 取到数值，`f.bytes` 为空，下一字段仍然对齐。这不表示收到的是空字符串。检查 `r.fail()` 后，还要检查 `f.type`；类型不符时拒绝消息，或按明确的版本规则转换。缩窄整数前也要检查范围，见上面的 `parseRecord`。升级时尽量保留已有 tag 的类型，新类型使用新 tag。

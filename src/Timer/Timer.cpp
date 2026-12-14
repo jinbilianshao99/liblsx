@@ -10,6 +10,23 @@
 namespace LSX_LIB {
 namespace Timer {
 
+namespace {
+
+// 多个轮共享同一序列。仅分配数字，不发布队列数据，因此不需要跨轮同步内存。
+TimerId allocateTimerId() noexcept
+{
+    static std::atomic<std::uint64_t> next{1};
+    auto id = next.load(std::memory_order_relaxed);
+    while (id != 0)
+    {
+        if (next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed))
+            return TimerId{id};
+    }
+    return {}; // 用尽后停在 0，不能回绕重用旧句柄。
+}
+
+} // namespace
+
 // ---------- TimerWheel ----------
 
 TimerWheel::~TimerWheel()
@@ -58,7 +75,8 @@ TimerId TimerWheel::insert(std::int64_t delay_ms, std::int64_t interval_ms, Call
     auto callback = std::make_shared<Callback>(std::move(func));
     std::lock_guard<std::mutex> lock(control_->mtx_);
     if (!control_->running_) return {};
-    const TimerId id{control_->next_id_++};
+    const TimerId id = allocateTimerId();
+    if (!id.isValid()) return {};
     const auto entry = control_->queue_.emplace(now + std::chrono::milliseconds(delay_ms),
                                                 Entry{id, interval_ms, callback});
     try

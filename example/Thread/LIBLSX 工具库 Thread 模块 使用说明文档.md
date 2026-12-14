@@ -20,6 +20,7 @@ cmake --build build/examples --target example_thread lsx_tests
 | 启动一个带状态的后台任务 | `Thread/ThreadWrapper.h` 中的 `setTask()`、`start()` | 任务循环检查 `isStopRequested()`，外部调用 `stop()` |
 | 延迟执行或按周期调度 | `Thread/Scheduler.h` 中的 `scheduleOnce()`、`schedulePeriodic()` | 外部调用 `shutdown()` |
 | 用固定数量的工作线程执行一批任务 | `Thread/ThreadPool.h` 中的 `enqueue()` | `requestStop()` 停止接收，`shutdown()` 等待排空 |
+| 把消息交给另一个线程处理 | `ICommunicator` 接口和[示例队列](../../examples/example_thread_queue.h) | `close()` 唤醒接收线程，`join()` 等待排空 |
 
 `ThreadWrapper` 每次启动调用任务一次。已经进入任务函数的代码会继续运行。需要可暂停的循环时，让任务在合适的检查点读取状态，需要按周期执行时用 `Scheduler`。确保被引用的数据活到 `stop()` 返回。旧的 `start(true)` 参数仍可传入，工作线程由对象管理，外部 `stop()` 会等待其退出。任务可以请求停止，包装器由任务之外的所有者销毁。
 
@@ -41,6 +42,12 @@ LIBLSX 工具库的 Thread 模块旨在简化 C++ 多线程编程的复杂性，
 ### 功能描述
 
 ThreadWrapper 类封装了 std::thread，提供线程的生命周期管理（启动、停止、暂停、恢复）和状态跟踪功能。支持绑定任意可调用对象作为线程任务，并使用原子标志和条件变量实现线程控制。
+
+### 重新启动还是换任务？
+
+* 任务自然返回后，可直接调用 `start()` 重用原任务。运行中想停下再执行同一任务，直接调用 `restart()`。
+* 想换任务，最简单的做法是由同一个外部线程依次调用 `stop()`、`setTask(newWork)`、`start()`。显式 `stop()` 会解除发出停止请求时的绑定。
+* 如果旧任务已返回、状态为 `STOPPED`，但另一个线程仍在 `stop()` 或 `restart()` 内等待它退出，此时新绑定会保留。`stop()` 返回后可用 `start()` 启动新任务；`restart()` 则会直接启动新任务。不要在任务仍运行或暂停时换绑。
 
 ### 任务绑定方式和支持类型
 
@@ -296,6 +303,8 @@ Scheduler 类利用 ThreadWrapper 在后台线程中执行一次性或周期性�
 
 ### 任务提交方式和支持类型
 
+在回调内调用 `shutdown()` 会请求停止当前整组任务，不会阻塞当前回调。仍在等待延迟的任务即使还没有进入工作线程，也会取消并自动释放捕获的对象。释放是异步的。已在运行的回调需要自行返回；若要确保这些回调已经退出，请在外部线程调用 `shutdown()`，再销毁回调引用的数据。
+
 Scheduler 支持以下任务提交方式：
 
 1. **Lambda 表达式**：适合简单的任务逻辑。
@@ -376,6 +385,17 @@ int main() {
     return 0;
 }
 ```
+
+## ICommunicator：让接收线程正常退出
+
+`ICommunicator` 只定义发送和注册回调的接口，不内置队列。运行 `example_thread` 的第四段演示时，使用的是[示例队列](../../examples/example_thread_queue.h)：
+
+1. 给 `registerHandler()` 设置回调，然后用 `postMessage()` 依次投递 `Hello` 和 `Goodbye`。
+2. 接收线程调用 `receive()`。回调在队列锁外执行；没有消息时，线程通过条件变量等待。
+3. 发送端调用 `close()`，禁止后续投递并唤醒接收线程。接收线程处理完已入队的消息再返回。
+4. 主线程调用 `join()`，此后才检查接收结果 `HelloGoodbye`。不要用固定时长的休眠代替等待；先 `join()` 再 `close()` 也可能一直阻塞。
+
+这是单接收线程、内存队列示例，`close()` 和 `receive()` 是示例类的方法，并非抽象接口的新增 API。
 
 ## ThreadPool 使用说明
 
@@ -479,7 +499,7 @@ tw.setTask([&tw]() {
 ```
 
 不要以 `getState() == ThreadState::STOPPED` 作为任务循环的退出条件——STOPPED
-状态要等 stop() 内部 join 完成后才写入，在任务循环里等它会造成任务与 stop()
+状态要等任务返回后才写入，且不能保证线程局部对象已析构。在任务循环里等它会造成任务与 stop()
 互相等待的死锁（v0.1.1 曾因此导致 Scheduler::shutdown 永久阻塞，已修复）。
 
 ### 任务执行模型
