@@ -1,0 +1,39 @@
+# 精简源码包差异清单
+
+精简包只省略基线中附带的 3 套可选 SQLite 目录及预编译 WebToCppConverter 工具（共 31 个文件）。不使用这些文件即可构建 liblsx、运行核心测试及演示。SQL 适配器头文件和用例保留；启用时使用与目标匹配的系统 SQLite 开发包，见 [可选组件](../example/Optional/README.md)。完整包与 Git 补丁不删除基线资产；旧二进制按原样保留，不构成新平台可用性或来源背书，未作为本轮工具运行。
+
+需要完全相同的原件时，请从完整源码包复制这些相对路径，或在已克隆的独立目录执行 `git archive c5c66f7c9e2907b6187efcf4cf02ced53bd7deb6 Include/SQL/SQLite3/sqlite3-arm32 Include/SQL/SQLite3/sqlite3-arm64 Include/SQL/SQLite3/sqlite3-x86 Include/Http/WebToCppConverter | tar -x -C /path/to/compact-root`（替换目标目录）。下面是原文件的 SHA-256 与路径：
+
+```text
+c44d37fd4c7e405bcd38597f1965d5f4b2678ca5b143e0c2b75554fd41e9d546  Include/Http/WebToCppConverter
+7b85ed96cc3f30fa20635c960a10fba715c21b9f3d6bddb821834e246d0f826d  Include/SQL/SQLite3/sqlite3-arm32/bin/sqlite3
+78d2dbfa4ebd6146f26ceb735702685af0e77b83ad3df69e4904786924c6899c  Include/SQL/SQLite3/sqlite3-arm32/include/sqlite3.h
+b184dd1586d935133d37ad76fa353faf0a1021ff2fdedeedcc3498fff74bbb94  Include/SQL/SQLite3/sqlite3-arm32/include/sqlite3ext.h
+f068ce19a63d434de4afbee3caa48fbd20021cc56054c5dca8a08d4a880ff4c4  Include/SQL/SQLite3/sqlite3-arm32/lib/libsqlite3.a
+019e1faca90a0994858a3b041310907c83563ec19acbc6c1f79cc035e6a5f7f0  Include/SQL/SQLite3/sqlite3-arm32/lib/libsqlite3.la
+4d70998d68b1bbd738e3930f3912c2a3597624442e4078d7ec51270478f31dbc  Include/SQL/SQLite3/sqlite3-arm32/lib/libsqlite3.so
+4d70998d68b1bbd738e3930f3912c2a3597624442e4078d7ec51270478f31dbc  Include/SQL/SQLite3/sqlite3-arm32/lib/libsqlite3.so.0
+4d70998d68b1bbd738e3930f3912c2a3597624442e4078d7ec51270478f31dbc  Include/SQL/SQLite3/sqlite3-arm32/lib/libsqlite3.so.0.8.6
+3a24d48a619ee2afef5e74d98d463cc59f2be057855ca5e9d698164350c47993  Include/SQL/SQLite3/sqlite3-arm32/lib/pkgconfig/sqlite3.pc
+161127f79ba85a39c43520a33174d817a2465159ddf034aaddd4a696fe133564  Include/SQL/SQLite3/sqlite3-arm32/share/man/man1/sqlite3.1
+964d5f5d30f201f1d12283778ff03aa4596f6fbd16dba93c6f787f20102498d3  Include/SQL/SQLite3/sqlite3-arm64/bin/sqlite3
+78d2dbfa4ebd6146f26ceb735702685af0e77b83ad3df69e4904786924c6899c  Include/SQL/SQLite3/sqlite3-arm64/include/sqlite3.h
+b184dd1586d935133d37ad76fa353faf0a1021ff2fdedeedcc3498fff74bbb94  Include/SQL/SQLite3/sqlite3-arm64/include/sqlite3ext.h
+11908b7006d871d387679501679fc2779ca5ee55d432fe176ba209d6e8332cbf  Include/SQL/SQLite3/sqlite3-arm64/lib/libsqlite3.a
+98cdbe33603e29dce1f66a0d1d04efd15db0b1e01c57dfc099ed858588266747  Include/SQL/SQLite3/sqlite3-arm64/lib/libsqlite3.la
+bca9571f99c7b4dde3566428abaad83713bec6c40164432b7b395aee3ffaef2f  Include/SQL/SQLite3/sqlite3-arm64/lib/libsqlite3.so
+bca9571f99c7b4dde3566428abaad83713bec6c40164432b7b395aee3ffaef2f  Include/SQL/SQLite3/sqlite3-arm64/lib/libsqlite3.so.0
+bca9571f99c7b4dde3566428abaad83713bec6c40164432b7b395aee3ffaef2f  Include/SQL/SQLite3/sqlite3-arm64/lib/libsqlite3.so.0.8.6
+c8c9bf85273a01ad8facd85882dca8e346cc178fad5f5154825707f2c25eb66f  Include/SQL/SQLite3/sqlite3-arm64/lib/pkgconfig/sqlite3.pc
+161127f79ba85a39c43520a33174d817a2465159ddf034aaddd4a696fe133564  Include/SQL/SQLite3/sqlite3-arm64/share/man/man1/sqlite3.1
+8ad7096527cbfa47c32f3cb9394efca6f0193913c99825ba787ed6b8f1db392a  Include/SQL/SQLite3/sqlite3-x86/bin/sqlite3
+78d2dbfa4ebd6146f26ceb735702685af0e77b83ad3df69e4904786924c6899c  Include/SQL/SQLite3/sqlite3-x86/include/sqlite3.h
+b184dd1586d935133d37ad76fa353faf0a1021ff2fdedeedcc3498fff74bbb94  Include/SQL/SQLite3/sqlite3-x86/include/sqlite3ext.h
+56c78c6a7f6129468a972eaee1b9e191cf966f3b90898054eeee6191ebf91212  Include/SQL/SQLite3/sqlite3-x86/lib/libsqlite3.a
+3ae3ab83e18243c6e4e42baecaed6a0e6c97fe91bc6ee23f0505f1ccaed84b0b  Include/SQL/SQLite3/sqlite3-x86/lib/libsqlite3.la
+a05bb7b5caae2349bf35891210ab3a62b17f1a085f4b97b0eba45a90c9967892  Include/SQL/SQLite3/sqlite3-x86/lib/libsqlite3.so
+a05bb7b5caae2349bf35891210ab3a62b17f1a085f4b97b0eba45a90c9967892  Include/SQL/SQLite3/sqlite3-x86/lib/libsqlite3.so.0
+a05bb7b5caae2349bf35891210ab3a62b17f1a085f4b97b0eba45a90c9967892  Include/SQL/SQLite3/sqlite3-x86/lib/libsqlite3.so.0.8.6
+b11e5b7e2853ffcaeb33af379c515d398759f4160646284d6d053631b8f48d8d  Include/SQL/SQLite3/sqlite3-x86/lib/pkgconfig/sqlite3.pc
+161127f79ba85a39c43520a33174d817a2465159ddf034aaddd4a696fe133564  Include/SQL/SQLite3/sqlite3-x86/share/man/man1/sqlite3.1
+```

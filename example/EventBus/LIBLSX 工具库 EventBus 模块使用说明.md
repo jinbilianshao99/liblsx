@@ -1,17 +1,20 @@
 # LIBLSX 工具库 EventBus 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：解耦设备状态更新与界面或日志。** 定义事件类型，创建总线并保存订阅句柄，再发布事件；需要结束时先取消订阅，最后释放回调依赖的对象。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_eventbus lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_eventbus$')
-./build/examples/x86/bin/lsx_tests test_eventbus.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_eventbus lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_eventbus$')
 ```
 
-[可运行源码](../../examples/example_eventbus.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**看到“EventBus 发布、转发、计数与退订验证通过”。
+- **常见问题：**回调运行在发布线程，耗时工作应转交线程池。总线与回调捕获对象的生命周期必须覆盖正在进行的发布。
+- **跟着源码读：**[可执行演示](../../examples/example_eventbus.cpp) · [模块断言](../../examples/test_eventbus.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_eventbus.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 订阅句柄决定回调的生命周期
 

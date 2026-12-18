@@ -1,14 +1,29 @@
-# arm32 (arm-linux-gnueabihf) 交叉编译 toolchain
+# -DARM32_TOOLCHAIN_PREFIX=<可含绝对路径的前缀>；可选 -DCMAKE_SYSROOT=...、-DCMAKE_FIND_ROOT_PATH=...
 set(CMAKE_SYSTEM_NAME Linux)
-set(CMAKE_SYSTEM_PROCESSOR arm)
-
-set(ARM32_TOOLCHAIN_PREFIX "/opt/gcc-linaro-7.5.0-2019.12-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf"
-    CACHE STRING "arm-linux-gnueabihf toolchain prefix")
-
+set(_lsx_prefix "arm-linux-gnueabihf")
+set(_lsx_linaro "/opt/gcc-linaro-7.5.0-2019.12-x86_64_arm-linux-gnueabihf")
+if(EXISTS "${_lsx_linaro}/bin/arm-linux-gnueabihf-g++")
+    set(_lsx_prefix "${_lsx_linaro}/bin/arm-linux-gnueabihf")
+endif()
+set(ARM32_TOOLCHAIN_PREFIX "${_lsx_prefix}" CACHE STRING "Target GCC prefix without trailing dash")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ARM32_TOOLCHAIN_PREFIX CMAKE_FIND_ROOT_PATH)
 set(CMAKE_C_COMPILER "${ARM32_TOOLCHAIN_PREFIX}-gcc")
 set(CMAKE_CXX_COMPILER "${ARM32_TOOLCHAIN_PREFIX}-g++")
-
-set(CMAKE_FIND_ROOT_PATH /opt/gcc-linaro-7.5.0-2019.12-x86_64_arm-linux-gnueabihf/arm-linux-gnueabihf/libc)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+if(NOT CMAKE_FIND_ROOT_PATH AND NOT CMAKE_SYSROOT)
+    get_filename_component(_lsx_triplet "${ARM32_TOOLCHAIN_PREFIX}" NAME)
+    if(IS_ABSOLUTE "${ARM32_TOOLCHAIN_PREFIX}")
+        get_filename_component(_lsx_bin "${ARM32_TOOLCHAIN_PREFIX}" DIRECTORY)
+        set(_lsx_root "${_lsx_bin}/../${_lsx_triplet}")
+    else()
+        set(_lsx_root "/usr/${_lsx_triplet}")
+    endif()
+    if(IS_DIRECTORY "${_lsx_root}/libc")
+        set(CMAKE_FIND_ROOT_PATH "${_lsx_root}/libc")
+    elseif(IS_DIRECTORY "${_lsx_root}")
+        set(CMAKE_FIND_ROOT_PATH "${_lsx_root}")
+    endif()
+endif()
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)

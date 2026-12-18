@@ -1,17 +1,20 @@
 # LIBLSX 工具库 Timer 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：周期采样、延迟动作和超时判断。** 用 TimerWheel 调度任务并保存句柄，不再需要时取消；Stopwatch 测已用时间，Deadline 判断剩余时间。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_timer lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_timer$')
-./build/examples/x86/bin/lsx_tests test_timer.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_timer lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_timer$')
 ```
 
-[可运行源码](../../examples/example_timer.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**看到“调度、取消、计时与截止时间验证通过”；实际耗时会随调度负载变化。
+- **常见问题：**周期任务不要执行长阻塞操作。取消不能撤回已进入回调的操作，销毁捕获对象前要确认相关工作已经退出。
+- **跟着源码读：**[可执行演示](../../examples/example_timer.cpp) · [模块断言](../../examples/test_timer.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_timer.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 调度和计时使用不同对象
 

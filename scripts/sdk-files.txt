@@ -44,6 +44,7 @@ public Include/Logger/LogWriter.h
 public Include/Logger/Logger.h
 public Include/MemoryManagement/BRAMMapper.h
 public Include/MemoryManagement/Buffer.h
+public Include/MemoryManagement/ByteRing.h
 public Include/MemoryManagement/CircularFixedSizeQueue.h
 public Include/MemoryManagement/CircularQueue.h
 public Include/MemoryManagement/FIFO.h
@@ -59,6 +60,7 @@ public Include/Protocol/lsx_protocol.h
 public Include/Result/Result.h
 public Include/Result/lsx_result.h
 public Include/SQL/SQLite3/SQLiteDB.h
+public Include/Serialize/Endian.h
 public Include/Serialize/Serialize.h
 public Include/Serialize/lsx_serialize.h
 public Include/StateMachine/StateMachine.h
@@ -86,14 +88,38 @@ copy LICENSE
 copy README.md
 copy RELEASE.md
 copy benchmarks/README.md
+copy benchmarks/bench_embedded.cpp
 copy benchmarks/bench_frameparser.cpp
+copy benchmarks/results/0.9.0/base-1.csv
+copy benchmarks/results/0.9.0/base-2.csv
+copy benchmarks/results/0.9.0/base-3.csv
+copy benchmarks/results/0.9.0/base-4.csv
+copy benchmarks/results/0.9.0/base-5.csv
+copy benchmarks/results/0.9.0/base-6.csv
+copy benchmarks/results/0.9.0/embedded-1.csv
+copy benchmarks/results/0.9.0/embedded-2.csv
+copy benchmarks/results/0.9.0/embedded-3.csv
+copy benchmarks/results/0.9.0/embedded-4.csv
+copy benchmarks/results/0.9.0/embedded-5.csv
+copy benchmarks/results/0.9.0/embedded-6.csv
+copy benchmarks/results/0.9.0/next-1.csv
+copy benchmarks/results/0.9.0/next-2.csv
+copy benchmarks/results/0.9.0/next-3.csv
+copy benchmarks/results/0.9.0/next-4.csv
+copy benchmarks/results/0.9.0/next-5.csv
+copy benchmarks/results/0.9.0/next-6.csv
+copy benchmarks/results/0.9.0/pairs.csv
+copy benchmarks/results/0.9.0/ring.csv
 build cmake/check-example-index.cmake
 build cmake/lsxConfig.cmake.in
 build cmake/verify-install/CMakeLists.txt
+copy docs/COMPACT-OMISSIONS.md
 copy docs/MODULES.md
+copy docs/RELEASE-0.8.5.md
 copy docs/REMEDIATION-0.8.5.md
 copy docs/REMEDIATION.md
 copy docs/VALIDATION-0.8.5.md
+copy docs/VALIDATION-0.9.0.md
 copy docs/VALIDATION.md
 copy docs/WebSocket.md
 copy docs/coverage/README.md
@@ -101,6 +127,8 @@ copy docs/coverage/data.md
 copy docs/coverage/lifetimes.md
 copy docs/coverage/logic.md
 copy docs/coverage/transport.md
+copy docs/validation-0.9.0/ctest.tsv
+copy docs/validation-0.9.0/linux-cases.tsv
 copy example/Bus/LIBLSX 工具库 Bus 模块使用说明.md
 copy example/Channel/README.md
 copy example/Checksum/LIBLSX 工具库 Checksum 模块使用说明.md
@@ -108,12 +136,16 @@ copy example/Compress/LIBLSX 工具库 Compress 模块使用说明.md
 copy example/Config/LIBLSX 工具库 ConfigStore 模块使用说明.md
 copy example/Crypto/LIBLSX 工具库 Crypto 模块使用说明.md
 copy example/DataTransfer/LIBLSX 工具库 DataTransfer 模块 使用说明文档.md
+copy example/Embedded/README.md
 copy example/EventBus/LIBLSX 工具库 EventBus 模块使用说明.md
 copy example/IPC/LIBLSX 工具库 IPC 模块使用说明.md
 copy example/LockManager/LIBLSX 工具库 LockManager 模块使用说明.md
 copy example/Logger/LSX_LIB工具库Logger 模块使用说明.md
 copy example/MemoryManagement/LIBLSX 工具库 Memory 模块使用说明.md
+copy example/Optional/README.md
+copy example/Platforms/README.md
 copy example/Protocol/LIBLSX 工具库 Protocol 模块使用说明.md
+copy example/README.md
 copy example/Result/LIBLSX 工具库 Result 模块使用说明.md
 copy example/Serialize/LIBLSX 工具库 Serialize 模块使用说明.md
 copy example/StateMachine/LIBLSX 工具库 StateMachine 模块使用说明.md
@@ -121,6 +153,7 @@ copy example/Thread/LIBLSX 工具库 Thread 模块 使用说明文档.md
 copy example/Timer/LIBLSX 工具库 Timer 模块使用说明.md
 build examples/CMakeLists.txt
 copy examples/README.md
+copy examples/TEST_CASES.md
 copy examples/example_bus.cpp
 copy examples/example_channel.cpp
 copy examples/example_check.h
@@ -129,6 +162,7 @@ copy examples/example_compress.cpp
 copy examples/example_config.cpp
 copy examples/example_crypto.cpp
 copy examples/example_datatransfer.cpp
+copy examples/example_embedded.cpp
 copy examples/example_eventbus.cpp
 copy examples/example_ipc.cpp
 copy examples/example_lock.cpp
@@ -143,9 +177,36 @@ copy examples/example_thread.cpp
 copy examples/example_thread_queue.h
 copy examples/example_timer.cpp
 copy examples/example_websocket.cpp
+copy examples/optional/config_server_regression.cpp
+copy examples/optional/sqlite_regression.cpp
 copy examples/quickstart/CMakeLists.txt
 copy examples/quickstart/README.md
 copy examples/quickstart/main.cpp
+copy examples/test_bus.cpp
+copy examples/test_channel.cpp
+copy examples/test_checksum.cpp
+copy examples/test_compress.cpp
+copy examples/test_config.cpp
+copy examples/test_configstore.cpp
+copy examples/test_crypto.cpp
+copy examples/test_datatransfer.cpp
+copy examples/test_embedded.cpp
+copy examples/test_eventbus.cpp
+copy examples/test_gapfill.cpp
+copy examples/test_interfaces.cpp
+copy examples/test_ipc.cpp
+copy examples/test_lock.cpp
+copy examples/test_logger.cpp
+copy examples/test_memory.cpp
+copy examples/test_memory_cleanup.cpp
+copy examples/test_protocol.cpp
+copy examples/test_result.cpp
+copy examples/test_review_fixes.cpp
+copy examples/test_serialize.cpp
+copy examples/test_statemachine.cpp
+copy examples/test_thread.cpp
+copy examples/test_timer.cpp
+copy examples/test_websocket.cpp
 copy scripts/README.md
 build src/Bus/Bus.cpp
 copy src/Bus/Transaction.h
@@ -172,7 +233,7 @@ build src/DataTransfer/WebSocketTransport.h
 build src/DataTransfer/WebSocketUpgrade.h
 build src/DataTransfer/WinsockManager.cpp
 build src/IPC/IpcSocket.cpp
-build src/IPC/ListenerWait.h
+copy src/IPC/ListenerWait.h
 build src/LockManager/Condition.cpp
 build src/Logger/LogFormatter.cpp
 build src/Logger/LogWriter.cpp
@@ -183,7 +244,7 @@ build src/MemoryManagement/FixedSizePipe.cpp
 build src/MemoryManagement/FixedSizeQueue.cpp
 build src/MemoryManagement/Pipe.cpp
 build src/MemoryManagement/SharedMemory.cpp
-build src/MemoryManagement/SharedMemoryCleanup.h
+copy src/MemoryManagement/SharedMemoryCleanup.h
 build src/Protocol/FrameParser.cpp
 build src/Thread/Scheduler.cpp
 build src/Thread/ThreadWrapper.cpp
@@ -206,6 +267,7 @@ copy tests/test_config.cpp
 copy tests/test_configstore.cpp
 copy tests/test_crypto.cpp
 copy tests/test_datatransfer.cpp
+copy tests/test_embedded.cpp
 copy tests/test_eventbus.cpp
 copy tests/test_framework.h
 copy tests/test_gapfill.cpp
@@ -224,3 +286,9 @@ copy tests/test_statemachine.cpp
 copy tests/test_thread.cpp
 copy tests/test_timer.cpp
 copy tests/test_websocket.cpp
+build toolchains/arm32.cmake
+build toolchains/arm64.cmake
+build toolchains/i686.cmake
+build toolchains/llvm-mingw.cmake
+build toolchains/mingw.cmake
+build toolchains/x86.cmake

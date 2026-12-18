@@ -93,7 +93,7 @@
  *
  * ### 注意事项
  * - **线程安全**: 类内部的互斥锁保护了对 `data_vector_` 的直接访问和修改操作。但是，如果用户获取了底层数据指针 (`GetData()`) 并在锁释放后通过指针进行修改，则需要用户自行保证线程安全。
- * - **异常处理**: 底层 `std::vector` 操作（如 `resize`）可能抛出 `std::bad_alloc` 异常。`WriteAt`/`ReadAt` 在偏移量或大小超出缓冲区范围时返回 0，而不是抛出异常。
+ * - **异常处理**: 底层 `std::vector` 操作（如 `resize`）可能抛出 `std::bad_alloc` 异常。`WriteAt`/`ReadAt` 在起点越界时返回 0 或空向量，跨尾部操作则返回实际结果。
  * - **性能**: 每次读写操作都会获取和释放互斥锁，在高并发且频繁小数据读写的场景下可能会引入锁竞争开销。
  * - **数据复制**: `WriteAt` 和 `ReadAt` 方法涉及数据的复制。对于大量数据的传输，可能需要考虑更高效的方式（例如，直接操作指针，但需用户自行管理同步）。
  */
@@ -148,7 +148,7 @@
             Buffer(); // Empty buffer
             /**
              * @brief 构造函数。
-             * 创建一个指定初始大小的缓冲区，内容未初始化。
+             * 创建一个指定初始大小的缓冲区，字节初始化为 0。
              *
              * @param size 缓冲区的初始大小（字节）。
              */
@@ -169,10 +169,10 @@
             /**
              * @brief 调整缓冲区的大小。
              * 改变缓冲区的当前大小。如果新大小小于当前大小，多余的数据会被截断。
-             * 如果新大小大于当前大小，新分配的部分内容未定义。
+             * 如果新大小大于当前大小，新增字节初始化为 0。
              *
              * @param new_size 缓冲区的新大小（字节）。
-             * @return 如果成功调整大小，返回 true；如果分配内存失败，返回 false（或抛出 std::bad_alloc）。
+             * @return 如果成功调整大小，返回 true；超过 max_size 或分配失败时返回 false，原数据保留。
              */
             bool Resize(size_t new_size);
 
@@ -215,7 +215,7 @@
              * @param offset 写入的起始偏移量（从 0 开始）。
              * @param data 指向要写入数据的缓冲区。
              * @param size 要写入数据的字节数。
-             * @return 实际写入的字节数。如果 offset 或 offset + size 超出缓冲区范围，返回 0。
+             * @return 实际写入的字节数。起点越界、指针为空或长度为 0 时返回 0；跨尾部时按剩余长度截断。
              */
             size_t WriteAt(size_t offset, const uint8_t* data, size_t size);
             /**
@@ -224,7 +224,7 @@
              *
              * @param offset 写入的起始偏移量（从 0 开始）。
              * @param data 包含要写入数据的 std::vector。
-             * @return 实际写入的字节数。如果 offset 或 offset + data.size() 超出缓冲区范围，返回 0。
+             * @return 实际写入的字节数。起点越界或输入为空返回 0，跨尾部时按剩余长度截断。
              */
             size_t WriteAt(size_t offset, const std::vector<uint8_t>& data);
 
@@ -236,7 +236,7 @@
              * @param offset 读取的起始偏移量（从 0 开始）。
              * @param buffer 指向用于存储读取数据的缓冲区。
              * @param size 要读取的最大字节数。
-             * @return 实际读取的字节数。如果 offset 或 offset + size 超出缓冲区范围，返回 0。
+             * @return 实际读取的字节数。起点越界、指针为空或长度为 0 时返回 0；跨尾部时按剩余长度截断。
              */
             size_t ReadAt(size_t offset, uint8_t* buffer, size_t size) const;
             /**
@@ -245,7 +245,7 @@
              *
              * @param offset 读取的起始偏移量（从 0 开始）。
              * @param size 要读取的字节数。
-             * @return 包含读取数据的 std::vector。如果 offset 或 offset + size 超出缓冲区范围，返回一个空的 vector。
+             * @return 包含读取数据的 std::vector。起点越界或长度为 0 时返回空向量，跨尾部时按剩余长度截断。
              */
             std::vector<uint8_t> ReadAt(size_t offset, size_t size) const;
 

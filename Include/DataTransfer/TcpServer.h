@@ -149,7 +149,9 @@ namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
 #ifdef _WIN32
  #include <winsock2.h> // 包含 Winsock 主要头文件，用于 socket, bind, listen, accept, send, recv, closesocket 等
  #include <ws2tcpip.h> // For socklen_t on some versions, inet_pton (地址转换和类型定义)
- #pragma comment(lib, "ws2_32.lib") // 链接 Winsock 库
+ #ifdef _MSC_VER
+     #pragma comment(lib, "ws2_32.lib") // 链接 Winsock 库
+ #endif
 #else // POSIX 系统 (Linux, macOS, etc.)
 #include <sys/socket.h> // 包含 socket 相关函数和常量 (如 AF_INET, SOCK_STREAM, IPPROTO_TCP, shutdown, SHUT_BOTH, socklen_t)
 #include <netinet/in.h> // For sockaddr_in, INADDR_ANY, htons, htonl (地址结构和字节序转换)

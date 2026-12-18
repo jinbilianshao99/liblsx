@@ -1,17 +1,20 @@
 # LIBLSX 工具库 Crypto 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：识别摘要、消息认证与编码的区别。** 使用固定测试向量核对 SHA-256、HMAC、十六进制和 Base64；了解密钥、分组、填充和计数器参数后再看兼容性加密接口。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_crypto lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_crypto$')
-./build/examples/x86/bin/lsx_tests test_crypto.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_crypto lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_crypto$')
 ```
 
-[可运行源码](../../examples/example_crypto.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**能看到摘要、编码及常量时间比较结果；错误长度和非法编码在断言中被拒绝。
+- **常见问题：**演示密钥只用于对照，禁止用于生产。编码不等于加密；原始分组模式不提供认证，新协议应优先采用经过审计的认证加密方案。
+- **跟着源码读：**[可执行演示](../../examples/example_crypto.cpp) · [模块断言](../../examples/test_crypto.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_crypto.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 分清加解密、鉴别和编码
 

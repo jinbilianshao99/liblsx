@@ -189,8 +189,8 @@ OpResult ConfigStore::loadFromString(const std::string& content)
         if (t.front() == '[' && t.back() == ']')
         {
             current_section = trim(t.substr(1, t.size() - 2));
-            if (current_section.empty())
-                return Result::Err("空节名，第 " + std::to_string(lineno) + " 行");
+            if (current_section.empty() || current_section.find_first_of("\r\0", 0, 2) != std::string::npos)
+                return Result::Err("无效节名，第 " + std::to_string(lineno) + " 行");
             const auto name = names.emplace(lowerCopy(current_section), current_section);
             if (name.second) new_sections.push_back(current_section);
             current_section = name.first->second;
@@ -205,6 +205,9 @@ OpResult ConfigStore::loadFromString(const std::string& content)
         if (key.empty()) return Result::Err("空键名，第 " + std::to_string(lineno) + " 行");
         if (current_section.empty())
             return Result::Err("键出现在任何节之前，第 " + std::to_string(lineno) + " 行");
+
+        if (!validName(current_section, key))
+            return Result::Err("无效的节名或键名，第 " + std::to_string(lineno) + " 行");
 
         if (val.rfind(quotedPrefix, 0) == 0)
         {
@@ -416,6 +419,7 @@ bool ConfigStore::getBool(const std::string& section, const std::string& key,
 void ConfigStore::set(const std::string& section, const std::string& key,
                       const std::string& value)
 {
+    if (!validName(section, key)) throw std::invalid_argument("Invalid INI section or key");
     CallbackList listeners;
     std::vector<ChangeEvent> events;
     {

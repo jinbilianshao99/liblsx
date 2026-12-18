@@ -1,17 +1,20 @@
 # LIBLSX 工具库 Protocol 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：从串口或 TCP 字节流恢复完整消息。** 给 FrameParser 设置最大帧长、帧头，并选择帧尾或长度模式；注册回调后分批 feed，按计数检查接收和拒绝。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_protocol lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_protocol$')
-./build/examples/x86/bin/lsx_tests test_protocol.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_protocol lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_protocol$')
 ```
 
-[可运行源码](../../examples/example_protocol.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**演示输出长度帧接收数和 extractFrames 结果；测试包含半包、粘包、转义及超长后同步。
+- **常见问题：**最大帧长包括帧头和解码后的字段。回调中的视图只在该次回调有效；异步使用须先复制。没有同步帧头时不能可靠地从任意噪声恢复。
+- **跟着源码读：**[可执行演示](../../examples/example_protocol.cpp) · [模块断言](../../examples/test_protocol.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_protocol.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 先把协议画成字节布局
 
@@ -170,3 +173,9 @@ int main() {
 2. 粘包会触发多次回调，回调要能重入。
 3. 帧尾字节出现在载荷里时启用转义，或改用长度字段模式。
 4. UDS/TCP 是字节流协议，必须靠本模块分帧，不要假设一次 receive 就是一帧。
+
+## 帧长边界与批量接收（0.9.0）
+
+`FrameParser parser(4)` 配置帧头 `AA`、帧尾 `EE`。输入 `AA 01 02 03 | AA 2A EE` 后，未终止的前一帧占满 4 字节，后一个 `AA` 仍是新帧头：拒绝 1 帧、接受 1 帧、待处理 0 字节。正好在第 4 字节正常结束的帧不丢弃。无帧头时没有同步标记，保留旧的溢出丢弃策略。
+
+批量 `feed(data,len)` 与逐字节回调顺序相同；未开启转义、未开启长度模式、帧尾为一或两字节时，会按连续区间复制普通载荷。帧头、候选帧尾、跨块前缀和回调仍经逐字节状态机。回调内若要异步持有数据，应先复制。`nullptr` 输入视作没有新字节。参见 [分块对照测试](../../examples/test_protocol.cpp) 和 [性能说明](../../benchmarks/README.md)。

@@ -29,3 +29,8 @@ bash scripts/check-build.sh --sdk
 ```
 
 清单生成器只供维护者使用。没有 Git 元数据的源码包使用自带清单即可打包，不要在该环境中重新生成清单。新增文件类别、安装规则或第三方源文件时，应同时复核生成规则、归档比对和符号隔离回归。
+
+
+## 0.9.0 测试与可选工具
+
+运行 `python3 scripts/test-index.py` 可重新生成 `examples/TEST_CASES.md`；Python 只供维护者更新文档，普通构建和测试不需要它。`cmake -P cmake/check-example-index.cmake` 检查演示入口、断言与名称对应关系。新增源码或文档后先暂存待发布文件，再核对 `bash scripts/sdk-manifest.sh` 与 `scripts/sdk-files.txt`；源码包不需要 .git 也可按清单构建。Linux i686 可单独使用 `bash build_all.sh -p i686 --strict`，其编译器前缀用 `I686_TOOLCHAIN_PREFIX` 覆盖。完整编译矩阵请见[平台指南](../example/Platforms/README.md)。

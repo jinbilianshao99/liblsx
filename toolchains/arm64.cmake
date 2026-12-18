@@ -1,14 +1,25 @@
-# arm64 (aarch64) 交叉编译 toolchain
-# 编译器前缀可用 ARM64_TOOLCHAIN_PREFIX 覆盖，默认使用系统安装路径
+# -DARM64_TOOLCHAIN_PREFIX=<可含绝对路径的前缀>；可选 -DCMAKE_SYSROOT=...、-DCMAKE_FIND_ROOT_PATH=...
 set(CMAKE_SYSTEM_NAME Linux)
-set(CMAKE_SYSTEM_PROCESSOR aarch64)
-
-set(ARM64_TOOLCHAIN_PREFIX "/bin/aarch64-linux-gnu" CACHE STRING "aarch64 toolchain prefix")
-
+set(_lsx_prefix "aarch64-linux-gnu")
+set(ARM64_TOOLCHAIN_PREFIX "${_lsx_prefix}" CACHE STRING "Target GCC prefix without trailing dash")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ARM64_TOOLCHAIN_PREFIX CMAKE_FIND_ROOT_PATH)
 set(CMAKE_C_COMPILER "${ARM64_TOOLCHAIN_PREFIX}-gcc")
 set(CMAKE_CXX_COMPILER "${ARM64_TOOLCHAIN_PREFIX}-g++")
-
-set(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+if(NOT CMAKE_FIND_ROOT_PATH AND NOT CMAKE_SYSROOT)
+    get_filename_component(_lsx_triplet "${ARM64_TOOLCHAIN_PREFIX}" NAME)
+    if(IS_ABSOLUTE "${ARM64_TOOLCHAIN_PREFIX}")
+        get_filename_component(_lsx_bin "${ARM64_TOOLCHAIN_PREFIX}" DIRECTORY)
+        set(_lsx_root "${_lsx_bin}/../${_lsx_triplet}")
+    else()
+        set(_lsx_root "/usr/${_lsx_triplet}")
+    endif()
+    if(IS_DIRECTORY "${_lsx_root}/libc")
+        set(CMAKE_FIND_ROOT_PATH "${_lsx_root}/libc")
+    elseif(IS_DIRECTORY "${_lsx_root}")
+        set(CMAKE_FIND_ROOT_PATH "${_lsx_root}")
+    endif()
+endif()
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)

@@ -1,3 +1,35 @@
+# 0.9.0｜离线微基准
+
+```sh
+cmake -S . -B build/perf -DCMAKE_BUILD_TYPE=Release -DLSX_BUILD_BENCHMARKS=ON
+cmake --build build/perf --target bench_frameparser bench_embedded --parallel 2
+./build/perf/x86/bin/bench_frameparser
+./build/perf/x86/bin/bench_embedded
+```
+
+FrameParser 每组约 2 MiB，预热两次，测九次取中位数，比较帧内容、计数、字节和及剩余状态。ByteRing 使用非二次幂容量 1021，每次写、读、校验 8/32/256 字节，累计每组 8 MiB，预热一次，测九次。输出单位分别为每输入字节和每轮操作的纳秒。任何断言失败都不是有效速度数据。
+
+对比旧版请用**各自版本的头文件和实现**，不要拿 0.9.0 的头去链接旧库：
+
+```sh
+old=/path/to/liblsx-0.8.5
+out="$(mktemp -d)"
+g++ -std=c++17 -O3 -DNDEBUG -I"$old/Include" "$old/benchmarks/bench_frameparser.cpp" "$old/src/Protocol/FrameParser.cpp" -o "$out/base"
+g++ -std=c++17 -O3 -DNDEBUG -IInclude benchmarks/bench_frameparser.cpp src/Protocol/FrameParser.cpp -o "$out/next"
+for run in 1 2 3 4 5 6; do
+  if [ $((run%2)) -eq 1 ]; then order="base next"; else order="next base"; fi
+  for variant in $order; do "$out/$variant" > "$out/$variant-$run.csv"; done
+done
+```
+
+保证相同主机、固定一颗可用逻辑 CPU、相同参数和工作负载。先检查每行的 bytes、frames、sum 完全一致，再分别按 profile 聚合六个 median_ns_per_byte。真实板卡请先测自己的帧长、转义与输入分块；不能将微基准当作串口或以太网实际吞吐。[本次结果与限制](../docs/VALIDATION-0.9.0.md)。
+
+本版数据：[六轮交替聚合](results/0.9.0/pairs.csv) · [固定队列聚合](results/0.9.0/ring.csv)。同目录 base-N、next-N、embedded-N 为每轮原始输出。
+
+---
+
+以下是旧版可复现材料，仅适用于对应历史源码。
+
 # FrameParser 离线微基准
 
 ## 正式版 v0.8.4 的单版检查

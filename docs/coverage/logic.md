@@ -11,7 +11,7 @@ ctest --output-on-failure -R '^example_(bus|channel|lock|result|statemachine)$'
 
 ## Bus
 
-[`example_bus`](../../examples/example_bus.cpp) 用 Unix 域 socketpair 注入 fd，逐笔核对请求字节与响应。[`lsx_tests test_bus.cpp`](../../tests/test_bus.cpp)：
+[`example_bus`](../../examples/example_bus.cpp) 用 Unix 域 socketpair 注入 fd，逐笔核对请求字节与响应。[`lsx_tests test_bus.cpp`](../../examples/test_bus.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -29,7 +29,7 @@ ctest --output-on-failure -R '^example_(bus|channel|lock|result|statemachine)$'
 
 ## Channel
 
-[`example_channel`](../../examples/example_channel.cpp) 演示单槽满时保留消息、重试、截止时间、生产消费与关闭后排空。[`lsx_tests test_channel.cpp`](../../tests/test_channel.cpp)：
+[`example_channel`](../../examples/example_channel.cpp) 演示单槽满时保留消息、重试、截止时间、生产消费与关闭后排空。[`lsx_tests test_channel.cpp`](../../examples/test_channel.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -42,7 +42,7 @@ ctest --output-on-failure -R '^example_(bus|channel|lock|result|statemachine)$'
 
 ## LockManager
 
-[`example_lock`](../../examples/example_lock.cpp) 演示独占和共享、延迟与限时获取、反序转账、生产者通知。[`lsx_tests test_lock.cpp`](../../tests/test_lock.cpp)：
+[`example_lock`](../../examples/example_lock.cpp) 演示独占和共享、延迟与限时获取、反序转账、生产者通知。[`lsx_tests test_lock.cpp`](../../examples/test_lock.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -55,7 +55,7 @@ ctest --output-on-failure -R '^example_(bus|channel|lock|result|statemachine)$'
 
 ## Result
 
-[`example_result`](../../examples/example_result.cpp) 演示端口解析、默认值、成功变换、错误保留和 void 返回。[`lsx_tests test_result.cpp`](../../tests/test_result.cpp)：
+[`example_result`](../../examples/example_result.cpp) 演示端口解析、默认值、成功变换、错误保留和 void 返回。[`lsx_tests test_result.cpp`](../../examples/test_result.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -67,7 +67,7 @@ ctest --output-on-failure -R '^example_(bus|channel|lock|result|statemachine)$'
 
 ## StateMachine
 
-[`example_statemachine`](../../examples/example_statemachine.cpp) 演示条件派发、守卫、层次、通配、计数、时间驱动、观察、历史与恢复。[`lsx_tests test_statemachine.cpp`](../../tests/test_statemachine.cpp)：
+[`example_statemachine`](../../examples/example_statemachine.cpp) 演示条件派发、守卫、层次、通配、计数、时间驱动、观察、历史与恢复。[`lsx_tests test_statemachine.cpp`](../../examples/test_statemachine.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|

@@ -10,12 +10,12 @@ git ls-files -z -- . | while IFS= read -r -d '' path; do
         Include/third_party/miniz/LICENSE|Include/third_party/README.md) kind=notice ;;
         Include/third_party/*.h) kind=build ;;
         Include/*.h|Include/*.hpp|Include/Http/httplib用法.md) kind=public ;;
-        README.md|RELEASE.md|LICENSE|scripts/README.md|docs/*.md|example/*.md|src/Bus/Transaction.h|\
-        examples/README.md|examples/*.cpp|examples/*.h|\
+        README.md|RELEASE.md|LICENSE|scripts/README.md|docs/*.md|docs/validation-0.9.0/*.tsv|example/*.md|src/Bus/Transaction.h|src/IPC/ListenerWait.h|src/MemoryManagement/SharedMemoryCleanup.h|\
+        examples/README.md|examples/TEST_CASES.md|examples/*.cpp|examples/*.h|\
         examples/quickstart/CMakeLists.txt|examples/quickstart/README.md|\
-        tests/README.md|tests/optional/README.md|tests/*.cpp|tests/*.h|benchmarks/README.md|benchmarks/bench_frameparser.cpp)
+        tests/README.md|tests/optional/README.md|tests/*.cpp|tests/*.h|benchmarks/README.md|benchmarks/bench_frameparser.cpp|benchmarks/bench_embedded.cpp|benchmarks/results/*.csv)
             kind=copy ;;
-        CMakeLists.txt|cmake/*.cmake|cmake/*.in|cmake/*/CMakeLists.txt|\
+        CMakeLists.txt|toolchains/*.cmake|cmake/*.cmake|cmake/*.in|cmake/*/CMakeLists.txt|\
         examples/CMakeLists.txt|tests/CMakeLists.txt|src/*.c|src/*.cpp|src/*.h|src/*.hpp)
             kind=build ;;
         *) continue ;;

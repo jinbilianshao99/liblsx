@@ -5,9 +5,11 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.8.5（unified 单库版）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
+特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.9.0（单库版）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
 
-> **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.8.5 的动态库 ABI 与 v0.8.4 不兼容；不要混用，也不要用软链接伪装兼容。见[升级说明](RELEASE.md)及[本版验证](docs/VALIDATION-0.8.5.md)。
+> **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.9.0 保留 Linux SONAME `liblsx.so.3`，批量帧解析入口移入库内，使用新头文件时请链接新版库。见[升级说明](RELEASE.md)及[本版验证](docs/VALIDATION-0.9.0.md)。
+
+**0.9.0 入口**：[18 个模块的中文指南](example/README.md) · [固定容量接收与字节序](example/Embedded/README.md) · [Windows / Linux × x86、ARM32、ARM64](example/Platforms/README.md) · [全部断言索引](examples/TEST_CASES.md)
 
 ## 第一次用 liblsx？先跑通一个小程序
 
@@ -46,12 +48,13 @@ cmake --build build/quickstart --config Release --parallel 2
 - **统一通信接口**：通过 `ICommunication` 抽象 UDP/TCP/串口等通信协议。
 - **多协议支持**：
   - **网络协议**：UDP（客户端/服务器/广播/多播）、TCP（客户端/服务器）。
-  - **串口通信**：跨平台串口读写（POSIX 下由 VTIME 提供读取等待，不承诺通用毫秒级超时）。
+  - **串口通信**：跨平台串口读写（POSIX 使用非阻塞 fd + poll 等待读写，VMIN=1、VTIME=0，发送无整批总截止时间）。
   - **WebSocket**：客户端和监听端、文本／二进制消息、限长与超时。直接链接 `liblsx`，支持 `ws://`，不实现原生 TLS。见 [DataTransfer 使用说明](example/DataTransfer/LIBLSX%20%E5%B7%A5%E5%85%B7%E5%BA%93%20DataTransfer%20%E6%A8%A1%E5%9D%97%20%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E%E6%96%87%E6%A1%A3.md)。
 - **并发与收包**：TCP 与 UDP 分开协调收发。UDP 新代码可用 `receiveDatagram` 判断报文是否完整；WebSocket 每个对象同一时间只允许一个调用者。
 - **工厂模式创建实例**：通过 `CommunicationFactory` 快速创建各类通信实例。
 
 ### 3. Memory 模块
+- **ByteRing<N>**：对象内固定容量，无堆分配，不覆盖未读数据；支持分段读写、整块读写、窥视与丢弃。
 - **模块化设计**：包含 FIFO 队列、管道、循环队列、共享内存、内存缓冲区等组件。
 - **线程安全**：容器按接口约定同步；原始指针、共享内存跨进程读写及对象销毁需要调用方协调。
 - **灵活的数据结构**：支持固定大小块管理和动态内存缓冲区。
@@ -88,6 +91,7 @@ cmake --build build/quickstart --config Release --parallel 2
 - **线程安全**：支持多线程发布，各发布线程的回调可能同时执行，总线销毁自动使句柄失效。
 
 ### 8. Serialize 模块（v0.3.0 新增）
+- **Endian.h**：按显式长度在未对齐字节上读写大端、小端的 8/16/32/64 位无符号整数。
 - **轻量二进制编解码**：小端固定宽度 + varint（LEB128）/zigzag + 长度前缀字符串 + TLV 字段（对齐 protobuf wire format）。
 - **读取状态**：格式错误按状态返回，分配失败仍可抛出异常；对变长数据设置上限，保证被借用的原始缓冲区一直有效。
 - **协议演化**：TLV 可用 `readFieldHeader` 和 `skipFieldPayload` 跳过未知标签。
@@ -195,10 +199,10 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 
 ## 项目状态与贡献
 
-- **当前版本**：v0.8.5
+- **当前版本**：v0.9.0
 - **模块数**：18 个；WebSocket 为 DataTransfer 内置功能，另附 HTTP／JSON／SQLite 等组件
 - **测试覆盖**：功能入口与限制见 [示例功能验证说明](examples/README.md)，平台不可用项不计为通过。
-- **支持平台**：Linux x86 / arm32 / arm64（Windows 部分模块可用）
+- **支持平台**：Linux 与 Windows 的 x86-32 / x86-64 / ARM32 / ARM64 构建路径；Linux 硬件接口、POSIX IPC 和实测范围见[平台矩阵](example/Platforms/README.md)。
 
 ## 构建方式（v3.0 构建系统）
 
@@ -207,7 +211,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.8.5（SONAME 为 liblsx.so.3）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.9.0（SONAME 为 liblsx.so.3）
 ```
 
 ### 验证内置 WebSocket
@@ -254,7 +258,7 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 ## 测试
 
-库根目录 tests/ 内置深度测试套件，覆盖 18 个模块；WebSocket 专项也由 `lsx_tests` 运行。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
+`examples/test_*.cpp` 存放实际测试，`tests/` 保留兼容入口、框架与 CTest 注册，覆盖 18 个模块；WebSocket 专项也由 `lsx_tests` 运行。详细编写与运行规范见 **[tests/README.md](tests/README.md)**。
 
     mkdir -p build && cd build
     cmake .. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both -DENABLE_TESTS=ON
@@ -265,33 +269,41 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 | 测试文件 | 覆盖模块 |
 |----------|----------|
-| [test_thread.cpp](tests/test_thread.cpp) | 线程生命周期/调度/线程池并发关闭 |
-| [test_timer.cpp](tests/test_timer.cpp) | TimerWheel/Stopwatch/Deadline |
-| [test_datatransfer.cpp](tests/test_datatransfer.cpp) | TCP/UDP 回环、广播、多播、串口 |
-| [test_lock.cpp](tests/test_lock.cpp) | 全锁类型/Condition/MultiLockGuard |
-| [test_memory.cpp](tests/test_memory.cpp) | Buffer/Pipe/FIFO/队列/SharedMemory |
-| [test_logger.cpp](tests/test_logger.cpp) | 级别过滤/轮转/并发写入 |
-| [test_eventbus.cpp](tests/test_eventbus.cpp) | 发布订阅/嵌套分发/句柄语义 |
-| [test_serialize.cpp](tests/test_serialize.cpp) | varint/TLV/损坏输入/协议演化 |
-| [test_ipc.cpp](tests/test_ipc.cpp) | UDS 回环/大载荷/超时/断线 |
-| [test_result.cpp](tests/test_result.cpp) | Result 全语义/void 特化/map |
-| [test_bus.cpp](tests/test_bus.cpp) | I2C/SPI 注入 fd 路径 |
-| [test_protocol.cpp](tests/test_protocol.cpp) | 帧头帧尾/粘包半包/转义/校验 |
-| [test_checksum.cpp](tests/test_checksum.cpp) | CRC8/16/32 标准向量 |
-| [test_crypto.cpp](tests/test_crypto.cpp) | AES 标准向量/SHA-256/HMAC/编码 |
-| [test_compress.cpp](tests/test_compress.cpp) | DEFLATE/zlib/gzip/RLE 回环 |
-| [test_config.cpp](tests/test_config.cpp) / [test_configstore.cpp](tests/test_configstore.cpp) | INIReader 与 ConfigStore 绑定/回调 |
-| [test_statemachine.cpp](tests/test_statemachine.cpp) | 泛型 FSM/层次/超时/重入/并发 |
-| [test_interfaces.cpp](tests/test_interfaces.cpp) / [test_gapfill.cpp](tests/test_gapfill.cpp) | 头文件自包含/接口回归/补盲 |
-| [test_review_fixes.cpp](tests/test_review_fixes.cpp) | 已修复问题的回归验证 |
-| [test_channel.cpp](tests/test_channel.cpp) | 容量/超时/关闭排空/多生产者多消费者 |
-| [test_websocket.cpp](tests/test_websocket.cpp) | 回环、消息上限、Origin/路径校验、关闭和超时 |
+| [test_thread.cpp](examples/test_thread.cpp) | 线程生命周期/调度/线程池并发关闭 |
+| [test_embedded.cpp](examples/test_embedded.cpp) | 固定容量字节队列、模型对照、大端和小端 |
+| [test_timer.cpp](examples/test_timer.cpp) | TimerWheel/Stopwatch/Deadline |
+| [test_datatransfer.cpp](examples/test_datatransfer.cpp) | TCP/UDP 回环、广播、多播、串口 |
+| [test_lock.cpp](examples/test_lock.cpp) | 全锁类型/Condition/MultiLockGuard |
+| [test_memory.cpp](examples/test_memory.cpp) | Buffer/Pipe/FIFO/队列/SharedMemory |
+| [test_logger.cpp](examples/test_logger.cpp) | 级别过滤/轮转/并发写入 |
+| [test_eventbus.cpp](examples/test_eventbus.cpp) | 发布订阅/嵌套分发/句柄语义 |
+| [test_serialize.cpp](examples/test_serialize.cpp) | varint/TLV/损坏输入/协议演化 |
+| [test_ipc.cpp](examples/test_ipc.cpp) | UDS 回环/大载荷/超时/断线 |
+| [test_result.cpp](examples/test_result.cpp) | Result 全语义/void 特化/map |
+| [test_bus.cpp](examples/test_bus.cpp) | I2C/SPI 注入 fd 路径 |
+| [test_protocol.cpp](examples/test_protocol.cpp) | 帧头帧尾/粘包半包/转义/校验 |
+| [test_checksum.cpp](examples/test_checksum.cpp) | CRC8/16/32 标准向量 |
+| [test_crypto.cpp](examples/test_crypto.cpp) | AES 标准向量/SHA-256/HMAC/编码 |
+| [test_compress.cpp](examples/test_compress.cpp) | DEFLATE/zlib/gzip/RLE 回环 |
+| [test_config.cpp](examples/test_config.cpp) / [test_configstore.cpp](examples/test_configstore.cpp) | INIReader 与 ConfigStore 绑定/回调 |
+| [test_statemachine.cpp](examples/test_statemachine.cpp) | 泛型 FSM/层次/超时/重入/并发 |
+| [test_interfaces.cpp](examples/test_interfaces.cpp) / [test_gapfill.cpp](examples/test_gapfill.cpp) | 头文件自包含/接口回归/补盲 |
+| [test_review_fixes.cpp](examples/test_review_fixes.cpp) | 已修复问题的回归验证 |
+| [test_channel.cpp](examples/test_channel.cpp) | 容量/超时/关闭排空/多生产者多消费者 |
+| [test_websocket.cpp](examples/test_websocket.cpp) | 回环、消息上限、Origin/路径校验、关闭和超时 |
 
 测试框架为库内自带的极简框架（tests/test_framework.h）：LSX_TEST(suite, name) 注册 + LSX_EXPECT_TRUE/EQ/NEAR 断言，无需外部依赖。测试曾直接暴露并推动修复多个死锁/失效缺陷（见更新日志）。
 
 ## 更新日志
 
-### v0.8.5
+### v0.9.0
+
+- 修复满帧后下一帧头丢失与 Qt 空宏冲突，新增普通分隔帧批量路径；新增无堆分配 `ByteRing` 与 `Endian`。
+- 校验 INI 键名、区分 GPIO 读取失败、明确 Buffer 短操作和超限语义；旧接口保留。详见 [升级清单](RELEASE.md)。
+- 补充 Linux i686、ARM 与 Windows MinGW 工具链，Windows 不再整组关闭可移植的配置、日志和内存测试。可选 SQLite 不进入默认库。
+- [性能复现](benchmarks/README.md) · [测试矩阵](docs/coverage/README.md) · [本轮实测与限制](docs/VALIDATION-0.9.0.md)。
+
+### v0.8.5（历史记录）
 
 - 按 v0.8.4 审查清单处理 58 项，覆盖并发、边界处理、可选 SQLite 服务和 SDK。逐项见[整改对照](docs/REMEDIATION-0.8.5.md)，平台限制见[本版验证](docs/VALIDATION-0.8.5.md)。
 - WebSocket 仍属于 DataTransfer，只链接 liblsx；不添加 Boost、外部依赖或 WebSocket 构建开关。默认普通测试不跑局域网广播和组播。

@@ -2,13 +2,13 @@
 
 ## 概述
 
-tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。覆盖 18 个模块；WebSocket 专项由同一 `lsx_tests` 可执行文件按名称筛选，编译与执行数量以本地目标为准。测试框架不依赖外部测试库；WebSocket 的实现和专项测试也不要求安装第三方库。
+`examples/test_*.cpp` 存放所有模块的实际断言；`tests/` 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 GoogleTest/Catch2，由库内自带的极简测试框架驱动。覆盖 18 个模块；WebSocket 专项由同一 `lsx_tests` 可执行文件按名称筛选，编译与执行数量以本地目标为准。测试框架不依赖外部测试库；WebSocket 的实现和专项测试也不要求安装第三方库。
 
 | 文件 | 职责 |
 |------|------|
 | test_framework.h | 测试框架：注册宏、断言宏、运行入口 |
 | test_main.cpp | main()：运行全部或按源文件筛选用例 |
-| test_*.cpp | 各模块测试用例（按模块/主题分文件） |
+| test_*.cpp | 兼容入口，转入 [examples/ 的实际断言](../examples/TEST_CASES.md)，不要同时编译两份 |
 | CMakeLists.txt | 构建目标 lsx_tests + CTest 注册 + run_tests 自定义目标 |
 | README.md | 本文档 |
 
@@ -23,6 +23,7 @@ tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 
 
 ### 直接运行可执行文件
 
+    ./x86/bin/lsx_tests --list     # 当前目标实际编入的用例，不执行
     ./x86/bin/lsx_tests            # 全部用例
     ./x86/bin/lsx_tests | tail -5  # 只看汇总
 
@@ -32,9 +33,7 @@ tests/ 是 LIBLSX 的**自包含深度测试套件**：零第三方依赖、无 
 
 ### 交叉编译平台说明
 
-    # 测试目标为 x86 主机二进制，交叉编译（arm32/arm64）只构建库本身；
-    # 测试需在本机 x86 构建目录里跑。
-    cmake .. -DCOMPILER_TARGET=x86 -DENABLE_TESTS=ON && make -j && ctest
+交叉编译可构建目标平台的 `lsx_tests` 和示例。只有构建不能证明能执行；配置 `CMAKE_CROSSCOMPILING_EMULATOR` 或复制到目标机运行，详见 [交叉编译与验证](../example/Platforms/README.md)。
 
 启用 `ENABLE_TESTS` 后将注册核心回归与独立的网络／IPC 验证；看 `ctest -N` 了解当前平台的实际清单。`BUILD_EXAMPLES=ON` 也会编译 `lsx_tests`，供示例专项验证使用。
 
@@ -57,16 +56,16 @@ cmake --build build/ws --target lsx_tests -j 2
     ========== 测试汇总: 257 通过, 0 失败, 共 257 ==========
 
 - 每个用例抛异常即判 FAIL（框架捕获 std::exception 与 ... 两种）
-- 进程退出码：全部通过返回 0，有失败返回 1（可直接用于 CI 判定）
+- 进程退出码：至少一项通过且无失败返回 0，有失败返回 1，筛选无匹配返回 2，全部跳过返回 77。混合跳过时必须另读汇总
 - 汇总行给出通过/失败/总数
 
 ## 编写新用例
 
 ### 最小示例
 
-新建 tests/test_mymodule.cpp：
+新建 examples/test_mymodule.cpp，另在 tests/ 放同名转发文件，修改后运行 `python3 scripts/test-index.py` 更新索引：
 
-    #include "test_framework.h"
+    #include "../tests/test_framework.h"
     #include "MyModule/MyHeader.h"
 
     LSX_TEST(MyModule, BasicBehavior) {
@@ -122,7 +121,7 @@ cmake --build build/ws --target lsx_tests -j 2
 
 ### 加一个新模块的测试
 
-1. 新建 tests/test_&lt;module&gt;.cpp，include test_framework.h + 模块头
+1. 新建 examples/test_&lt;module&gt;.cpp，include ../tests/test_framework.h + 模块头；tests/ 里只放同名兼容入口并刷新用例索引
 2. 写 LSX_TEST(...) 用例（参考上面的最小示例）
 3. cmake .. -DENABLE_TESTS=ON && make -j && ctest（可用 ctest -N 确认注册结果）
 

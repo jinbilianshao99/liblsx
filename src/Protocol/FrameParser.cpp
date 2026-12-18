@@ -33,6 +33,15 @@ void FrameParser::feed(std::uint8_t b)
     }
     // 外层成帧回调持有原缓冲时，只有重入者才需要新的缓冲。
     if (buf_.empty()) buf_.resize(max_frame_);
+    // A complete frame at exactly the limit has already been dispatched.
+    // Reject an unterminated one before consuming this byte, even when
+    // the first header byte also happens to be the escape marker.
+    if (buf_len_ >= max_frame_)
+    {
+        ++rejected_;
+        reset();
+        if (header_.empty()) return; // no sync marker: retain legacy discard policy
+    }
     if (state_ == State::SeekHeader && !header_.empty())
     {
         while (matched_ && b != header_[matched_]) matched_ = header_prefix_[matched_ - 1];
@@ -58,13 +67,6 @@ void FrameParser::feed(std::uint8_t b)
         return;   // 转义字节本身不入帧
     }
 
-    if (buf_len_ >= max_frame_)
-    {
-        // 超长保护：丢弃当前帧重新找头，避免缓冲区溢出
-        ++rejected_;
-        reset();
-        return;
-    }
     buf_[buf_len_++] = b;
     if (escaped)
     {
@@ -78,7 +80,7 @@ void FrameParser::feed(std::uint8_t b)
         const auto available = max_frame_ - header_.size();
         if (len_offset_ > available || len_bytes_ > available - len_offset_)
         {
-            emit(false);
+            finishFrame(false);
             return;
         }
         const auto prefix_size = header_.size() + len_offset_ + len_bytes_;
@@ -87,13 +89,13 @@ void FrameParser::feed(std::uint8_t b)
             const auto length = declaredLength();
             if (length > max_frame_ - prefix_size)
             {
-                emit(false);
+                finishFrame(false);
                 return;
             }
             expected_total_ = prefix_size + length;
         }
         if (expected_total_ != 0 && buf_len_ >= expected_total_)
-            emit(true);
+            finishFrame(true);
         return;
     }
 
@@ -102,7 +104,46 @@ void FrameParser::feed(std::uint8_t b)
         ender_.size() <= buf_len_ - std::max(header_.size(), ender_begin_) &&
         (ender_.size() == 1 || matchesEnder()))
     {
-        emit(true);
+        finishFrame(true);
+    }
+}
+
+void FrameParser::feed(const std::uint8_t* data, std::size_t len)
+{
+    if (!data) return;
+    while (len != 0)
+    {
+        // For plain one- or two-byte delimiters only, bytes preceding the
+        // first delimiter prefix cannot end the frame. Keep boundary bytes,
+        // escapes and callbacks in the single-byte state machine.
+        if (len < 8 || use_length_ || use_escape_ || ender_.empty() || ender_.size() > 2)
+        {
+            for (std::size_t i = 0; i < len; ++i) feed(data[i]);
+            return;
+        }
+        if (state_ == State::InFrame && buf_len_ < max_frame_ && !buf_.empty())
+        {
+            const bool split = ender_.size() == 2 &&
+                buf_len_ > std::max(header_.size(), ender_begin_) &&
+                buf_[buf_len_ - 1] == ender_.front();
+            if (!split)
+            {
+                const auto limit = std::min(len, max_frame_ - buf_len_);
+                const auto* next = static_cast<const std::uint8_t*>(
+                    std::memchr(data, ender_.front(), limit));
+                const auto count = next ? static_cast<std::size_t>(next - data) : limit;
+                if (count != 0)
+                {
+                    std::memcpy(buf_.data() + buf_len_, data, count);
+                    buf_len_ += count;
+                    data += count;
+                    len -= count;
+                    if (!len) return;
+                }
+            }
+        }
+        feed(*data++);
+        --len;
     }
 }
 
@@ -130,7 +171,7 @@ bool FrameParser::runCheck() const
     return check_cb_(content, content_len);
 }
 
-void FrameParser::emit(bool valid)
+void FrameParser::finishFrame(bool valid)
 {
     if (valid && check_cb_)
     {

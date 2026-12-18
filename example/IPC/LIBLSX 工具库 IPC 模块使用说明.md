@@ -1,6 +1,22 @@
 # LIBLSX 工具库 IPC 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
+
+**要做的事：同一台 POSIX 设备上的进程间收发。** 先让监听端绑定短路径，再连接客户端；指定超时，使用循环补齐应用协议长度，最后断开客户端和监听端。
+
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_ipc lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_ipc$')
+```
+
+- **成功时：**支持 Unix 域套接字时提示“双向回环、超时和路径清理验证通过”；环境策略禁止时可返回 77。
+- **常见问题：**路径过长、残留文件或套接字策略都会导致绑定失败。仅清理自己创建的路径；Windows 构建不含此入口。
+- **跟着源码读：**[可执行演示](../../examples/example_ipc.cpp) · [模块断言](../../examples/test_ipc.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_ipc.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+
+### Linux 专项验证（另一套构建目录）
 
 在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。示例退出码 77 和 CTest 的 Skipped 表示环境不支持，不能记为通过。按文件运行时部分用例跳过仍可能返回 0，应查看汇总或逐项使用 CTest。
 

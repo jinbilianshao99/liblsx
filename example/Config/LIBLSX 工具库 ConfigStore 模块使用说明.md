@@ -1,17 +1,21 @@
 # LIBLSX 工具库 ConfigStore 模块使用说明（通用读写配置）
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：从 INI 读取设备参数并响应变更。** 创建 ConfigStore，先 load 或 loadFromString，检查结果后用带默认值的 getter；需要同步外部变量时再 bind，退出前解除绑定和回调。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_config lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_config$')
-./build/examples/x86/bin/lsx_tests test_config.cpp test_configstore.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_config lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_config$')
 ```
 
-[可运行源码](../../examples/example_config.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**能看到变更回调与重新序列化的 INI；模拟 GPIO 文件验证高、低电平，不操作真实硬件。
+- **常见问题：**节与键名先经 validName 校验；键中不能含等号，等号可放在值里。GPIO 请检查 tryReadGPIOState 的返回值，不把读取失败当低电平。
+- **跟着源码读：**[可执行演示](../../examples/example_config.cpp) · [模块断言](../../examples/test_config.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_config.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+另见 [ConfigStore 测试](../../examples/test_configstore.cpp)、[可选 SQLite / HTTP / JSON / ConfigServer 指南](../Optional/README.md)。
 
 ### 先使用默认值，再绑定运行时变量
 
@@ -156,3 +160,24 @@ std::shared_mutex 保护：多个读可并发，写独占。同一仓库中的�
 2. **忘记检查 load 的 Result**：Err 时记录错误并保留原值；如果此前已成功加载配置，绑定变量保留的是上次的值，不一定是初始默认值。
 3. **注释里的分号在值里**：name = a;b 不会被截断（无前置空白），符合预期；若要截断请写 a ;comment。
 4. **与 INIReader 混用**：两者解析结果不共享；选一个用，或用 Get() 别名过渡。
+
+## 名称校验与 GPIO 失败处理（0.9.0）
+
+原文件中的 `a=b=42` 表示键 `a`，值 `b=42`，不能表示键 `a=b`。`ConfigStore::validName(section,key)` 会拒绝空名、首尾空白、嵌入的 NUL、换行或回车；键不能包含 `=` 或以 `#`、`;`、`[` 开头。`set` 和非空指针的 `bind` 在操作前抛 `std::invalid_argument`，不会写值、改绑定或发通知；读取外来配置先检查 `load` / `loadFromString` 的结果。
+
+```cpp
+#include "Config/GpioConfig/GPIOReader.h"
+#include <iostream>
+
+void reportPin(const std::string& directory) {
+    LSX_LIB::Config::GPIOReader pin(directory); // 目录内应含 value
+    bool high = false;
+    if (!pin.tryReadGPIOState(high)) {
+        std::cerr << "GPIO read failed\n";
+        return;
+    }
+    std::cout << (high ? "HIGH" : "LOW") << '\n';
+}
+```
+
+`hanError()`（旧接口的原拼写）只表示初始化结果，并不能发现后续文件丢失。旧 `readGPIOState()` 在低电平和失败时都返回 false；需要区分两者就用新接口。只接受一个 `0` 或 `1` 及两侧空白，失败时输出变量不变。模拟测试见 [test_config.cpp](../../examples/test_config.cpp)。

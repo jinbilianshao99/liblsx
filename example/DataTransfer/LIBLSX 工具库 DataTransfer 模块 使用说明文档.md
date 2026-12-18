@@ -1,6 +1,23 @@
 # LIBLSX 工具库 DataTransfer 模块 使用说明文档
 
-## 第一次运行
+## 先跑一个可验证的例子
+
+**要做的事：在两个通信端之间传送字节。** 先创建服务端并读取实际分配的端口，再用 127.0.0.1 创建客户端；设置有限超时，按实际读写长度累积数据，最后关闭。
+
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_datatransfer lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_datatransfer$')
+```
+
+- **成功时：**回环 TCP/UDP 成功。Linux 还用伪终端验证串口双向收发；Windows 明示不运行这个伪终端步骤。
+- **常见问题：**TCP 一次读取不保证一整帧。超时和对端关闭要分别处理；分段协议交给 FrameParser。Windows 从串口设备管理器核对 COM 号与波特率。
+- **跟着源码读：**[可执行演示](../../examples/example_datatransfer.cpp) · [模块断言](../../examples/test_datatransfer.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_datatransfer.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+另见 [WebSocket 说明](../../docs/WebSocket.md)、[回显示例](../../examples/example_websocket.cpp) 和 [完整测试](../../examples/test_websocket.cpp)。
+
+### Linux 专项验证（另一套构建目录）
 
 在 liblsx 根目录运行以下命令（Linux 单配置构建）。首次只检查本机回环、配置校验和伪终端，不会向局域网发广播或多播，也不需要物理串口。
 
@@ -414,7 +431,7 @@ int main() {
 - 同一个对象不要同时调用收、发、关或析构；不同会话可分配到不同线程。接收期间会自动处理 Ping/Pong；没有后台收包线程。正常退出用 `close()`，析构只释放资源。
 - 原生模块仅支持明文 `ws://`，不提供原生 `wss://`、自动重连、压缩或子协议协商。HTTPS 页面需要加密 WebSocket 时，可通过配置好的 TLS 反向代理对外提供 `wss://`，并在代理或业务侧实现鉴权。
 
-[专项测试](../../tests/test_websocket.cpp) · [功能与验证条件](../../docs/coverage/transport.md)
+[专项测试](../../examples/test_websocket.cpp) · [功能与验证条件](../../docs/coverage/transport.md)
 
 ---
 

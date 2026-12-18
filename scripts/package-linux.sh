@@ -78,7 +78,7 @@ cmake --install "$build" --config Release --prefix "$pkg"
 cmake --install "$build" --config Release --prefix "$pkg" --component Examples
 (cd "$root" && cp --parents -- "${payload[@]}" "$pkg")
 cp -- "$root/Include/Http/httplib用法.md" "$pkg/include/lsx/Http/"
-find "$pkg/docs" -type f -name '*.md' -exec sed -i 's|\.\./Include/|../include/lsx/|g' {} +
+find "$pkg/docs" "$pkg/example" -type f -name '*.md' -exec sed -i 's|\.\./Include/|../include/lsx/|g' {} +
 test -s "$pkg/lib/liblsx.a"
 test -s "$pkg/lib/liblsx.so.$version"
 test -e "$pkg/lib/liblsx.so.$abi"

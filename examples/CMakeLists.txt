@@ -2,10 +2,10 @@
 # exactly once. Do not alias a module's tests as a second passing example.
 file(GLOB sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/example_*.cpp")
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(FILTER sources EXCLUDE REGEX "/example_(bus|datatransfer)[.]cpp$")
+    list(FILTER sources EXCLUDE REGEX "/example_bus[.]cpp$")
 endif()
 if(WIN32)
-    list(FILTER sources EXCLUDE REGEX "/example_(ipc|memory|logger|config)[.]cpp$")
+    list(FILTER sources EXCLUDE REGEX "/example_ipc[.]cpp$")
 endif()
 set(example_targets "")
 foreach(src IN LISTS sources)

@@ -1,17 +1,20 @@
 # LIBLSX 工具库 Thread 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：把耗时工作移出主线程。** 先让线程进入运行态，用停止请求结束工作并等待退出；短任务交给线程池，读取 future 取得结果。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_thread lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_thread$')
-./build/examples/x86/bin/lsx_tests test_thread.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_thread lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_thread$')
 ```
 
-[可运行源码](../../examples/example_thread.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**能看到线程启动、定时任务和线程池输出，最后排空通信队列；不同线程的打印顺序不固定。
+- **常见问题：**不要在工作线程里等待它自己退出。任务阻塞在外部 I/O 时，先安排可取消或有限等待的 I/O，再停止线程池。
+- **跟着源码读：**[可执行演示](../../examples/example_thread.cpp) · [模块断言](../../examples/test_thread.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_thread.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 先选要用的类
 

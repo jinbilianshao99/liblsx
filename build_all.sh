@@ -21,6 +21,7 @@
 # 环境变量（覆盖 toolchain 前缀，见 toolchains/*.cmake）：
 #   ARM32_TOOLCHAIN_PREFIX=/path/to/arm-linux-gnueabihf
 #   ARM64_TOOLCHAIN_PREFIX=/path/to/aarch64-linux-gnu
+#   I686_TOOLCHAIN_PREFIX=/path/to/i686-linux-gnu  # -p i686，默认平台列表不变
 # =====================================================================
 
 set -euo pipefail
@@ -87,6 +88,7 @@ toolchain_for() {
     case "$1" in
         x86)   echo "" ;;                                  # 本机编译，无需 toolchain
         arm32) echo "$ROOT/toolchains/arm32.cmake" ;;
+        i686)  echo "$ROOT/toolchains/i686.cmake" ;;
         arm64) echo "$ROOT/toolchains/arm64.cmake" ;;
         *)     return 1 ;;
     esac
@@ -94,18 +96,23 @@ toolchain_for() {
 
 # ---- 检查交叉编译器是否存在（不存在则跳过该平台）----
 compiler_missing() {
+    local pfx=""
     case "$1" in
-        x86)   command -v g++ >/dev/null 2>&1 && return 1 || return 0 ;;
-        arm32) local pfx="${ARM32_TOOLCHAIN_PREFIX:-/opt/gcc-linaro-7.5.0-2019.12-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf}";
-               [ -x "$pfx-g++" ] && return 1 || return 0 ;;
-        arm64) local pfx="${ARM64_TOOLCHAIN_PREFIX:-/bin/aarch64-linux-gnu}";
-               command -v "$pfx-g++" >/dev/null 2>&1 && return 1 || return 0 ;;
+        x86) command -v gcc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1 && return 1 || return 0 ;;
+        arm32)
+            local linaro="/opt/gcc-linaro-7.5.0-2019.12-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf"
+            pfx="${ARM32_TOOLCHAIN_PREFIX:-arm-linux-gnueabihf}"
+            if [[ -z "${ARM32_TOOLCHAIN_PREFIX:-}" && -x "$linaro-g++" ]]; then pfx="$linaro"; fi ;;
+        arm64) pfx="${ARM64_TOOLCHAIN_PREFIX:-aarch64-linux-gnu}" ;;
+        i686)  pfx="${I686_TOOLCHAIN_PREFIX:-i686-linux-gnu}" ;;
+        *) return 0 ;;
     esac
+    command -v "$pfx-gcc" >/dev/null 2>&1 && command -v "$pfx-g++" >/dev/null 2>&1 && return 1 || return 0
 }
 
 # 先校验完整列表，再探测工具链；避免拼写错误被当成可选目标跳过。
 if [[ -z "$PLATFORMS" || "$PLATFORMS" == *, || "$PLATFORMS" == *$'\n'* ]]; then
-    error "平台列表无效，请用逗号分隔 x86、arm32、arm64"
+    error "平台列表无效，请用逗号分隔 x86、i686、arm32、arm64"
     exit 1
 fi
 IFS=, read -ra PLAT_LIST <<< "$PLATFORMS"
@@ -113,7 +120,7 @@ for i in "${!PLAT_LIST[@]}"; do
     plat="${PLAT_LIST[i]}"
     plat="${plat#"${plat%%[![:space:]]*}"}"
     plat="${plat%"${plat##*[![:space:]]}"}"
-    toolchain_for "$plat" >/dev/null || { error "未知平台: $plat（仅支持 x86、arm32、arm64）"; exit 1; }
+    toolchain_for "$plat" >/dev/null || { error "未知平台: $plat（仅支持 x86、i686、arm32、arm64）"; exit 1; }
     PLAT_LIST[i]="$plat"
 done
 if [ "$STRICT" = 1 ]; then
@@ -153,7 +160,10 @@ build_one() {
     if [ "$plat" = "arm64" ] && [ -n "${ARM64_TOOLCHAIN_PREFIX:-}" ]; then
         cmake_args+=("-DARM64_TOOLCHAIN_PREFIX=$ARM64_TOOLCHAIN_PREFIX");
     fi
-    # tests / examples 开关（仅 x86 有意义：交叉编译产物无法在本机运行）
+    if [ "$plat" = "i686" ] && [ -n "${I686_TOOLCHAIN_PREFIX:-}" ]; then
+        cmake_args+=("-DI686_TOOLCHAIN_PREFIX=$I686_TOOLCHAIN_PREFIX")
+    fi
+    # 本脚本只在本机目标上运行；交叉验证可直接设置 CMAKE_CROSSCOMPILING_EMULATOR。
     if [ "$plat" = "x86" ]; then
         [ "$RUN_TESTS" = "1" ] && cmake_args+=("-DENABLE_TESTS=ON");
         [ "$BUILD_EXAMPLES" = "1" ] && cmake_args+=("-DBUILD_EXAMPLES=ON");

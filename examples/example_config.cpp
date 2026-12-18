@@ -31,21 +31,16 @@ namespace cf = LSX_LIB::Config;
 // 仅在临时目录做文件级验证，不接触真实 GPIO、方向或电气状态。
 static void checkSimulatedGpio()
 {
-    char dir[] = "/tmp/liblsx-gpio-XXXXXX";
-    example::check(::mkdtemp(dir) != nullptr, "创建模拟 GPIO 目录");
-    struct Cleanup {
-        const char* dir;
-        std::string value;
-        ~Cleanup() { std::remove(value.c_str()); ::rmdir(dir); }
-    } cleanup{dir, std::string(dir) + "/value"};
+    example::SimulatedGpio cleanup;
     {
         std::ofstream value(cleanup.value);
         value << '1';
         example::check(value.good(), "创建模拟 GPIO 状态文件");
     }
-    cf::GPIOReader gpio(dir);
+    cf::GPIOReader gpio(cleanup.path);
     example::check(!gpio.hanError() && gpio.readGPIOState(), "读取初始高电平");
-    example::check(gpio.WriteGPIOState(false) && !gpio.readGPIOState(), "写入模拟低电平");
+    bool high = true;
+    example::check(gpio.WriteGPIOState(false) && gpio.tryReadGPIOState(high) && !high, "写入模拟低电平");
     std::ifstream stored(cleanup.value);
     char bit = '?';
     stored >> bit;

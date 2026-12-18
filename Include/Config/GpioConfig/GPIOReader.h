@@ -23,13 +23,12 @@
  * #include "GPIOReader.h"
  *
  * int main() {
- *     GPIOReader gpioReader("/sys/class/gpio/gpio27");
- *     if (!gpioReader.hanError()) {
- *         bool gpioState = gpioReader.readGPIOState();
+ *     LSX_LIB::Config::GPIOReader gpioReader("/sys/class/gpio/gpio27");
+ *     bool gpioState = false;
+ *     if (gpioReader.tryReadGPIOState(gpioState)) {
  *         std::cout << "GPIO State: " << (gpioState ? "High" : "Low") << std::endl;
- *         gpioReader.WriteGPIOState(!gpioState);
  *     } else {
- *         std::cerr << "Failed to initialize GPIOReader." << std::endl;
+ *         std::cerr << "Failed to read GPIO." << std::endl;
  *     }
  *     return 0;
  * }
@@ -70,19 +69,22 @@ namespace LSX_LIB::Config {
          * 注意 : 如果初始化失败，直接返回 false。
          *********************/
         bool readGPIOState() {
-            if (hasError_) {
-                return false;
-            }
-            std::ifstream valueFile(valueFilePath_);
-            if (valueFile.is_open()) {
-                std::string value;
-                valueFile >> value;
-                valueFile.close();
-                return (value == "1");
-            } else {
-                std::cerr << "Failed to open GPIO value file" << std::endl;
-                return false;
-            }
+            bool state = false;
+            return tryReadGPIOState(state) && state;
+        }
+
+        /// 读取成功返回 true 并写入高/低电平。失败时输出值不变；
+        /// hanError() 仍只表示初始化结果，设备热拔出后也须检查本次返回值。
+        bool tryReadGPIOState(bool& state) const {
+            if (hasError_) return false;
+            std::ifstream file(valueFilePath_);
+            char value;
+            if (!(file >> value) || (value != '0' && value != '1')) return false;
+            // sysfs 通常追加换行。只允许空白后缀，拒绝 "10"、"1 0" 和截断 I/O。
+            file >> std::ws;
+            if (!file.eof() || file.bad()) return false;
+            state = value == '1';
+            return true;
         }
 
         /*********************

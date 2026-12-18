@@ -1,17 +1,20 @@
 # LIBLSX 工具库 LockManager 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：让多个线程安全修改同一份数据。** 在最小作用域内创建锁守卫，离开作用域自动解锁。读多写少可用共享锁，等待条件时总是复查谓词。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_lock lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_lock$')
-./build/examples/x86/bin/lsx_tests test_lock.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_lock lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_lock$')
 ```
 
-[可运行源码](../../examples/example_lock.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**计数结果为 2000，多锁转账保持总数，消费者取得通知携带的值。
+- **常见问题：**不要持锁执行不可控的回调。多把锁统一加锁顺序，条件变量需要谓词，不能把单次唤醒当成条件必然成立。
+- **跟着源码读：**[可执行演示](../../examples/example_lock.cpp) · [模块断言](../../examples/test_lock.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_lock.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 用哪种锁
 

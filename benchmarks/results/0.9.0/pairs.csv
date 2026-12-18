@@ -1,0 +1,8 @@
+profile,base_ns_per_byte,next_ns_per_byte,diff_percent,min_pair_pct,max_pair_pct
+crlf32_frame,4.4379,1.8807,-57.62,-65.84,-47.83
+crlf32_bulk,4.5887,1.6691,-63.62,-67.41,-58.65
+crlf1024_bulk,3.8404,0.2618,-93.18,-93.53,-92.39
+lf64_bulk,4.3833,0.7554,-82.77,-85.27,-77.67
+escaped_bulk,4.8664,4.6526,-4.39,-30.51,4.32
+frequent_lf_bulk,9.6326,0.8871,-90.79,-91.8,-89.92
+length16_bulk,5.9741,5.3997,-9.61,-13.35,9.64

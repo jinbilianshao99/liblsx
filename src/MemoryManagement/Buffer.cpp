@@ -33,6 +33,7 @@ Buffer::Buffer(size_t size) {
 bool Buffer::Resize(size_t new_size) {
     try {
         LSX_LIB::LockManager::LockGuard<std::mutex> lock(mutex_);
+        if (new_size > data_vector_.max_size()) return false;
         data_vector_.resize(new_size);
         // std::cout << "Buffer: Resized buffer to " << new_size << std::endl; // Use logging
         return true;
@@ -90,7 +91,7 @@ size_t Buffer::WriteAt(size_t offset, const uint8_t* data, size_t size) {
      size_t bytes_to_write = std::min(size, data_vector_.size() - offset);
      if (bytes_to_write > 0) {
          uint8_t* dest = data_vector_.data() + offset;
-         std::memcpy(dest, data, bytes_to_write);
+         std::memmove(dest, data, bytes_to_write);
         // std::cout << "Buffer: Wrote " << bytes_to_write << " bytes at offset " << offset << "." << std::endl; // Use logging
      }
      return bytes_to_write;
@@ -115,7 +116,7 @@ size_t Buffer::ReadAt(size_t offset, uint8_t* buffer, size_t size) const {
     size_t bytes_to_read = std::min(size, data_vector_.size() - offset);
      if (bytes_to_read > 0) {
         const uint8_t* src = data_vector_.data() + offset;
-        std::memcpy(buffer, src, bytes_to_read);
+        std::memmove(buffer, src, bytes_to_read);
         // std::cout << "Buffer: Read " << bytes_to_read << " bytes from offset " << offset << "." << std::endl; // Use logging
      }
     return bytes_to_read;

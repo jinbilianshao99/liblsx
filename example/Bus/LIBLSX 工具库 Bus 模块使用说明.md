@@ -1,6 +1,22 @@
 # LIBLSX 工具库 Bus 模块使用说明（嵌入式 Linux）
 
-## 第一次运行
+## 先跑一个可验证的例子
+
+**要做的事：在 Linux 板上访问 I²C/SPI。** 先运行注入文件描述符的模拟例子，再核对设备节点、地址、SPI 模式与速率；读写都要检查返回状态和实际字节数。
+
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_bus lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_bus$')
+```
+
+- **成功时：**看到“I2C 寄存器、数据块和 SPI 传输验证通过”。这里只验证软件行为，不改变真实设备。
+- **常见问题：**Windows 不构建此模块。上板前核对 7 位地址、字节序和权限；close() 不负责强制取消进行中的阻塞事务。
+- **跟着源码读：**[可执行演示](../../examples/example_bus.cpp) · [模块断言](../../examples/test_bus.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_bus.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+
+### Linux 专项验证（另一套构建目录）
 
 在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
 

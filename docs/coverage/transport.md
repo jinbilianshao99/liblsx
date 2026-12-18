@@ -19,7 +19,7 @@ cmake --build build/transport --parallel 2 --target lsx_tests example_datatransf
 
 ## 常规传输
 
-测试源：[test_datatransfer.cpp](../../tests/test_datatransfer.cpp)。表中为测试套件的用例名，作为 CTest 项运行时在前面加 `lsx_`。
+测试源：[test_datatransfer.cpp](../../examples/test_datatransfer.cpp)。表中为测试套件的用例名，作为 CTest 项运行时在前面加 `lsx_`。
 
 | 功能 | 示例入口 | 自动断言与边界 |
 |---|---|---|
@@ -44,7 +44,7 @@ cmake --build build/transport --parallel 2 --target lsx_tests example_datatransf
 
 ## WebSocket
 
-测试源：[test_websocket.cpp](../../tests/test_websocket.cpp)。CTest 项 `lsx_websocket_tests` 调用 `lsx_tests test_websocket.cpp` 运行以下 `WebSocket.*` 用例；旧头文件与命名空间别名用编译期断言校验。
+测试源：[test_websocket.cpp](../../examples/test_websocket.cpp)。CTest 项 `lsx_websocket_tests` 调用 `lsx_tests test_websocket.cpp` 运行以下 `WebSocket.*` 用例；旧头文件与命名空间别名用编译期断言校验。
 
 | 功能 | 示例中的操作 | 自动断言 |
 |---|---|---|

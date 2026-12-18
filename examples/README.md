@@ -1,5 +1,9 @@
 # LIBLSX 模块示例与验证
 
+[逐模块中文指南](../example/README.md) · [按用例名查断言](TEST_CASES.md) · [跨平台命令](../example/Platforms/README.md)
+
+`example_*.cpp` 是演示，`test_*.cpp` 为每个模块的实际测试，`optional/` 放可选数据库和配置服务的独立回归。`tests/` 仅保留测试框架、注册与旧编译入口。使用 `lsx_tests --list` 可以按目标检查实际编入的用例。源码中条件编译分支的总数不能视为某一目标的运行数量。
+
 18 个模块均有 C++17 功能示例；DataTransfer 的内置 WebSocket 另有独立回显示例。示例按使用顺序展示 API，并检查实际结果。验证失败会打印步骤和原因，并返回非零值，Release 构建也会执行这些检查。
 
 ## 只想先跑通一个程序
@@ -8,7 +12,7 @@
 
 ## 从零开始
 
-在 liblsx 仓库根目录运行以下命令。需要 Linux、C++17 编译器、CMake 和一个构建工具（如 Make 或 Ninja）。本版要求 CMake 3.15 或更新版本。
+在 liblsx 仓库根目录运行以下命令。以下命令以 Linux 为例，需要 C++17 编译器、CMake 和一个构建工具（如 Make 或 Ninja）。本版要求 CMake 3.15 或更新版本。
 
 ```bash
 cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
@@ -53,6 +57,7 @@ cmake --build build/examples --target example_timer lsx_tests
 | ConfigStore | [example_config.cpp](example_config.cpp) | INI 文件和字符串、类型与默认值、查询、绑定、回调、删除、清空、并发读写、INIReader 兼容 |
 | StateMachine | [example_statemachine.cpp](example_statemachine.cpp) | 状态表、动作、守卫、层次、通配、超时、观察、历史、DOT、重入与 TimerWheel 适配 |
 | Channel | [example_channel.cpp](example_channel.cpp) | 有界 FIFO、立即尝试、截止时间、关闭唤醒与排空、多生产者和消费者、独占消息和构造异常 |
+| Memory / Serialize | [example_embedded.cpp](example_embedded.cpp) | 无堆分配半包接收、网络序长度和小端样本；[边界测试](test_embedded.cpp) |
 | DataTransfer / WebSocket | [example_websocket.cpp](example_websocket.cpp) | UTF-8 回显、客户端与监听端、关闭握手 |
 
 更多模块用法和接口说明见 [模块使用手册](../docs/MODULES.md)；测试与示例的对应关系、硬件条件和未验收项见 [功能覆盖清单](../docs/coverage/README.md)。

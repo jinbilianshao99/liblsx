@@ -131,7 +131,20 @@ public:
             static_assert(sizeof(T) == 0, "ConfigStore::get<T> unsupported type");
     }
 
-    /// 设置值（触发绑定变量同步与变更回调）
+    /// 名称须能无损写入 INI：非空，无首尾空白、NUL、CR、LF；
+    /// 键还不能含 '=' 或以 ';'、'#'、'[' 开头。值不受此限制。
+    static bool validName(const std::string& section, const std::string& key) noexcept
+    {
+        const auto valid = [](const std::string& name) {
+            return !name.empty() && !std::isspace(static_cast<unsigned char>(name.front())) &&
+                   !std::isspace(static_cast<unsigned char>(name.back())) &&
+                   name.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+        };
+        return valid(section) && valid(key) && key.front() != ';' && key.front() != '#' &&
+               key.front() != '[' && key.find('=') == std::string::npos;
+    }
+
+    /// 设置值（触发绑定变量同步与变更回调）。无效名称在修改前抛出 std::invalid_argument。
     void set(const std::string& section, const std::string& key,
              const std::string& value);
     void set(const std::string& section, const std::string& key, std::int64_t value);
@@ -169,6 +182,7 @@ public:
      * @brief 把配置项绑定到全局/外部变量
      * @details load 或 set 该键时，自动把新值写入 *ptr；
      *          绑定即刻也会把当前值（或默认值）灌入变量，保证初值一致。
+     * @throws std::invalid_argument 非空指针且节名或键名无效，绑定及外部值均不改变。
      * @note 变量生命周期必须长于 ConfigStore；解绑前不要销毁变量。
      */
     template <typename T>
@@ -179,6 +193,7 @@ public:
                       std::is_floating_point_v<T>,
                       "ConfigStore::bind<T> unsupported type");
         if (!ptr) return;
+        if (!validName(section, key)) throw std::invalid_argument("Invalid INI section or key");
         std::unique_lock<std::shared_mutex> lk(mtx_);
         // 若配置项尚不存在，先写入默认值，保证绑定后变量有确定初值
         const auto k = makeKey(section, key);

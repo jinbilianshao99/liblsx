@@ -1,17 +1,20 @@
 # LIBLSX 工具库 Checksum 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：按协议检查数据在传输中是否改变。** 先选定 CRC 类型及初始化参数，用固定向量对照；大数据按序分段更新，再将结果按线协议规定的字节序写出。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_checksum lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_checksum$')
-./build/examples/x86/bin/lsx_tests test_checksum.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_checksum lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_checksum$')
 ```
 
-[可运行源码](../../examples/example_checksum.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**看到标准 CRC 对照与 Modbus 低字节在前的打印，分段值应与一次性计算相同。
+- **常见问题：**两端结果不同时先比对原始字节、初始值、反射规则、异或值及发送顺序。校验和只能检测错误，不提供身份认证。
+- **跟着源码读：**[可执行演示](../../examples/example_checksum.cpp) · [模块断言](../../examples/test_checksum.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_checksum.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 先核对协议给出的多项式和线上字节序
 

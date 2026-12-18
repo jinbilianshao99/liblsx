@@ -1,4 +1,4 @@
-# LIBLSX v0.8.5 功能模块使用手册 / Module guide
+# LIBLSX v0.9.0 功能模块使用手册 / Module guide
 
 ## 先分清你要做哪件事
 
@@ -9,7 +9,9 @@
 | 使用已安装的 SDK | 用 `find_package(lsx CONFIG REQUIRED)` 和 `lsx::static` 或 `lsx::shared`；找不到时把 **安装前缀**（不是 include 目录）交给 `CMAKE_PREFIX_PATH`。 |
 | 验证某个模块是否符合需求 | 先跑对应示例，再看[功能覆盖清单](coverage/README.md)里的专项断言与设备限制。 |
 
-源码按原有模块目录组织：`Include/<模块>/` 是调用入口，`src/<模块>/` 放需要编译的实现，`example/<模块>/` 是原有详细文档，`examples/` 放可运行程序，`tests/` 放自动断言。已有代码路径不因入门示例而改变。
+源码按原有模块目录组织：`Include/<模块>/` 是调用入口，`src/<模块>/` 放需要编译的实现，`example/<模块>/` 是原有详细文档，`examples/` 放可运行程序和全部自动断言，`tests/` 保留框架与旧入口。已有代码路径不因入门示例而改变。
+
+[18 模块入门](../example/README.md) · [固定内存与字节序](../example/Embedded/README.md) · [可选组件](../example/Optional/README.md) · [平台选择](../example/Platforms/README.md)
 
 ## 从集成到运行
 
@@ -68,7 +70,7 @@ cmake --build build/guide --target example_timer lsx_tests -j 2
 | JSON | [json.hpp](../Include/Http/json.hpp)：使用 `nlohmann::json` 构建、解析、`dump()`；对外来数据处理解析和类型错误。 |
 | SQLite | [SQLiteDB.h](../Include/SQL/SQLite3/SQLiteDB.h)：构造后调用 createTable、insert、query 等，跨多步需要显式事务。使用时需要目标平台的 sqlite3 头文件及库；预编译随附文件不随 liblsx 的 CMake 安装复制。SQL 条件、排序与列定义只应来自受控输入。 |
 | ConfigServer | [ConfigServer.h](../Include/Config/ConfigServer/ConfigServer.h)：依赖 HTTP、JSON 和 SQLite，按构造、initialize、run 的顺序运行；run 会阻塞。不要将未加鉴权的配置接口暴露给公网。 |
-| GPIOReader | [GPIOReader.h](../Include/Config/GpioConfig/GPIOReader.h)：需要目标 Linux 提供对应 sysfs GPIO 路径和权限。读状态时结合 `hanError()` 判断失败，写入前核对线路和方向；示例包不验证真实 GPIO。 |
+| GPIOReader | [GPIOReader.h](../Include/Config/GpioConfig/GPIOReader.h)：需要目标 Linux 提供对应 sysfs GPIO 路径和权限。`hanError()` 只表示初始化；每次读取检查 `tryReadGPIOState(high)` 的返回值，写入前核对线路和方向；示例包不验证真实 GPIO。 |
 
 ## English quick reference
 

@@ -21,7 +21,7 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 ## Checksum
 
-[example_checksum.cpp](../../examples/example_checksum.cpp) · [test_checksum.cpp](../../tests/test_checksum.cpp)
+[example_checksum.cpp](../../examples/example_checksum.cpp) · [test_checksum.cpp](../../examples/test_checksum.cpp)
 
 | 功能及预期 | Checksum 用例 |
 |---|---|
@@ -31,7 +31,7 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 ## Compress
 
-[example_compress.cpp](../../examples/example_compress.cpp) · [test_compress.cpp](../../tests/test_compress.cpp)
+[example_compress.cpp](../../examples/example_compress.cpp) · [test_compress.cpp](../../examples/test_compress.cpp)
 
 | 功能及预期 | Compress 用例 |
 |---|---|
@@ -43,7 +43,7 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 ## ConfigStore、INIReader 和 GPIOReader
 
-[example_config.cpp](../../examples/example_config.cpp) · [test_configstore.cpp](../../tests/test_configstore.cpp) · [test_config.cpp](../../tests/test_config.cpp)
+[example_config.cpp](../../examples/example_config.cpp) · [test_configstore.cpp](../../examples/test_configstore.cpp) · [test_config.cpp](../../examples/test_config.cpp)
 
 | 功能及预期 | 套件与用例 |
 |---|---|
@@ -55,11 +55,11 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 `CancelSkipsSnapshotAndRejectsInCallbackWait`、`WaitForCallbacksAndDetachBindingDuringNotification`、`CallbackFailureDoesNotDropSubsequentNotifications` 核对通知生命周期；`QuotedValuesAndSectionCaseRoundtrip`、`StrictNumericConversionAndConsistentBindDefault`、`EmptyValueAndClearNotificationSemantics` 核对扩展转义、数值范围及变更类型。
 
-仅使用独立临时文件/目录。模拟不验证 sysfs 权限、方向、硬件电平或时序。历史附带组件 ConfigServer 需要单独的 HTTP、JSON 和 SQLite 集成，未启动监听、未验证其 API 或页面；不要把 ConfigStore 的通过当成 ConfigServer 验收。
+仅使用独立临时文件/目录。模拟不验证 sysfs 权限、方向、硬件电平或时序。ConfigServer 可通过 [可选套件](../../example/Optional/README.md) 在回环地址验收 HTTP 和 JSON 变更 API；不包含浏览器页面或真实部署环境。ConfigStore 的通过不等于服务已验收。
 
 ## Crypto
 
-[example_crypto.cpp](../../examples/example_crypto.cpp) · [test_crypto.cpp](../../tests/test_crypto.cpp)
+[example_crypto.cpp](../../examples/example_crypto.cpp) · [test_crypto.cpp](../../examples/test_crypto.cpp)
 
 | 功能及预期 | 套件与用例 |
 |---|---|
@@ -72,7 +72,7 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 ## Logger
 
-[example_logger.cpp](../../examples/example_logger.cpp) · [test_logger.cpp](../../tests/test_logger.cpp)
+[example_logger.cpp](../../examples/example_logger.cpp) · [test_logger.cpp](../../examples/test_logger.cpp)
 
 | 功能及预期 | Logger 用例 |
 |---|---|
@@ -83,7 +83,7 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 ## Protocol
 
-[example_protocol.cpp](../../examples/example_protocol.cpp) · [test_protocol.cpp](../../tests/test_protocol.cpp)
+[example_protocol.cpp](../../examples/example_protocol.cpp) · [test_protocol.cpp](../../examples/test_protocol.cpp)
 
 | 功能及预期 | FrameParser 用例 |
 |---|---|
@@ -97,7 +97,7 @@ ctest --output-on-failure -R '^example_(checksum|compress|config|crypto|logger|p
 
 ## Serialize
 
-[example_serialize.cpp](../../examples/example_serialize.cpp) · [test_serialize.cpp](../../tests/test_serialize.cpp)
+[example_serialize.cpp](../../examples/example_serialize.cpp) · [test_serialize.cpp](../../examples/test_serialize.cpp)
 
 | 功能及预期 | Serialize 用例 |
 |---|---|

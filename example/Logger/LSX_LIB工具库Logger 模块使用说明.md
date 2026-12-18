@@ -1,17 +1,20 @@
 # LSX_LIB::Logger 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：给设备保留可追溯日志。** 设置输出模式、最低等级与保留行数；创建日志对象，写入若干等级的消息，再检查文件、轮转窗口和错误计数。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_logger lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_logger$')
-./build/examples/x86/bin/lsx_tests test_logger.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_logger lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_logger$')
 ```
 
-[可运行源码](../../examples/example_logger.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**看到“文件轮转与级别过滤验证通过”；测试使用临时文件，不在当前目录留下日志。
+- **常见问题：**无输出时先看级别过滤，再检查目录权限和错误计数。同一路径的并行写入者应使用一致的保留行数。
+- **跟着源码读：**[可执行演示](../../examples/example_logger.cpp) · [模块断言](../../examples/test_logger.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_logger.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 从第一条日志开始
 

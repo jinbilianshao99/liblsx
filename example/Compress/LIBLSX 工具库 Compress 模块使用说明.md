@@ -1,17 +1,20 @@
 # LIBLSX 工具库 Compress 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：减少日志或传感器批量数据的传输体积。** 先按协议选 zlib、gzip、原始 DEFLATE 或 RLE，再压缩并记录格式；解压时设置输出上限，核对状态与原文。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_compress lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_compress$')
-./build/examples/x86/bin/lsx_tests test_compress.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_compress lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_compress$')
 ```
 
-[可运行源码](../../examples/example_compress.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**输出各格式的压缩前后字节数与 CRC；损坏数据会被拒绝。
+- **常见问题：**压缩不保证变小。RLE 更适合连续重复数据，长数据需按协议分帧，不应通过无上限解压解决失败。
+- **跟着源码读：**[可执行演示](../../examples/example_compress.cpp) · [模块断言](../../examples/test_compress.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_compress.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 先确认收发双方约定的格式
 

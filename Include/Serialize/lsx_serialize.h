@@ -5,3 +5,4 @@
 #pragma once
 
 #include "Serialize/Serialize.h"
+#include "Serialize/Endian.h"

@@ -1,17 +1,21 @@
 # LIBLSX 工具库 Serialize 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：把结构化数据变成稳定的字节协议。** 用 BinaryWriter 按约定顺序写入字段，再由 BinaryReader 以相同类型和顺序读取；每批读完检查 fail()。裸字节序读写可用 Endian.h。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_serialize lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_serialize$')
-./build/examples/x86/bin/lsx_tests test_serialize.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_serialize lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_serialize$')
 ```
 
-[可运行源码](../../examples/example_serialize.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**正常数据读取成功；演示故意提供的截断 varint 会令 fail 置位，此处是预期行为。
+- **常见问题：**数值 0 也可能是合法数据，不能据此判断读失败。不要直接传输 C++ 结构体的内存布局，避免填充、对齐和字节序差异。
+- **跟着源码读：**[可执行演示](../../examples/example_serialize.cpp) · [模块断言](../../examples/test_serialize.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_serialize.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+另见 [无堆分配接收与字节序实战](../Embedded/README.md) 和 [回绕、边界与字节序测试](../../examples/test_embedded.cpp)。
 
 ### 先约定字段和读取顺序
 

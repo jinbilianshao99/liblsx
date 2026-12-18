@@ -1,18 +1,20 @@
 # LIBLSX 工具库 Result 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：显式处理成功值与错误值。** 先判断 isOk()/isErr()，再取 value()/error()；连续转换用 map，只有动作没有返回值时选 void 特化。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_result lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_result$')
-./build/examples/x86/bin/lsx_tests test_result.cpp
-sh tests/check_result_arrays.sh  # 独立的编译期检查，预期打印 4 条 Rejected
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_result lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_result$')
 ```
 
-[可运行源码](../../examples/example_result.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**能看到正确端口、默认处理和转换结果；“保存失败”这一行用于演示错误分支。
+- **常见问题：**错误对象上取成功值会触发异常。借用的指针或引用不会延长对象生命周期，异步任务应保存拥有数据的值。
+- **跟着源码读：**[可执行演示](../../examples/example_result.cpp) · [模块断言](../../examples/test_result.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_result.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 第一次处理可能失败的调用
 

@@ -1,19 +1,22 @@
 # Channel 线程间消息通道
 
-`LSX_LIB::Channel::Channel<T>` 是有界 FIFO，适合把采集、解析、写盘等步骤安排到不同线程。每条消息由一个消费者取走。容量按消息数计算，发送速度超过处理速度时，容量限制会让生产者等待或按应用规则处理失败。
+## 先跑一个可验证的例子
 
-## 第一次运行
+**要做的事：把采集线程与处理线程隔开。** 创建有界通道，启动消费者再发送；满时按业务选择立即失败、限时等待或背压。发送完 close，让消费者把积压消息读完。
 
-在 liblsx 根目录执行以下命令。第一项运行生产者和消费者示例，第二项验证容量、时限和并发等边界。
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_channel lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_channel$')
-./build/examples/x86/bin/lsx_tests test_channel.cpp
+```sh
+cmake --build build/check --target example_channel lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_channel$')
 ```
 
-[生产者和消费者源码](../../examples/example_channel.cpp)
+- **成功时：**消费者顺序输出“处理帧 1”到“处理帧 5”，随后退出。
+- **常见问题：**没有消费者时不要向已满通道无限阻塞。close 后仍可能读到历史数据，只有读尽后才收到关闭状态。
+- **跟着源码读：**[可执行演示](../../examples/example_channel.cpp) · [模块断言](../../examples/test_channel.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_channel.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+
+`LSX_LIB::Channel::Channel<T>` 是有界 FIFO，适合把采集、解析、写盘等步骤安排到不同线程。每条消息由一个消费者取走。容量按消息数计算，发送速度超过处理速度时，容量限制会让生产者等待或按应用规则处理失败。
 
 ## 创建、发送和结束
 

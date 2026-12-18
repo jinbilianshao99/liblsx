@@ -81,7 +81,9 @@
 // 仅在 Windows 平台下包含 Winsock 头文件和定义 WinsockManager
 #ifdef _WIN32
 #include <winsock2.h> // 包含 Winsock 主要头文件，用于 WSAStartup, WSACleanup, WSAGetLastError 等
-#pragma comment(lib,"ws2_32.lib") // 链接 ws2_32.lib 库，包含 Winsock 函数的实现
+#ifdef _MSC_VER
+    #pragma comment(lib,"ws2_32.lib") // 链接 ws2_32.lib 库，包含 Winsock 函数的实现
+#endif
 #endif
 
 #include <iostream> // 用于错误输出 (std::cerr)

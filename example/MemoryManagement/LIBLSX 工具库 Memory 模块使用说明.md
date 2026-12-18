@@ -1,22 +1,27 @@
 # LIBLSX 工具库 Memory 模块使用说明
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：选择字节缓存、消息队列或共享内存。** 固定偏移用 Buffer；顺序字节流用 Pipe 或 ByteRing；固定记录用 FixedSizeQueue。共享段由一个所有者创建，其他对象打开、读写后先分离，所有者最后销毁。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_memory lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_memory$')
-./build/examples/x86/bin/lsx_tests test_memory.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_memory lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_memory$')
 ```
 
-[可运行源码](../../examples/example_memory.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**看到“缓冲区、字节流、消息队列、固定块和共享内存验证通过”。
+- **常见问题：**Buffer 的读写允许短操作，须检查实际长度。POSIX 共享内存键使用已存在的临时文件；Windows 用命名映射并在 Open 时传实际容量。
+- **跟着源码读：**[可执行演示](../../examples/example_memory.cpp) · [模块断言](../../examples/test_memory.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_memory.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
+另见 [无堆分配接收与字节序实战](../Embedded/README.md) 和 [回绕、边界与字节序测试](../../examples/test_embedded.cpp)。
 
 ### 按数据形状选择组件
 
 | 数据和场景 | 组件 | 第一个练习 |
 |---|---|---|
+| 固定内存接收串口半包 | `ByteRing<N>` | [检查长度后整块读取](../Embedded/README.md) |
 | 在已知偏移读取或更新几字节 | `Buffer` | `Fill → WriteAt → ReadAt → Resize`，检查实际读写长度 |
 | 分批传输不等长字节流 | `Pipe` | 先写三个字节，再分两次读出，确认读取会消耗数据 |
 | 保存 C++ 元素，按队首顺序取出 | `FIFO<T>`、`Queue<T>`、`CircularQueue<T>` | 先读空队列，再测试 FIFO、队满和循环回绕 |
@@ -65,7 +70,9 @@ Buffer myBuffer;
 为了保持一致性，许多模块采用了类似的接口命名约定：
 
 * **管理函数:** `Clear()`, `Resize()`, `Create()`, `Open()`, `Detach()`, `Destroy()`, `Fill()`.
-* **数据存取函数:** `Put()` (写入/入队), `Get()` (读取/出队), `Peek()` (查看但不移除), `WriteAt()`, `ReadAt()`, `Write()`, `Read()`.
+* **数据存取函数:**
+
+偏移越界返回 0 或空向量；起点合法但跨过末尾时，只处理剩余部分。例：4 字节缓冲从偏移 2 写入 3 字节，返回 2。使用 `GetData()` 得到的区间可在同一缓冲内重叠搬移，但指针有效期和并发同步由调用者负责。 `Put()` (写入/入队), `Get()` (读取/出队), `Peek()` (查看但不移除), `WriteAt()`, `ReadAt()`, `Write()`, `Read()`.
     * 队列类常用 `Put`/`Get` 作为 `Push`/`Pop` 的别名或主名称。
     * 管道类常用 `Write`/`Read` 作为数据流存取的主名称。
     * 缓冲区和共享内存使用 `WriteAt`/`ReadAt` 或 `Write`/`Read` 进行带偏移量的直接内存存取。
@@ -392,7 +399,7 @@ Buffer(size_t size); // 创建指定初始大小的缓冲区
 
 **管理函数:**
 
-* `bool Resize(size_t new_size);` : 调整缓冲区大小。如果新大小小于当前大小，数据会被截断；如果大于，新区域未初始化。返回 `true` 成功，`false` 失败（如内存不足）。
+* `bool Resize(size_t new_size);` : 调整缓冲区大小。如果新大小小于当前大小，数据会被截断；如果大于，新增字节初始化为 0。超过容器上限时返回 `false` 且不改变原数据。返回 `true` 成功，`false` 失败（如内存不足）。
 * `void Clear();` : 清空缓冲区（等同于 `Resize(0)`）。
 * `void Fill(uint8_t value);` : 用指定字节值填充整个缓冲区。
 

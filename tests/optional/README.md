@@ -1,3 +1,5 @@
+详细集成说明与 CMake 测试入口见 [可选组件文档](../../example/Optional/README.md)。此目录保留原有编译命令的兼容入口。
+
 # SQLiteDB 与 ConfigServer：可选组件和独立回归
 
 这两个组件需要 SQLite。**不使用它们时，无须安装 SQLite、改 CMake 或更改核心库的链接选项。** ConfigServer 另使用仓库内的 HTTP、JSON 头。
@@ -56,4 +58,4 @@ for test in sqlite_regression config_server_regression; do
 done
 ```
 
-成功时依次可看到 SQL-01 至 SQL-04、CFGS-01 和 CFGS-02 的 `passed`。无法监听回环时请在允许本地回环的环境重新验证服务用例，不要改成通配地址。文件锁用例按 SQLite 默认回滚日志模式验证，不能据此推断 WAL 模式同样阻塞读取。
+成功时依次可看到 SQL-01 至 SQL-05、CFGS-01 和 CFGS-02 的 `passed`。无法监听回环时请在允许本地回环的环境重新验证服务用例，不要改成通配地址。文件锁用例按 SQLite 默认回滚日志模式验证，不能据此推断 WAL 模式同样阻塞读取。

@@ -1,17 +1,20 @@
 # LIBLSX 工具库 StateMachine 模块使用说明（通用可扩展状态机）
 
-## 第一次运行
+## 先跑一个可验证的例子
 
-在 liblsx 根目录配置并构建后，可单独运行本模块的示例和边界用例。返回非零表示验证失败。
+**要做的事：管理设备启动、运行和故障恢复。** 列出状态与事件，注册守卫、转换及动作后再派发；需要超时可绑定 TimerWheel，最后导出 DOT 检查状态关系。
 
-```bash
-cmake -S . -B build/examples -DBUILD_EXAMPLES=ON
-cmake --build build/examples --target example_statemachine lsx_tests
-(cd build/examples && ctest --output-on-failure -R '^example_statemachine$')
-./build/examples/x86/bin/lsx_tests test_statemachine.cpp
+从项目根目录执行（先按[入门步骤](../README.md)配置 `build/check`；多配置生成器加 `--config Release` 和 `-C Release`）：
+
+```sh
+cmake --build build/check --target example_statemachine lsx_tests --parallel 2
+(cd build/check && ctest -V -R '^example_statemachine$')
 ```
 
-[可运行源码](../../examples/example_statemachine.cpp) · [验证入口和环境要求](../../examples/README.md)
+- **成功时：**输出派发结果和 DOT 文本，不需要预装图形工具。
+- **常见问题：**守卫不满足便不会转换。父层级不能成环；并发派发或回调重入时按接口定义处理队列，不从回调同步等待自己结束。
+- **跟着源码读：**[可执行演示](../../examples/example_statemachine.cpp) · [模块断言](../../examples/test_statemachine.cpp)。在 Linux x86 单配置构建中可运行 `./build/check/x86/bin/lsx_tests test_statemachine.cpp`；其他目标路径见[平台说明](../Platforms/README.md)。
+
 
 ### 先写一张转换表
 

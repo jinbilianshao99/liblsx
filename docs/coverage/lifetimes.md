@@ -12,7 +12,7 @@ ctest --output-on-failure -L '^ipc$'
 
 ## Thread
 
-[example_thread](../../examples/example_thread.cpp) 用停止请求、状态检查点和 future 完成等待，演示重启、一次和周期调度、直接任务及有返回值的任务。[test_thread.cpp](../../tests/test_thread.cpp)：
+[example_thread](../../examples/example_thread.cpp) 用停止请求、状态检查点和 future 完成等待，演示重启、一次和周期调度、直接任务及有返回值的任务。[test_thread.cpp](../../examples/test_thread.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -29,7 +29,7 @@ ctest --output-on-failure -L '^ipc$'
 
 ## Timer
 
-[example_timer](../../examples/example_timer.cpp) 验证定时句柄、取消后捕获对象释放、跨周期保存闭包状态、关闭、计时和期限。[test_timer.cpp](../../tests/test_timer.cpp)：
+[example_timer](../../examples/example_timer.cpp) 验证定时句柄、取消后捕获对象释放、跨周期保存闭包状态、关闭、计时和期限。[test_timer.cpp](../../examples/test_timer.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -43,7 +43,7 @@ ctest --output-on-failure -L '^ipc$'
 
 ## EventBus
 
-[example_eventbus](../../examples/example_eventbus.cpp) 展示嵌套转发、退订和并发计数。[test_eventbus.cpp](../../tests/test_eventbus.cpp)：
+[example_eventbus](../../examples/example_eventbus.cpp) 展示嵌套转发、退订和并发计数。[test_eventbus.cpp](../../examples/test_eventbus.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -56,7 +56,7 @@ ctest --output-on-failure -L '^ipc$'
 
 ## Memory
 
-[example_memory](../../examples/example_memory.cpp) 覆盖字节偏移、原始指针与容器接口、固定记录长度、队满/队空、可用容量、窥视、回绕、有限超时、清空及共享段复用。[test_memory.cpp](../../tests/test_memory.cpp) 和 [test_gapfill.cpp](../../tests/test_gapfill.cpp)：
+[example_memory](../../examples/example_memory.cpp) 覆盖字节偏移、原始指针与容器接口、固定记录长度、队满/队空、可用容量、窥视、回绕、有限超时、清空及共享段复用。[test_memory.cpp](../../examples/test_memory.cpp) 和 [test_gapfill.cpp](../../examples/test_gapfill.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|
@@ -71,7 +71,7 @@ ctest --output-on-failure -L '^ipc$'
 
 ## IPC
 
-[example_ipc](../../examples/example_ipc.cpp) 验证受控路径、固定字节数分段读取、双向回环、超时、断开和唤醒。 [test_ipc.cpp](../../tests/test_ipc.cpp)：
+[example_ipc](../../examples/example_ipc.cpp) 验证受控路径、固定字节数分段读取、双向回环、超时、断开和唤醒。 [test_ipc.cpp](../../examples/test_ipc.cpp)：
 
 | 功能 | 断言用例 |
 |---|---|

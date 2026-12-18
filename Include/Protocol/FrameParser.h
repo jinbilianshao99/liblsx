@@ -108,14 +108,12 @@ public:
 
     // ---- 喂入 ----
 
-    /// 逐字节喂入；每切出一帧调用一次 onFrame 回调
+    /// 逐字节喂入；每切出一帧调用一次 onFrame 回调。
+    /// 未终止帧用满容量后，下一字节仍可作为新帧头的开头。
     void feed(std::uint8_t b);
 
-    /// 批量喂入
-    void feed(const std::uint8_t* data, std::size_t len)
-    {
-        for (std::size_t i = 0; i < len; ++i) feed(data[i]);
-    }
+    /// 批量喂入：与逐字节状态机保持相同的回调次序；空指针视为无输入。
+    void feed(const std::uint8_t* data, std::size_t len);
 
     void reset() { buf_len_ = 0; state_ = State::SeekHeader; matched_ = 0; expected_total_ = 0; ender_begin_ = 0; }
 
@@ -140,7 +138,7 @@ public:
 private:
     enum class State : std::uint8_t { SeekHeader, InFrame, Escaped };
 
-    void emit(bool valid);
+    void finishFrame(bool valid);
     bool matchesEnder() const;
     bool runCheck() const;
     std::size_t declaredLength() const;

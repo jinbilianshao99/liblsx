@@ -124,7 +124,7 @@ static void demo_shared_memory()
     mem::SharedMemory owner;
     mem::SharedMemory reader;
     constexpr std::size_t capacity = 256;
-    example::check(owner.Create(key.path, capacity) && reader.Open(key.path, capacity),
+    example::check(owner.Create(key.sharedKey(), capacity) && reader.Open(key.sharedKey(), capacity),
                    "创建并附加共享内存段");
     const Bytes message{'H', 'i'};
     example::check(owner.Write(4, message) == message.size() && reader.Read(4, message.size()) == message,
@@ -136,7 +136,7 @@ static void demo_shared_memory()
     owner.Detach();
     example::check(owner.IsOwner() && !owner.IsAttached(), "分离不丢失所有权");
     example::check(owner.Destroy(), "创建者销毁共享段");
-    example::check(owner.Create(key.path, capacity) && owner.Destroy(), "销毁后可复用所有者");
+    example::check(owner.Create(key.sharedKey(), capacity) && owner.Destroy(), "销毁后可复用所有者");
 }
 
 int main() try

@@ -64,6 +64,7 @@
 #include "LockManager/LockGuard.h"
 // 主头文件，包含所有内存模块的头文件
 
+#include "ByteRing.h" // 无堆分配的字节环形缓冲区
 #include "Buffer.h" // 通用内存缓冲区
 #include "CircularFixedSizeQueue.h" // 循环固定大小内存块队列
 #include "CircularQueue.h" // 循环队列 (模板)
