@@ -120,7 +120,7 @@ namespace LSX_LIB
                 const int result = ::WSAStartup(MAKEWORD(2, 2), &wsa);
                 started_ = result == 0;
                 if (!started_) {
-                    std::lock_guard<std::mutex> lock(g_error_mutex);
+                    std::lock_guard<std::mutex> lock(errorMutex());
                     std::cerr << "WinsockManager: WSAStartup failed. Error Code: " << result << '\n';
                 }
             }

@@ -1,142 +1,149 @@
-/*********************************************************************
- * Created by user on 2023/7/31.
- * 作者 : 连思鑫
- * 文件名 : GPIOReader.h
- * 功能 : 用于读写GPIO的状态，支持读取和写入操作。
- *
- * 类 : GPIOReader
- * 方法 :
- *    - GPIOReader(const std::string &gpioPath)
- *      初始化GPIOReader对象，绑定指定的GPIO路径。
- *
- *    - bool readGPIOState()
- *      读取GPIO的当前状态，返回高/低电平。
- *
- *    - bool WriteGPIOState(bool state)
- *      写入GPIO的状态，设置为高/低电平。
- *
- *    - bool hanError() const
- *      检查是否存在初始化错误。
- *
- * 使用示例 :
- * ```cpp
- * #include "GPIOReader.h"
- *
- * int main() {
- *     LSX_LIB::Config::GPIOReader gpioReader("/sys/class/gpio/gpio27");
- *     bool gpioState = false;
- *     if (gpioReader.tryReadGPIOState(gpioState)) {
- *         std::cout << "GPIO State: " << (gpioState ? "High" : "Low") << std::endl;
- *     } else {
- *         std::cerr << "Failed to read GPIO." << std::endl;
- *     }
- *     return 0;
- * }
- * ```
- * 注意 : 在使用 `GPIOReader` 前，请确保提供的GPIO路径有效，并且具有访问权限。
- *********************************************************************/
-
 #ifndef KKTRAFFIC_GPIOREADER_H
 #define KKTRAFFIC_GPIOREADER_H
+#pragma once
 
-#include <iostream>
-#include <fstream>
+#include <cerrno>
 #include <string>
+
+#ifdef _WIN32
+#include <fstream>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace LSX_LIB::Config {
-    class GPIOReader {
-    public:
-        /*********************
-         * 功能 : 初始化GPIOReader对象并绑定GPIO路径。
-         * 参数 : const std::string &gpioPath - GPIO路径。
-         * 返回值 : 无。
-         * 注意 : 如果路径无效，`hanError()` 会返回 true。
-         *********************/
-        GPIOReader(const std::string &gpioPath)
-                : gpioPath_(gpioPath),
-                  valueFilePath_(gpioPath + "/value"),
-                  hasError_(false) {
-            if (!checkFileExistence(valueFilePath_)) {
-                std::cerr << "GPIO value file does not exist." << std::endl;
-                hasError_ = true;
+
+/**
+ * @brief sysfs GPIO 读写封装（保留历史 API 兼容；新项目推荐 Linux chardev v2 GpioLine）。
+ * @details POSIX 下校验常规文件并使用 O_CLOEXEC 与完整写入检查，无全局 std::cerr 副作用。
+ */
+class GPIOReader {
+public:
+    explicit GPIOReader(const std::string& gpioPath)
+        : gpioPath_(gpioPath),
+          valueFilePath_(gpioPath.empty() ? std::string{} : (gpioPath + "/value")),
+          hasError_(false) {
+        if (gpioPath_.empty() || gpioPath_.find('\0') != std::string::npos ||
+            !checkFileExistence(valueFilePath_)) {
+            hasError_ = true;
+        }
+    }
+
+    bool readGPIOState() {
+        bool state = false;
+        return tryReadGPIOState(state) && state;
+    }
+
+    /// 读取成功返回 true 并写入高/低电平。失败时输出值不变。
+    bool tryReadGPIOState(bool& state) const {
+        if (hasError_) return false;
+#ifdef _WIN32
+        std::ifstream file(valueFilePath_);
+        char value = 0;
+        if (!(file >> value) || (value != '0' && value != '1')) return false;
+        file >> std::ws;
+        if (!file.eof() || file.bad()) return false;
+        state = (value == '1');
+        return true;
+#else
+        if (!isRegularFile(valueFilePath_)) return false;
+        int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(valueFilePath_.c_str(), flags);
+        if (fd < 0) return false;
+#ifndef O_CLOEXEC
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+        char buf[32]{};
+        ssize_t total = 0;
+        while (total < static_cast<ssize_t>(sizeof(buf))) {
+            const ssize_t n = ::read(fd, buf + total, sizeof(buf) - static_cast<std::size_t>(total));
+            if (n > 0) {
+                total += n;
+                continue;
             }
-        }
-
-        /*********************
-         * 功能 : 读取GPIO的当前状态。
-         * 返回值 :
-         *    - true : 高电平。
-         *    - false : 低电平或读取失败。
-         * 注意 : 如果初始化失败，直接返回 false。
-         *********************/
-        bool readGPIOState() {
-            bool state = false;
-            return tryReadGPIOState(state) && state;
-        }
-
-        /// 读取成功返回 true 并写入高/低电平。失败时输出值不变；
-        /// hanError() 仍只表示初始化结果，设备热拔出后也须检查本次返回值。
-        bool tryReadGPIOState(bool& state) const {
-            if (hasError_) return false;
-            std::ifstream file(valueFilePath_);
-            char value;
-            if (!(file >> value) || (value != '0' && value != '1')) return false;
-            // sysfs 通常追加换行。只允许空白后缀，拒绝 "10"、"1 0" 和截断 I/O。
-            file >> std::ws;
-            if (!file.eof() || file.bad()) return false;
-            state = value == '1';
-            return true;
-        }
-
-        /*********************
-         * 功能 : 写入GPIO状态。
-         * 参数 : bool state - true 表示高电平，false 表示低电平。
-         * 返回值 :
-         *    - true : value 文件写入、刷新和关闭均成功，不代表已回读引脚电平。
-         *    - false : 打开、写入、刷新或关闭失败。
-         * 注意 : 如果初始化失败，直接返回 false。
-         *********************/
-        bool WriteGPIOState(bool state) {
-            if (hasError_) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) {
+                ::close(fd);
                 return false;
             }
-            std::ofstream valueFile(valueFilePath_);
-            if (valueFile.is_open()) {
-                valueFile.put(state ? '1' : '0');
-                valueFile.flush();
-                valueFile.close();
-                return !valueFile.fail();
-            } else {
-                std::cerr << "Failed to open GPIO value file for writing" << std::endl;
-                return false;
-            }
+            break;
         }
-
-        /*********************
-         * 功能 : 检查初始化是否有错误。
-         * 返回值 :
-         *    - true : 存在错误。
-         *    - false : 无错误。
-         *********************/
-        bool hanError() const {
-            return hasError_;
+        ::close(fd);
+        if (total == 0) return false;
+        char value = 0;
+        bool seen = false;
+        for (ssize_t i = 0; i < total; ++i) {
+            const char c = buf[i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (seen || (c != '0' && c != '1')) return false;
+            value = c;
+            seen = true;
         }
+        if (!seen) return false;
+        state = (value == '1');
+        return true;
+#endif
+    }
 
-    private:
-        /*********************
-         * 功能 : 检查文件是否存在。
-         * 参数 : const std::string &filePath - 文件路径。
-         * 返回值 :
-         *    - true : 文件存在。
-         *    - false : 文件不存在。
-         *********************/
-        bool checkFileExistence(const std::string &filePath) {
-            std::ifstream file(filePath);
-            return file.good();
-        }
+    bool WriteGPIOState(bool state) {
+        if (hasError_) return false;
+#ifdef _WIN32
+        std::ofstream valueFile(valueFilePath_);
+        if (!valueFile.is_open()) return false;
+        valueFile.put(state ? '1' : '0');
+        valueFile.flush();
+        valueFile.close();
+        return !valueFile.fail();
+#else
+        if (!isRegularFile(valueFilePath_)) return false;
+        int flags = O_WRONLY | O_TRUNC;
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(valueFilePath_.c_str(), flags);
+        if (fd < 0) return false;
+#ifndef O_CLOEXEC
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+        const char ch = state ? '1' : '0';
+        ssize_t written = 0;
+        do {
+            written = ::write(fd, &ch, 1);
+        } while (written < 0 && errno == EINTR);
+        const int closeRc = ::close(fd);
+        return written == 1 && closeRc == 0;
+#endif
+    }
 
-        std::string gpioPath_; // GPIO路径。
-        std::string valueFilePath_; // GPIO值文件路径。
-        bool hasError_; // 标志是否有错误。
-    };
-}
+    bool hanError() const noexcept { return hasError_; }
+
+private:
+#ifndef _WIN32
+    static bool isRegularFile(const std::string& path) noexcept {
+        struct stat st{};
+        return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    }
+#endif
+
+    static bool checkFileExistence(const std::string& filePath) noexcept {
+#ifdef _WIN32
+        std::ifstream file(filePath);
+        return file.good();
+#else
+        return isRegularFile(filePath);
+#endif
+    }
+
+    std::string gpioPath_;
+    std::string valueFilePath_;
+    bool hasError_;
+};
+
+} // namespace LSX_LIB::Config
+
 #endif // KKTRAFFIC_GPIOREADER_H

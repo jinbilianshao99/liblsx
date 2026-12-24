@@ -17,12 +17,50 @@ class ByteRing
 
 public:
     using byte = std::uint8_t;
+    struct Span { byte* data = nullptr; std::size_t size = 0; };
+    struct ConstSpan { const byte* data = nullptr; std::size_t size = 0; };
+
     static constexpr std::size_t capacity() noexcept { return Capacity; }
     std::size_t size() const noexcept { return used_; }
     std::size_t freeSpace() const noexcept { return Capacity - used_; }
     bool empty() const noexcept { return used_ == 0; }
     bool full() const noexcept { return used_ == Capacity; }
     void clear() noexcept { head_ = used_ = 0; } // 不擦除底层存储
+
+    /// 返回队尾连续可写区间（用于 DMA / read() 直写），随后调用 commit(n) 提交。
+    Span writeSpan() noexcept
+    {
+        const auto space = freeSpace();
+        if (!space) return {nullptr, 0};
+        const auto tail = advance(head_, used_);
+        const auto contig = Capacity - tail;
+        return {storage_.data() + tail, space < contig ? space : contig};
+    }
+
+    std::size_t commit(std::size_t count) noexcept
+    {
+        const auto span = writeSpan();
+        const auto n = count < span.size ? count : span.size;
+        used_ += n;
+        return n;
+    }
+
+    /// 返回队首连续可读区间（用于 zero-copy 解析 / write() 直读），随后调用 consume(n) 释放。
+    ConstSpan readSpan() const noexcept
+    {
+        if (!used_) return {nullptr, 0};
+        const auto contig = Capacity - head_;
+        return {storage_.data() + head_, used_ < contig ? used_ : contig};
+    }
+
+    std::size_t consume(std::size_t count) noexcept
+    {
+        const auto span = readSpan();
+        const auto n = count < span.size ? count : span.size;
+        head_ = advance(head_, n);
+        used_ -= n;
+        return n;
+    }
 
     /// 尽可能写入；返回实际字节数。空指针不改变队列。
     std::size_t write(const byte* input, std::size_t count) noexcept

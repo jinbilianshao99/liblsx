@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -150,7 +151,7 @@ bool ConfigStore::parseFloating(const std::string& text, long double& value)
     value = ::strtold_l(begin, &end, numeric);
 #endif
     const bool valid = end != begin && end == begin + text.size() &&
-                       errno != ERANGE && std::isfinite(value);
+                       (errno != ERANGE || value != 0) && std::isfinite(value);
 #ifdef _WIN32
     ::_free_locale(numeric);
 #else
@@ -176,7 +177,15 @@ OpResult ConfigStore::loadFromString(const std::string& content)
     std::map<std::string, std::string> parsed_section_of_key;
     std::vector<std::string> new_sections;
     std::map<std::string, std::string> names;
-    std::istringstream in(content);
+    std::size_t startOffset = 0;
+    if (content.size() >= 3 &&
+        static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF)
+    {
+        startOffset = 3;
+    }
+    std::istringstream in(startOffset ? content.substr(startOffset) : content);
     std::string line, current_section;
     int lineno = 0;
     while (std::getline(in, line))
@@ -186,9 +195,24 @@ OpResult ConfigStore::loadFromString(const std::string& content)
         std::string t = trim(line);
         if (t.empty() || t[0] == ';' || t[0] == '#') continue;
 
-        if (t.front() == '[' && t.back() == ']')
+        if (t.front() == '[')
         {
-            current_section = trim(t.substr(1, t.size() - 2));
+            std::string sectionText;
+            if (t.back() == ']')
+            {
+                sectionText = t.substr(1, t.size() - 2);
+            }
+            else
+            {
+                const auto closePos = t.find(']');
+                if (closePos == std::string::npos)
+                    return Result::Err("无效节名，第 " + std::to_string(lineno) + " 行");
+                const auto tail = trim(t.substr(closePos + 1));
+                if (!tail.empty() && tail.front() != ';' && tail.front() != '#')
+                    return Result::Err("无效节名，第 " + std::to_string(lineno) + " 行");
+                sectionText = t.substr(1, closePos - 1);
+            }
+            current_section = trim(sectionText);
             if (current_section.empty() || current_section.find_first_of("\r\0", 0, 2) != std::string::npos)
                 return Result::Err("无效节名，第 " + std::to_string(lineno) + " 行");
             const auto name = names.emplace(lowerCopy(current_section), current_section);
@@ -278,12 +302,34 @@ OpResult ConfigStore::loadFromString(const std::string& content)
     return OpResult();
 }
 
-OpResult ConfigStore::load(const std::string& path)
+namespace
+{
+#ifdef _WIN32
+bool utf8ToWide(const std::string& s, std::wstring& out)
+{
+    if (s.empty()) { out.clear(); return true; }
+    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                           static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return false;
+    out.resize(static_cast<std::size_t>(needed));
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                               static_cast<int>(s.size()), out.data(), needed) == needed;
+}
+#endif
+
+OpResult loadFileImpl(ConfigStore& store, const std::string& path, bool hasLimit, std::size_t maxBytes)
 {
     if (path.empty() || path.find('\0') != std::string::npos)
         return Result::Err("无效配置文件路径: " + path);
     const auto close = [](std::FILE* f) { std::fclose(f); };
-    std::unique_ptr<std::FILE, decltype(close)> file(std::fopen(path.c_str(), "rb"), close);
+#ifdef _WIN32
+    std::wstring widePath;
+    std::FILE* rawFile = utf8ToWide(path, widePath) ? ::_wfopen(widePath.c_str(), L"rb")
+                                                    : std::fopen(path.c_str(), "rb");
+#else
+    std::FILE* rawFile = std::fopen(path.c_str(), "rb");
+#endif
+    std::unique_ptr<std::FILE, decltype(close)> file(rawFile, close);
     if (!file) return Result::Err("无法打开配置文件: " + path);
     std::string content;
     char block[4096];
@@ -291,15 +337,28 @@ OpResult ConfigStore::load(const std::string& path)
     do
     {
         n = std::fread(block, 1, sizeof(block), file.get());
+        if (hasLimit && n > maxBytes - content.size())
+            return Result::Err("配置文件超过大小上限: " + path);
         content.append(block, n);
     } while (n == sizeof(block));
     const bool complete = std::feof(file.get()) && !std::ferror(file.get());
     if (std::fclose(file.release()) != 0 || !complete)
         return Result::Err("无法读取配置文件: " + path);
     // 在完整读取并关闭文件后才提交；用户回调的异常仍交给调用方处理。
-    auto r = loadFromString(content);
+    auto r = store.loadFromString(content);
     if (r.isErr()) return Result::Err(path + ": " + r.error());
     return OpResult();
+}
+} // namespace
+
+OpResult ConfigStore::load(const std::string& path)
+{
+    return loadFileImpl(*this, path, false, 0);
+}
+
+OpResult ConfigStore::load(const std::string& path, std::size_t maxBytes)
+{
+    return loadFileImpl(*this, path, true, maxBytes);
 }
 
 std::string ConfigStore::toString() const
@@ -333,14 +392,44 @@ OpResult ConfigStore::save(const std::string& path) const
     if (path.empty() || path.find('\0') != std::string::npos) return failed();
 
 #ifdef _WIN32
+    std::wstring widePath;
+    if (utf8ToWide(path, widePath))
+    {
+        const auto separator = widePath.find_last_of(L"/\\");
+        const auto directory = separator == std::wstring::npos ? L"." : widePath.substr(0, separator + 1);
+        wchar_t temporaryW[MAX_PATH]{};
+        if (!GetTempFileNameW(directory.c_str(), L"lsx", 0, temporaryW)) return failed();
+        auto* file = ::_wfopen(temporaryW, L"wb");
+        if (!file)
+        {
+            ::_wremove(temporaryW);
+            return failed();
+        }
+        bool ok = std::fwrite(text.data(), 1, text.size(), file) == text.size() &&
+                  std::fflush(file) == 0;
+        if (ok) ok = ::_commit(::_fileno(file)) == 0;
+        if (std::fclose(file) != 0) ok = false;
+        if (ok) ok = MoveFileExW(temporaryW, widePath.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (!ok)
+        {
+            ::_wremove(temporaryW);
+            return failed();
+        }
+        return OpResult();
+    }
     const auto separator = path.find_last_of("/\\");
     const auto directory = separator == std::string::npos ? "." : path.substr(0, separator + 1);
     char temporary[MAX_PATH]{};
     if (!GetTempFileNameA(directory.c_str(), "lsx", 0, temporary)) return failed();
     auto* file = std::fopen(temporary, "wb");
 #else
-    // 与目标同目录，保证 rename 在同一文件系统内。
-    auto temporary = path + ".tmp.XXXXXX";
+    // 与目标同目录且使用短临时名，避免长文件名触发 ENAMETOOLONG。
+    const auto slash = path.find_last_of('/');
+    const auto namePos = slash == std::string::npos ? 0 : slash + 1;
+    const auto dirPath = slash == std::string::npos ? std::string(".")
+                                                    : (slash == 0 ? std::string("/") : path.substr(0, slash));
+    auto temporary = path.substr(0, namePos) + (path[namePos] == '.' ? "_lsxcfg.XXXXXX" : ".lsxcfg.XXXXXX");
     const int fd = ::mkstemp(temporary.data());
     if (fd < 0) return failed();
     const auto* temporary_path = temporary.c_str();
@@ -377,6 +466,22 @@ OpResult ConfigStore::save(const std::string& path) const
                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
     if (ok) ok = std::rename(temporary_path, path.c_str()) == 0;
+    if (ok)
+    {
+#ifdef O_DIRECTORY
+        const int dirFlags = O_RDONLY | O_DIRECTORY
+#ifdef O_CLOEXEC
+                           | O_CLOEXEC
+#endif
+            ;
+        const int dirFd = ::open(dirPath.c_str(), dirFlags);
+        if (dirFd >= 0)
+        {
+            (void)::fsync(dirFd);
+            ::close(dirFd);
+        }
+#endif
+    }
 #endif
     if (!ok)
     {

@@ -247,7 +247,7 @@ namespace LSX_LIB
             void requestStop(std::shared_ptr<std::function<void()>>* retired = nullptr);
             bool waitForStop(std::chrono::milliseconds delay);
             friend class Scheduler;
-            inline static thread_local ThreadWrapper* current_worker_ = nullptr;
+            inline static thread_local const Control* current_control_ = nullptr;
             std::mutex lifecycle_mutex_;
 
             /**

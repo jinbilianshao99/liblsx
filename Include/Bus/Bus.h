@@ -105,12 +105,24 @@ public:
 
     /// 探测从机是否存在（发送 0 字节写）
     bool probe();
+    /// 探测从机是否存在（1 字节读回退，适用于不支持 Quick Write 的适配器/器件）
+    Result::Result<bool> probeRead();
 
-    std::uint8_t slaveAddress() const { return slave_addr_; }
+    /// 动态切换 7 位从机地址（0x03~0x77），适用于同总线多器件复用。
+    OpResult setSlaveAddress(std::uint8_t addr);
+    /// 按指定从机地址读 8 位寄存器（仅本次有效，不改变默认地址）。
+    Result::Result<std::uint8_t> readRegister8At(std::uint8_t addr, std::uint8_t reg);
+    /// 按指定从机地址写 8 位寄存器（仅本次有效，不改变默认地址）。
+    OpResult writeRegister8At(std::uint8_t addr, std::uint8_t reg, std::uint8_t value);
+
+    std::uint8_t slaveAddress() const { std::lock_guard<std::mutex> lock(mtx_); return slave_addr_; }
 
 private:
-    bool validAddress() const { return slave_addr_ >= 0x03 && slave_addr_ <= 0x77; }
+    static bool isValidAddress(std::uint8_t addr) noexcept { return addr >= 0x03 && addr <= 0x77; }
+    bool validAddress() const noexcept { return isValidAddress(slave_addr_); }
     /// 仅所有消息完成才算成功，不自动重试。
+    OpResult transactLocked(std::uint8_t addr, std::vector<std::uint8_t>& write_buf,
+                            std::vector<std::uint8_t>& read_buf, bool has_read);
     OpResult transactLocked(std::vector<std::uint8_t>& write_buf,
                             std::vector<std::uint8_t>& read_buf, bool has_read);
 
@@ -163,14 +175,30 @@ public:
     /// 获取完整的 32 位速率配置（Hz），不是实测时钟。
     Result::Result<std::uint32_t> speedHzExact() const;
 
+    /// 多段 SPI 事务描述（一次 SPI_IOC_MESSAGE(N) 原子提交）
+    struct SpiSegment
+    {
+        const std::uint8_t* tx = nullptr;
+        std::uint8_t* rx = nullptr;
+        std::size_t len = 0;
+        std::uint32_t speed_hz = 0;
+        std::uint16_t delay_usecs = 0;
+        bool cs_change = false;
+    };
+
     /// 全双工传输：发送 tx，返回等长的接收数据（tx 不可为空；speed_hz 为 0 时跟随设备默认值）
     Result::Result<std::vector<std::uint8_t>> transfer(
         const std::vector<std::uint8_t>& tx, std::uint32_t speed_hz = 0);
 
+    /// 多段原子事务：按顺序执行 segments 中全部段（SPI_IOC_MESSAGE(N)）。
+    OpResult transferBatch(const std::vector<SpiSegment>& segments);
+
     /// 半双工写（只提交发送缓冲区）
     OpResult write(const std::vector<std::uint8_t>& tx);
-    /// 半双工读（真实设备由驱动发零，返回 1~4096 字节）
+    /// 半双工读（真实设备由驱动发零，返回 1~4096 字节；更大请用 readLarge）
     Result::Result<std::vector<std::uint8_t>> read(std::size_t len);
+    /// 大块半双工读（上限 1 MiB）
+    Result::Result<std::vector<std::uint8_t>> readLarge(std::size_t len);
 
 private:
     OpResult transferLocked(const std::uint8_t* tx, std::uint8_t* rx,

@@ -4,5 +4,7 @@
  */
 #pragma once
 
+#include "Crypto/Aead.h"
 #include "Crypto/Aes.h"
 #include "Crypto/Hash.h"
+#include "Crypto/Random.h"

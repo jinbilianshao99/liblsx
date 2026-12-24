@@ -26,8 +26,12 @@ static void exercise(ConfigServer& server, int port) {
     const std::string body = R"({"key":"name","value":"first"})";
     const std::string edit = R"({"key":"name","value":"second"})";
     REQUIRE(!server.hasNewData());
+    REQUIRE(status(client.Post("/api/data", "{}", "application/json")) == 400);
+    REQUIRE(!server.hasNewData());
     REQUIRE(status(client.Post("/api/data", body, "application/json")) == 200);
     REQUIRE(server.hasNewData() && !server.hasNewData());
+    REQUIRE(status(client.Delete("/api/data/1abc")) == 400);
+    REQUIRE(!server.hasNewData());
     REQUIRE(status(client.Put("/api/data/1", edit, "application/json")) == 200);
     REQUIRE(server.hasNewData() && !server.hasNewData());
 
@@ -66,4 +70,14 @@ int main() {
     REQUIRE(serving.wait_for(5s) == std::future_status::ready && serving.get());
     REQUIRE(!server.listeningPort());
     std::cout << "CFGS-01 loopback, dynamic port & shutdown passed\n";
+
+    // Stop called immediately after launching run() must not hang.
+    {
+        ConfigServer early(":memory:", ".", 0);
+        early.initialize();
+        auto task = std::async(std::launch::async, [&] { return early.run(); });
+        early.stop();
+        REQUIRE(task.wait_for(5s) == std::future_status::ready && task.get());
+    }
+    std::cout << "CFGS-01 immediate stop passed\n";
 }

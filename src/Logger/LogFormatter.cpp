@@ -1,7 +1,9 @@
 #include "LogFormatter.h"
 
-#include <string_view>
+#include <cstdio>
 #include <ctime>
+#include <sstream>
+#include <string_view>
 
 namespace LSX_LIB {
 namespace Logger {
@@ -14,44 +16,107 @@ static std::string_view GetBaseFileName(const char* filepath) {
     return pos == std::string_view::npos ? label : label.substr(pos + 1);
 }
 
+static bool safeLocalTime(std::time_t t, std::tm& out) noexcept {
+    out = {};
+#ifdef _WIN32
+    if (localtime_s(&out, &t) == 0) return true;
+    out = {};
+    return gmtime_s(&out, &t) == 0;
+#else
+    if (localtime_r(&t, &out) != nullptr) return true;
+    out = {};
+    return gmtime_r(&t, &out) != nullptr;
+#endif
+}
+
 std::string LogFormatter::Format(LogLevel level,
                                  const std::string& msg,
                                  const char* file,
                                  int line,
                                  const char* func) {
-    // 1. 时间戳
-    auto now_sys_clock = std::chrono::system_clock::now();
-    auto now_time_t = std::chrono::system_clock::to_time_t(now_sys_clock);
-    // 使用 std::localtime。注意：std::localtime 不是线程安全的，但在Logger的Log方法中，
-    //整个格式化和写入过程会被互斥锁保护，因此在这里是安全的。
-    // 如果需要极致性能且格式化在锁外进行，应使用平台特定的线程安全版本（如 localtime_s, localtime_r）。
-    std::tm now_tm;
-#ifdef _WIN32
-    localtime_s(&now_tm, &now_time_t);
-#else
-    localtime_r(&now_time_t, &now_tm); // POSIX
-#endif
+    // 1. 时间戳：使用 floor<seconds> 确保秒和毫秒在同一边界下保持一致（避免 1970 前负数毫秒）
+    const auto now_sys_clock = std::chrono::system_clock::now();
+    const auto secs = std::chrono::floor<std::chrono::seconds>(now_sys_clock);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_sys_clock - secs).count();
+    const auto now_time_t = std::chrono::system_clock::to_time_t(secs);
 
-    // 获取毫秒部分
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_sys_clock.time_since_epoch()) % 1000;
+    std::tm now_tm{};
+    if (!safeLocalTime(now_time_t, now_tm)) {
+        now_tm.tm_year = 70;
+        now_tm.tm_mon = 0;
+        now_tm.tm_mday = 1;
+    }
 
-    std::ostringstream oss;
-    oss << "[" << std::put_time(&now_tm, "%Y-%m-%d %H:%M:%S") 
-        << "." << std::setfill('0') << std::setw(3) << ms.count() << "]";
+    // 2. 线程 ID（跨平台兼容标准流输出格式）
+    std::ostringstream tid_oss;
+    tid_oss << std::this_thread::get_id();
+    const std::string tid = tid_oss.str();
 
-    // 2. 线程ID
-    oss << "[Thread " << std::this_thread::get_id() << "]";
+    // 3. 级别与位置
+    const char* level_str = " UNKN";
+    switch (level) {
+        case LogLevel::DEBUG:   level_str = "DEBUG"; break;
+        case LogLevel::INFO:    level_str = " INFO"; break;
+        case LogLevel::WARNING: level_str = " WARN"; break;
+        case LogLevel::ERROR:   level_str = "ERROR"; break;
+        default:                level_str = " UNKN"; break;
+    }
+    const std::string_view base_file = GetBaseFileName(file);
+    const char* func_str = func ? func : "UnknownFunc";
 
-    // 3. 日志级别
-    oss << "[" << LogLevelToString(level) << "]";
+    // 4. 栈上格式化头部，预分配总容量后直接拼接消息
+    char header[256];
+    const int n = std::snprintf(
+        header, sizeof(header),
+        "[%04d-%02d-%02d %02d:%02d:%02d.%03lld][Thread %s][%s][%.*s:%d (%s)] ",
+        now_tm.tm_year + 1900,
+        now_tm.tm_mon + 1,
+        now_tm.tm_mday,
+        now_tm.tm_hour,
+        now_tm.tm_min,
+        now_tm.tm_sec,
+        static_cast<long long>(ms),
+        tid.c_str(),
+        level_str,
+        static_cast<int>(base_file.size()),
+        base_file.data(),
+        line,
+        func_str);
 
-    // 4. 文件名、行号、函数名
-    oss << "[" << GetBaseFileName(file) << ":" << line << " (" << (func ? func : "UnknownFunc") << ")] ";
-    
-    // 5. 日志消息
-    oss << msg;
-
-    return oss.str();
+    std::string out;
+    if (n > 0) {
+        const auto header_len = static_cast<std::size_t>(n);
+        if (header_len < sizeof(header)) {
+            out.reserve(header_len + msg.size());
+            out.append(header, header_len);
+        } else {
+            // 超长函数名/文件名回退动态缓冲
+            std::string full_header(header_len + 1, '\0');
+            const int m = std::snprintf(
+                full_header.data(), full_header.size(),
+                "[%04d-%02d-%02d %02d:%02d:%02d.%03lld][Thread %s][%s][%.*s:%d (%s)] ",
+                now_tm.tm_year + 1900,
+                now_tm.tm_mon + 1,
+                now_tm.tm_mday,
+                now_tm.tm_hour,
+                now_tm.tm_min,
+                now_tm.tm_sec,
+                static_cast<long long>(ms),
+                tid.c_str(),
+                level_str,
+                static_cast<int>(base_file.size()),
+                base_file.data(),
+                line,
+                func_str);
+            if (m > 0) {
+                full_header.resize(static_cast<std::size_t>(m));
+                out.reserve(full_header.size() + msg.size());
+                out.append(full_header);
+            }
+        }
+    }
+    out.append(msg);
+    return out;
 }
 
 std::string LogFormatter::LogLevelToString(LogLevel level) {

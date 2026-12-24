@@ -35,7 +35,8 @@
  * // 编译并运行此代码，它将创建一个共享内存段，写入数据，然后等待
  * // 另一个进程 B 附加并读取。
  * void process_a() {
- * const std::string shm_name = "MySharedMemorySegment";
+ * // POSIX 下 key_or_name 传给 ftok()，必须是已存在的文件路径；Windows 下为内核对象名。
+ * const std::string shm_name = "/tmp/my_shared_memory_key";
  * const size_t shm_size = 1024;
  *
  * LSX_LIB::Memory::SharedMemory shm_a;
@@ -77,7 +78,8 @@
  * // 编译并运行此代码，它将尝试附加到由进程 A 创建的共享内存段，读取数据，然后分离。
  * // 确保在进程 A 运行并创建共享内存后运行此代码。
  * void process_b() {
- * const std::string shm_name = "MySharedMemorySegment";
+ * // POSIX 下 key_or_name 传给 ftok()，必须是已存在的文件路径；Windows 下为内核对象名。
+ * const std::string shm_name = "/tmp/my_shared_memory_key";
  * const size_t shm_size = 1024; // 附加时也需要知道大小 (至少是创建时的大小)
  *
  * LSX_LIB::Memory::SharedMemory shm_b;
@@ -348,10 +350,10 @@ namespace LSX_LIB {
              * @param offset 写入的起始偏移量（从 0 开始）。
              * @param data 指向要写入数据的缓冲区。
              * @param size 要写入数据的字节数。
-             * @return 实际写入的字节数。如果成功写入且在段范围内，返回 size；如果 offset 或 offset + size 超出段范围，返回 0。
+             * @return 实际写入的字节数。offset >= 段大小时返回 0；offset + size 超出段范围时截断至段尾并返回实际写入字节数。
              */
             // Write data to the shared memory segment at a given offset
-            // Returns number of bytes written (equal to size if successful within bounds, 0 otherwise)
+            // Returns number of bytes written (truncated at segment end; 0 if offset >= size)
             size_t Write(size_t offset, const uint8_t *data, size_t size);
 
             /**
@@ -361,7 +363,7 @@ namespace LSX_LIB {
              *
              * @param offset 写入的起始偏移量（从 0 开始）。
              * @param data 包含要写入数据的 std::vector。
-             * @return 实际写入的字节数。如果成功写入且在段范围内，返回 data.size()；如果 offset 或 offset + data.size() 超出段范围，返回 0。
+             * @return 实际写入的字节数。offset >= 段大小时返回 0；offset + data.size() 超出段范围时截断至段尾并返回实际写入字节数。
              */
             size_t Write(size_t offset, const std::vector<uint8_t> &data);
 
@@ -373,10 +375,10 @@ namespace LSX_LIB {
              * @param offset 读取的起始偏移量（从 0 开始）。
              * @param buffer 指向用于存储读取数据的缓冲区。
              * @param size 要读取的最大字节数。
-             * @return 实际读取的字节数。如果成功读取且在段范围内，返回 size；如果 offset 或 offset + size 超出段范围，返回 0。
+             * @return 实际读取的字节数。offset >= 段大小时返回 0；offset + size 超出段范围时截断至段尾并返回实际读取字节数。
              */
             // Read data from the shared memory segment at a given offset
-            // Returns number of bytes read (equal to size if successful within bounds, 0 otherwise)
+            // Returns number of bytes read (truncated at segment end; 0 if offset >= size)
             size_t Read(size_t offset, uint8_t *buffer, size_t size) const;
 
             /**
@@ -386,7 +388,7 @@ namespace LSX_LIB {
              *
              * @param offset 读取的起始偏移量（从 0 开始）。
              * @param size 要读取的字节数。
-             * @return 包含读取数据的 std::vector。如果 offset 或 offset + size 超出段范围，返回一个空的 vector。
+             * @return 包含读取数据的 std::vector。offset >= 段大小时返回空 vector；offset + size 超出段范围时截断至段尾。
              */
             std::vector<uint8_t> Read(size_t offset, size_t size) const;
 

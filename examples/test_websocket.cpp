@@ -11,7 +11,10 @@
 #endif
 #include <type_traits>
 
+#include <condition_variable>
+#include <cstring>
 #include <future>
+#include <mutex>
 #include <utility>
 
 using namespace LSX_LIB::DataTransfer::WebSocket;
@@ -174,23 +177,29 @@ LSX_TEST(WebSocket, EnforcesMessageLimitAndRejectsInvalidLocalText) {
     server.get();
 }
 
-LSX_TEST(WebSocket, ReceiveDeadlineClosesSession) {
+LSX_TEST(WebSocket, ReceiveIdleTimeoutKeepsSession) {
     ServerOptions options;
     options.session.timeout = 2s;
     auto listener = take(Listener::listen(options));
     auto c = clientFor(listener);
-    std::promise<void> idle;
-    auto idleFuture = idle.get_future();
+    std::promise<void> sendLater;
+    auto sendFuture = sendLater.get_future();
     auto server = std::async(std::launch::async, [&] {
         auto s = take(listener.accept());
-        LSX_EXPECT_TRUE(idleFuture.wait_for(2s) == std::future_status::ready);
+        LSX_EXPECT_TRUE(sendFuture.wait_for(2s) == std::future_status::ready);
+        require(s.sendText("after-idle"));
+        LSX_EXPECT_EQ(take(s.receive()).type, MessageType::Closed);
     });
     c.session.timeout = 250ms;
     auto client = take(Session::connect(c));
     auto result = client.receive();
-    idle.set_value();
     expectError(std::move(result), ErrorCode::Timeout);
-    LSX_EXPECT_TRUE(!client.isOpen());
+    LSX_EXPECT_TRUE(client.isOpen());
+    sendLater.set_value();
+    auto msg = take(client.receive());
+    LSX_EXPECT_EQ(msg.type, MessageType::Text);
+    LSX_EXPECT_EQ(msg.payload, "after-idle");
+    require(client.close());
     server.get();
 }
 
@@ -307,4 +316,77 @@ LSX_TEST(WebSocket, SessionOutlivesListenerAndServerInitiatesClose) {
     LSX_EXPECT_EQ(close.closeCode, 1000);
     LSX_EXPECT_TRUE(!incoming.isOpen());
     server.get();
+}
+
+LSX_TEST(WebSocket, PingCustomCloseAndByteStreamAttach) {
+    // Pair of in-memory synchronous ByteStreams for testing wss://-style attachment.
+    struct Pipe {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::string data;
+        bool closed = false;
+    };
+    struct MemStream : ByteStream {
+        std::shared_ptr<Pipe> rx, tx;
+        bool open = true;
+        MemStream(std::shared_ptr<Pipe> r, std::shared_ptr<Pipe> t) : rx(std::move(r)), tx(std::move(t)) {}
+        bool isOpen() const noexcept override { return open && !tx->closed; }
+        void close() noexcept override {
+            open = false;
+            std::lock_guard<std::mutex> lock(tx->mtx);
+            tx->closed = true;
+            tx->cv.notify_all();
+            std::lock_guard<std::mutex> rlock(rx->mtx);
+            rx->closed = true;
+            rx->cv.notify_all();
+        }
+        Result<void> waitReadable(std::chrono::steady_clock::time_point deadline) override {
+            std::unique_lock<std::mutex> lock(rx->mtx);
+            if (!rx->cv.wait_until(lock, deadline, [&] { return !rx->data.empty() || rx->closed; })) {
+                return LSX_LIB::Result::Err(Error{ErrorCode::Timeout, "timeout"});
+            }
+            return {};
+        }
+        Result<std::size_t> readSome(void* dst, std::size_t cap, std::chrono::steady_clock::time_point deadline) override {
+            std::unique_lock<std::mutex> lock(rx->mtx);
+            if (!rx->cv.wait_until(lock, deadline, [&] { return !rx->data.empty() || rx->closed; })) {
+                return LSX_LIB::Result::Err(Error{ErrorCode::Timeout, "timeout"});
+            }
+            if (rx->data.empty()) return LSX_LIB::Result::Err(Error{ErrorCode::Io, "closed"});
+            const std::size_t n = std::min(cap, rx->data.size());
+            std::memcpy(dst, rx->data.data(), n);
+            rx->data.erase(0, n);
+            return LSX_LIB::Result::Ok(n);
+        }
+        Result<void> writeAll(const void* src, std::size_t len, std::chrono::steady_clock::time_point) override {
+            std::lock_guard<std::mutex> lock(tx->mtx);
+            if (tx->closed) return LSX_LIB::Result::Err(Error{ErrorCode::Io, "closed"});
+            tx->data.append(static_cast<const char*>(src), len);
+            tx->cv.notify_all();
+            return {};
+        }
+    };
+    auto c2s = std::make_shared<Pipe>();
+    auto s2c = std::make_shared<Pipe>();
+    ClientOptions co; co.host = "example.test"; co.port = 443; co.target = "/ws";
+    ServerOptions so; so.target = "/ws";
+
+    auto serverTask = std::async(std::launch::async, [&] {
+        auto s = take(Session::attachServer(std::make_unique<MemStream>(c2s, s2c), so));
+        auto msg = take(s.receive()); // Auto-replies Pong to client's Ping and returns "hello"
+        LSX_EXPECT_EQ(msg.type, MessageType::Text);
+        LSX_EXPECT_EQ(msg.payload, "hello");
+        auto cl = take(s.receive());
+        LSX_EXPECT_EQ(cl.type, MessageType::Closed);
+        LSX_EXPECT_EQ(cl.closeCode, 1001);
+        LSX_EXPECT_EQ(cl.payload, "bye");
+    });
+
+    auto c = take(Session::attachClient(std::make_unique<MemStream>(s2c, c2s), co));
+    LSX_EXPECT_TRUE(c.sendPing("ping").isOk());
+    LSX_EXPECT_TRUE(c.sendText("hello").isOk());
+    // Invalid close code rejected
+    LSX_EXPECT_TRUE(c.close(1005, "").isErr());
+    LSX_EXPECT_TRUE(c.close(1001, "bye").isOk());
+    serverTask.get();
 }

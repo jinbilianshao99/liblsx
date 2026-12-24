@@ -588,3 +588,51 @@ LSX_TEST(ConfigStore, InvalidNamesNeverMutateOrNotify) {
     LSX_EXPECT_TRUE(restored.loadFromString(original).isOk());
     LSX_EXPECT_EQ(restored.getString("板卡", "端口"), std::string("a=b"));
 }
+
+LSX_TEST(ConfigStore, BomSectionCommentsTryGetAndLoadLimit) {
+    ConfigStore cfg;
+    const std::string bomIni = "\xEF\xBB\xBF[server] ; note\nport = 8080\nenabled = true\nratio = 1.5\n"
+                               "bad_int = 123abc\nbad_bool = maybe\ntiny = 1e-310\nname = hello\n";
+    LSX_EXPECT_TRUE(cfg.loadFromString(bomIni).isOk());
+    LSX_EXPECT_TRUE(cfg.hasSection("server"));
+    LSX_EXPECT_EQ(cfg.tryGet<int>("server", "port").value_or(-1), 8080);
+    LSX_EXPECT_TRUE(cfg.tryGet<bool>("server", "enabled").value_or(false));
+    LSX_EXPECT_EQ(cfg.tryGet<double>("server", "ratio").value_or(0.0), 1.5);
+    LSX_EXPECT_EQ(cfg.tryGet<std::string>("server", "name").value_or(""), std::string("hello"));
+    LSX_EXPECT_TRUE(!cfg.tryGet<int>("server", "missing").has_value());
+    LSX_EXPECT_TRUE(!cfg.tryGet<int>("server", "bad_int").has_value());
+    LSX_EXPECT_TRUE(!cfg.tryGet<bool>("server", "bad_bool").has_value());
+    LSX_EXPECT_TRUE(cfg.getDouble("server", "tiny", 0.0) != 0.0);
+
+    ConfigStore bad;
+    LSX_EXPECT_TRUE(bad.loadFromString("[a]b\nx = 1\n").isErr());
+
+    example::TemporaryFile file;
+    LSX_EXPECT_TRUE(cfg.save(file.path).isOk());
+    LSX_EXPECT_TRUE(cfg.load(file.path, 8).isErr());
+    LSX_EXPECT_TRUE(cfg.load(file.path, 4096).isOk());
+}
+
+LSX_TEST(ConfigStore, SaveLongFilenamePosix) {
+#ifdef _WIN32
+    LSX_SKIP("POSIX NAME_MAX test");
+#else
+    char tmpl[] = "/tmp/liblsx-cfg-XXXXXX";
+    if (!::mkdtemp(tmpl)) LSX_SKIP("Unable to create temp directory");
+    const long limit = ::pathconf(tmpl, _PC_NAME_MAX);
+    if (limit < 250 || limit > 65536) {
+        ::rmdir(tmpl);
+        LSX_SKIP("Filesystem NAME_MAX < 250");
+    }
+    const std::string path = std::string(tmpl) + "/" + std::string(250, 'c');
+    ConfigStore cfg;
+    cfg.set("app", "k", "v");
+    const auto saved = cfg.save(path);
+    ConfigStore loaded;
+    const auto read = loaded.load(path);
+    std::remove(path.c_str());
+    ::rmdir(tmpl);
+    LSX_EXPECT_TRUE(saved.isOk() && read.isOk());
+    LSX_EXPECT_EQ(loaded.getString("app", "k"), std::string("v"));
+#endif
+}

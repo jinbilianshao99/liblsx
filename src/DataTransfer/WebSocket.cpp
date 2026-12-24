@@ -146,7 +146,7 @@ Result<void> appendFrame(Wire& wire, bool client, const Frame& frame, std::strin
     return {};
 }
 
-Result<void> writeFrame(Socket& socket, bool client, Byte opcode, std::string_view data, Deadline end) {
+Result<void> writeFrame(ByteStream& stream, bool client, Byte opcode, std::string_view data, Deadline end) {
     // The public API sends a single complete message. Large client writes
     // mask bounded slices; don't duplicate the caller's entire buffer.
     std::array<Byte, 4096> packet;
@@ -165,11 +165,11 @@ Result<void> writeFrame(Socket& socket, bool client, Byte opcode, std::string_vi
     if (!client) {
         if (data.size() <= packet.size() - n) {
             if (!data.empty()) std::memcpy(packet.data() + n, data.data(), data.size());
-            return socket.writeAll(packet.data(), n + data.size(), end);
+            return stream.writeAll(packet.data(), n + data.size(), end);
         }
-        auto r = socket.writeAll(packet.data(), n, end);
+        auto r = stream.writeAll(packet.data(), n, end);
         if (r.isErr()) return r;
-        return socket.writeAll(data.data(), data.size(), end);
+        return stream.writeAll(data.data(), data.size(), end);
     }
     std::array<Byte, 4> mask;
     if (!randomBytes(mask.data(), mask.size()))
@@ -181,7 +181,7 @@ Result<void> writeFrame(Socket& socket, bool client, Byte opcode, std::string_vi
         const auto count = std::min(packet.size() - n, data.size() - offset);
         for (std::size_t i = 0; i < count; ++i)
             packet[n + i] = static_cast<Byte>(data[offset + i]) ^ mask[(offset + i) % 4];
-        auto r = socket.writeAll(packet.data(), n + count, end);
+        auto r = stream.writeAll(packet.data(), n + count, end);
         if (r.isErr()) return r;
         n = 0;
         offset += count;
@@ -193,9 +193,9 @@ Result<void> writeFrame(Socket& socket, bool client, Byte opcode, std::string_vi
 // exception while assembling the message. Local precondition errors are
 // checked before constructing this guard and leave the session usable.
 struct AbortUnlessComplete {
-    Socket& socket;
+    ByteStream& stream;
     bool complete = false;
-    ~AbortUnlessComplete() { if (!complete) socket.reset(); }
+    ~AbortUnlessComplete() { if (!complete) stream.close(); }
 };
 } // namespace
 
@@ -203,14 +203,18 @@ struct Session::Impl {
     Wire wire;
     Options options;
     bool client;
+    bool idleTimeout = false;
     explicit Impl(Options o, bool isClient) : options(o), client(isClient) {}
+    explicit Impl(std::unique_ptr<ByteStream> s, Options o, bool isClient)
+        : wire(std::move(s)), options(o), client(isClient) {}
 
     Result<Message> readMessage(Deadline end, bool closing) {
+        idleTimeout = false;
         const auto fail = [&](std::uint16_t code, Error error) -> Result<Message> {
             if (!closing) {
                 const char status[] = {static_cast<char>(code >> 8), static_cast<char>(code & 255)};
                 // A failed close must not obscure the original diagnostic.
-                (void)writeFrame(wire.socket, client, Close, {status, 2}, end);
+                (void)writeFrame(wire.stream(), client, Close, {status, 2}, end);
             }
             return Err(std::move(error));
         };
@@ -218,6 +222,13 @@ struct Session::Impl {
         Message message{MessageType::Binary, {}, 0};
         bool fragmented = false;
         for (;;) {
+            if (!fragmented && message.payload.empty() && !wire.buffered()) {
+                auto ready = wire.stream().waitReadable(end);
+                if (ready.isErr()) {
+                    if (ready.error().code == ErrorCode::Timeout) idleTimeout = true;
+                    return Err(std::move(ready).error());
+                }
+            }
             auto header = readFrameHeader(wire, client, end);
             if (header.isErr()) {
                 if (header.error().code == ErrorCode::Protocol)
@@ -230,8 +241,10 @@ struct Session::Impl {
                 auto r = appendFrame(wire, client, frame, control, end);
                 if (r.isErr()) return Err(std::move(r).error());
                 if (frame.opcode == Ping) {
-                    r = writeFrame(wire.socket, client, Pong, control, end);
-                    if (r.isErr()) return Err(std::move(r).error());
+                    if (!closing) {
+                        r = writeFrame(wire.stream(), client, Pong, control, end);
+                        if (r.isErr()) return Err(std::move(r).error());
+                    }
                     continue;
                 }
                 if (frame.opcode == Pong) continue;
@@ -248,7 +261,7 @@ struct Session::Impl {
                         return fail(1007, {ErrorCode::Protocol, "invalid UTF-8 close reason"});
                 }
                 if (!closing) {
-                    r = writeFrame(wire.socket, client, Close, control, end);
+                    r = writeFrame(wire.stream(), client, Close, control, end);
                     if (r.isErr()) return Err(std::move(r).error());
                 }
                 if (code) control.erase(0, 2);
@@ -268,8 +281,8 @@ struct Session::Impl {
             // A valid UTF-8 sequence may straddle multiple fragments.
             if (message.type == MessageType::Text && !validUtf8(message.payload))
                 return fail(1007, {ErrorCode::Protocol, "invalid UTF-8 text"});
-            if (Clock::now() >= end) return timedOut();
             if (!closing) return Ok(std::move(message));
+            if (Clock::now() >= end) return timedOut();
             // Ignore messages already in flight while waiting for the peer's close.
             message.payload.clear();
         }
@@ -298,8 +311,16 @@ Result<Session> Session::connect(const ClientOptions& o) {
     if (r.isErr()) return Err(std::move(r).error());
 
     auto impl = std::make_unique<Impl>(o.session, true);
-    for (auto* addr = addresses.first; addr; addr = addr->ai_next) {
-        r = impl->wire.socket.connectTo(*addr, end);
+    auto* rawSocket = impl->wire.rawSocket();
+    std::size_t totalCandidates = 0;
+    for (auto* addr = addresses.first; addr; addr = addr->ai_next) ++totalCandidates;
+    std::size_t remainingCandidates = totalCandidates;
+    for (auto* addr = addresses.first; addr; addr = addr->ai_next, --remainingCandidates) {
+        const auto now = Clock::now();
+        if (now >= end) break;
+        const auto budget = (end - now) / static_cast<std::int64_t>(remainingCandidates);
+        const auto attemptEnd = remainingCandidates > 1 ? (now + budget) : end;
+        r = rawSocket->connectTo(*addr, attemptEnd);
         if (r.isOk() || Clock::now() >= end) break;
     }
     if (r.isErr()) return Err(std::move(r).error());
@@ -308,7 +329,33 @@ Result<Session> Session::connect(const ClientOptions& o) {
     return Ok(Session(std::move(impl)));
 }
 
-bool Session::isOpen() const noexcept { return impl_ && impl_->wire.socket.open(); }
+Result<Session> Session::attachClient(std::unique_ptr<ByteStream> stream, const ClientOptions& o) {
+    if (!stream || !stream->isOpen())
+        return failure(ErrorCode::InvalidArgument, "ByteStream is null or closed");
+    if (!validOptions(o.session) || !validHost(o.host) || !o.port || !validTarget(o.target) ||
+        o.origin.size() > 4096 || !visibleAscii(o.origin))
+        return failure(ErrorCode::InvalidArgument, "invalid WebSocket client options");
+    const auto end = Clock::now() + o.session.timeout;
+    auto impl = std::make_unique<Impl>(std::move(stream), o.session, true);
+    auto r = clientUpgrade(impl->wire, o, end);
+    if (r.isErr()) return Err(std::move(r).error());
+    return Ok(Session(std::move(impl)));
+}
+
+Result<Session> Session::attachServer(std::unique_ptr<ByteStream> stream, const ServerOptions& o) {
+    if (!stream || !stream->isOpen())
+        return failure(ErrorCode::InvalidArgument, "ByteStream is null or closed");
+    if (!validOptions(o.session) || !validTarget(o.target) ||
+        o.allowedOrigin.size() > 4096 || !visibleAscii(o.allowedOrigin))
+        return failure(ErrorCode::InvalidArgument, "invalid WebSocket server options");
+    const auto end = Clock::now() + o.session.timeout;
+    auto impl = std::make_unique<Impl>(std::move(stream), o.session, false);
+    auto r = serverUpgrade(impl->wire, o, end);
+    if (r.isErr()) return Err(std::move(r).error());
+    return Ok(Session(std::move(impl)));
+}
+
+bool Session::isOpen() const noexcept { return impl_ && impl_->wire.isOpen(); }
 
 Result<void> Session::send(std::string_view bytes, bool text) {
     if (!isOpen()) return failure(ErrorCode::NotOpen, "WebSocket session is closed");
@@ -316,9 +363,9 @@ Result<void> Session::send(std::string_view bytes, bool text) {
         return failure(ErrorCode::MessageTooLarge, "outgoing message exceeds the configured limit");
     if (text && !validUtf8(bytes))
         return failure(ErrorCode::InvalidArgument, "text must be valid UTF-8");
-    auto& socket = impl_->wire.socket;
-    AbortUnlessComplete guard{socket};
-    auto r = writeFrame(socket, impl_->client, text ? Text : Binary, bytes,
+    auto& stream = impl_->wire.stream();
+    AbortUnlessComplete guard{stream};
+    auto r = writeFrame(stream, impl_->client, text ? Text : Binary, bytes,
                         Clock::now() + impl_->options.timeout);
     guard.complete = r.isOk();
     return r;
@@ -327,20 +374,45 @@ Result<void> Session::send(std::string_view bytes, bool text) {
 Result<void> Session::sendText(std::string_view text) { return send(text, true); }
 Result<void> Session::sendBinary(std::string_view bytes) { return send(bytes, false); }
 
+Result<void> Session::sendPing(std::string_view payload) {
+    if (!isOpen()) return failure(ErrorCode::NotOpen, "WebSocket session is closed");
+    if (payload.size() > 125)
+        return failure(ErrorCode::InvalidArgument, "ping payload must be at most 125 bytes");
+    auto& stream = impl_->wire.stream();
+    AbortUnlessComplete guard{stream};
+    auto r = writeFrame(stream, impl_->client, Ping, payload,
+                        Clock::now() + impl_->options.timeout);
+    guard.complete = r.isOk();
+    return r;
+}
+
 Result<Message> Session::receive() {
     if (!isOpen()) return failure(ErrorCode::NotOpen, "WebSocket session is closed");
-    AbortUnlessComplete guard{impl_->wire.socket};
+    AbortUnlessComplete guard{impl_->wire.stream()};
     auto r = impl_->readMessage(Clock::now() + impl_->options.timeout, false);
-    guard.complete = r.isOk() && r.value().type != MessageType::Closed;
+    guard.complete = (r.isOk() && r.value().type != MessageType::Closed) || impl_->idleTimeout;
     return r;
 }
 
 Result<void> Session::close() {
+    return close(1000, {});
+}
+
+Result<void> Session::close(std::uint16_t code, std::string_view reason) {
     if (!isOpen()) return {};
-    auto& socket = impl_->wire.socket;
-    AbortUnlessComplete guard{socket};
+    if (!validCloseStatus(code))
+        return failure(ErrorCode::InvalidArgument, "invalid close status code");
+    if (reason.size() > 123 || !validUtf8(reason))
+        return failure(ErrorCode::InvalidArgument, "invalid close reason");
+    std::string payload;
+    payload.reserve(2 + reason.size());
+    payload.push_back(static_cast<char>((code >> 8) & 0xff));
+    payload.push_back(static_cast<char>(code & 0xff));
+    payload.append(reason.data(), reason.size());
+    auto& stream = impl_->wire.stream();
+    AbortUnlessComplete guard{stream};
     const auto end = Clock::now() + impl_->options.timeout;
-    auto r = writeFrame(socket, impl_->client, Close, {"\x03\xe8", 2}, end); // normal, 1000
+    auto r = writeFrame(stream, impl_->client, Close, payload, end);
     if (r.isErr()) return r;
     auto peer = impl_->readMessage(end, true);
     if (peer.isErr()) return Err(std::move(peer).error());
@@ -382,7 +454,7 @@ Result<Session> Listener::accept() {
     const auto& options = impl_->options;
     const auto end = Clock::now() + options.session.timeout;
     auto peer = std::make_unique<Session::Impl>(options.session, false);
-    auto r = impl_->socket.acceptInto(peer->wire.socket, end);
+    auto r = impl_->socket.acceptInto(*peer->wire.rawSocket(), end);
     if (r.isErr()) return Err(std::move(r).error());
     r = serverUpgrade(peer->wire, options, end);
     if (r.isErr()) return Err(std::move(r).error());

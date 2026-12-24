@@ -1,18 +1,16 @@
 #include "UdpClient.h"
 #include "EndpointText.h"
 #include "UdpRead.h"
+#include "SocketTimeout.h"
+#include <algorithm>
 #include <cstring>
 #include <limits>
-#include <algorithm>
-
-#include "SocketTimeout.h"
 
 namespace LSX_LIB::DataTransfer
 {
     UdpClient::UdpClient(const std::string& ip, uint16_t port)
     {
 #ifdef _WIN32
-        // 明确引用初始化符号，避免静态链接器丢弃独立初始化单元。
         (void)detail::ensureWinsock();
 #endif
         std::memset(&serverAddr, 0, sizeof(serverAddr));
@@ -22,42 +20,57 @@ namespace LSX_LIB::DataTransfer
                       inet_pton(AF_INET, ip.c_str(), &serverAddr.sin_addr) == 1;
     }
 
-    bool UdpClient::create()
+    bool UdpClient::createUnlocked(bool enableBroadcast)
     {
-#ifdef _WIN32
-        if (!detail::ensureWinsock()) return false;
-#endif
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx);
         if (!addr_valid_)
         {
             std::lock_guard<std::mutex> lock_err(g_error_mutex);
             std::cerr << "[LIBLSX] UdpClient::create: invalid destination IPv4 address or port (expected 1-65535)" << std::endl;
             return false;
-        } // 锁定互斥锁
+        }
 
-#ifdef _WIN32
-        if (sockfd != INVALID_SOCKET) return true;
-#else
-        if (sockfd >= 0) return true;
-#endif
+        if (sockfd != detail::invalidHandle) return true;
         auto pending = std::make_shared<detail::SocketSession>();
 
 #ifdef _WIN32
-  sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (sockfd == INVALID_SOCKET) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpClient::create: socket failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
+        sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sockfd == INVALID_SOCKET) {
+            std::lock_guard<std::mutex> lock_err(g_error_mutex);
+            std::cerr << "[LIBLSX] UdpClient::create: socket failed. Error: " << WSAGetLastError() << std::endl;
+            return false;
+        }
+        detail::disableUdpConnReset(sockfd);
+        if (!detail::setSocketNonblocking(sockfd, true)) {
+            closeUnlocked();
+            return false;
+        }
 #else
-        sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, 0);
         if (sockfd < 0)
         {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
+            std::lock_guard<std::mutex> lock_err(g_error_mutex);
             std::cerr << "[LIBLSX] UdpClient::create: socket failed. Error: " << strerror(errno) << std::endl;
             return false;
         }
 #endif
+        if (enableBroadcast)
+        {
+            int opt = 1;
+            if (::setsockopt(sockfd, SOL_SOCKET, SO_BROADCAST,
+                             reinterpret_cast<const char*>(&opt), sizeof(opt)) < 0)
+            {
+                std::lock_guard<std::mutex> lock_err(g_error_mutex);
+                std::cerr << "[LIBLSX] UdpBroadcast::create: setsockopt(SO_BROADCAST) failed. Error: "
+#ifdef _WIN32
+                          << WSAGetLastError()
+#else
+                          << strerror(errno)
+#endif
+                          << std::endl;
+                closeUnlocked();
+                return false;
+            }
+        }
         if (!detail::applyTimeouts(sockfd, sendTimeoutMs_, receiveTimeoutMs_))
         {
             closeUnlocked();
@@ -68,28 +81,33 @@ namespace LSX_LIB::DataTransfer
         return true;
     }
 
+    bool UdpClient::create()
+    {
+#ifdef _WIN32
+        if (!detail::ensureWinsock()) return false;
+#endif
+        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx);
+        return createUnlocked(false);
+    }
+
     bool UdpClient::send(const uint8_t* data, size_t size)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
+        std::shared_ptr<detail::SocketSession> session;
+        sockaddr_in dest{};
+        int timeout = -1;
         {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
+            std::lock_guard<std::mutex> lock(mtx);
+            session = session_;
+            dest = serverAddr;
+            timeout = sendTimeoutMs_;
+        }
+        if (!session)
+        {
+            std::lock_guard<std::mutex> lock_err(g_error_mutex);
             std::cerr << "[LIBLSX] UdpClient::send: Socket not created or closed." << std::endl;
             return false;
         }
-
-        // UDP 保留报文边界：包括长度为零的报文，每次调用只发一份。
-        if ((!data && size != 0) || size > 65507u) return false;
-        const char empty = 0;
-        const auto sent = ::sendto(sockfd, data ? reinterpret_cast<const char*>(data) : &empty,
-                                   static_cast<int>(size), 0,
-                                   reinterpret_cast<const sockaddr*>(&serverAddr), sizeof(serverAddr));
-        return sent >= 0 && static_cast<size_t>(sent) == size;
+        return detail::sendDatagram(session, data, size, dest, timeout);
     }
 
     int UdpClient::receive(uint8_t* buffer, size_t size)
@@ -109,30 +127,31 @@ namespace LSX_LIB::DataTransfer
 
     void UdpClient::close()
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
+        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx);
         closeUnlocked();
     }
 
     void UdpClient::closeUnlocked()
     {
-        // 调用方已持有 mtx（close() 或 create() 错误路径），此处不可再加锁。
         detail::detach(session_, sockfd, false);
     }
 
     UdpClient::~UdpClient()
     {
-        close(); // 确保在析构时调用 close
+        close();
     }
 
     bool UdpClient::setSendTimeout(int timeout_ms)
     {
         std::lock_guard<std::mutex> lock(mtx);
+        if (timeout_ms < -1) return false;
         return detail::configureTimeout(sockfd, SO_SNDTIMEO, timeout_ms, sendTimeoutMs_);
     }
 
     bool UdpClient::setReceiveTimeout(int timeout_ms)
     {
         std::lock_guard<std::mutex> lock(mtx);
+        if (timeout_ms < -1) return false;
         return detail::configureTimeout(sockfd, SO_RCVTIMEO, timeout_ms, receiveTimeoutMs_);
     }
-} // namespace LSX_LIB
+} // namespace LSX_LIB::DataTransfer

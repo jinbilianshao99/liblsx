@@ -44,17 +44,22 @@ namespace LSX_LIB::DataTransfer
         auto pending = std::make_shared<detail::SocketSession>();
 
 #ifdef _WIN32
-  sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (sockfd == INVALID_SOCKET) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpMulticast::create: socket failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
+        sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sockfd == INVALID_SOCKET) {
+            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
+            std::cerr << "[LIBLSX] UdpMulticast::create: socket failed. Error: " << WSAGetLastError() << std::endl;
+            return false;
+        }
+        detail::disableUdpConnReset(sockfd);
+        if (!detail::setSocketNonblocking(sockfd, true)) {
+            closeUnlocked();
+            return false;
+        }
 #else
-        sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, 0);
         if (sockfd < 0)
         {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
+            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
             std::cerr << "[LIBLSX] UdpMulticast::create: socket failed. Error: " << strerror(errno) << std::endl;
             return false;
         }
@@ -147,26 +152,22 @@ namespace LSX_LIB::DataTransfer
 
     bool UdpMulticast::send(const uint8_t* data, size_t size)
     {
-        LSX_LIB::LockManager::LockGuard<std::mutex> lock(mtx); // 锁定互斥锁
-
-#ifdef _WIN32
-        if (sockfd == INVALID_SOCKET)
-#else
-        if (sockfd < 0)
-#endif
+        std::shared_ptr<detail::SocketSession> session;
+        sockaddr_in dest{};
+        int timeout = -1;
         {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
+            std::lock_guard<std::mutex> lock(mtx);
+            session = session_;
+            dest = groupAddr;
+            timeout = sendTimeoutMs_;
+        }
+        if (!session)
+        {
+            std::lock_guard<std::mutex> lock_err(g_error_mutex);
             std::cerr << "[LIBLSX] UdpMulticast::send: Socket not created or closed." << std::endl;
             return false;
         }
-
-        // UDP 保留报文边界：包括长度为零的报文，每次调用只发一份。
-        if ((!data && size != 0) || size > 65507u) return false;
-        const char empty = 0;
-        const auto sent = ::sendto(sockfd, data ? reinterpret_cast<const char*>(data) : &empty,
-                                   static_cast<int>(size), 0,
-                                   reinterpret_cast<const sockaddr*>(&groupAddr), sizeof(groupAddr));
-        return sent >= 0 && static_cast<size_t>(sent) == size;
+        return detail::sendDatagram(session, data, size, dest, timeout);
     }
 
     int UdpMulticast::receive(uint8_t* buffer, size_t size)

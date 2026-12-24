@@ -10,13 +10,13 @@ namespace LSX_LIB::Thread
     {
         stop();
         // 工作者独立持有控制块和任务，自析构后仍能完成退出。
-        if (current_worker_ == this && worker_.joinable())
+        if (current_control_ == control_.get() && worker_.joinable())
             worker_.detach();
     }
 
     void ThreadWrapper::start(bool)
     {
-        if (current_worker_ == this) return;
+        if (current_control_ == control_.get()) return;
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
         startLocked();
     }
@@ -41,9 +41,10 @@ namespace LSX_LIB::Thread
         control_->state_.store(ThreadState::RUNNING);
         try
         {
-            worker_ = std::thread([identity = this, control = control_, task = task_] {
-                current_worker_ = identity;
+            worker_ = std::thread([control = control_, task = task_] {
+                current_control_ = control.get();
                 threadFunc(*control, *task);
+                current_control_ = nullptr;
             });
         }
         catch (...)
@@ -70,7 +71,7 @@ namespace LSX_LIB::Thread
     void ThreadWrapper::stop()
     {
         std::shared_ptr<std::function<void()>> retired;
-        if (current_worker_ == this)
+        if (current_control_ == control_.get())
         {
             requestStop(&retired); // 当前工作线程仍持有运行中的任务。
             return;
@@ -111,7 +112,7 @@ namespace LSX_LIB::Thread
 
     void ThreadWrapper::restart(bool)
     {
-        if (current_worker_ == this) return;
+        if (current_control_ == control_.get()) return;
         // 先声明持有者，确保即使抛出异常也先释放生命周期锁。
         std::shared_ptr<std::function<void()>> saved;
         std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);

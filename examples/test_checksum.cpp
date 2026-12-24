@@ -125,3 +125,32 @@ LSX_TEST(Checksum, EmptyAndWrappingSums) {
     LSX_EXPECT_EQ(xor8(nullptr, 0), 0);
     LSX_EXPECT_EQ(fletcher16(nullptr, 0), 0);
 }
+
+LSX_TEST(Checksum, Crc32cAndOptimizedEquivalence) {
+    auto d = bytes("123456789");
+    LSX_EXPECT_EQ(Crc32c::calc(d.data(), d.size()), std::uint32_t(0xE3069283u));
+    checkSplits<Crc32c>(0u, 0xE3069283u);
+
+    // Compare block-reduced fletcher16 against reference byte-by-byte formula on lengths 0..256
+    std::vector<std::uint8_t> buf(300);
+    for (std::size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<std::uint8_t>((i * 37 + 13) & 0xFF);
+    for (std::size_t n = 0; n <= 256; ++n) {
+        std::uint32_t s1 = 0, s2 = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            s1 = (s1 + buf[i]) % 255u;
+            s2 = (s2 + s1) % 255u;
+        }
+        const auto ref = static_cast<std::uint16_t>((s2 << 8) | s1);
+        LSX_EXPECT_EQ(fletcher16(buf.data(), n), ref);
+    }
+
+    // Check unaligned slicing-by-4 CRC32 against single-byte updates
+    for (std::size_t off = 0; off < 4; ++off) {
+        for (std::size_t len = 0; len <= 128; ++len) {
+            Crc32 bulk, single;
+            bulk.update(buf.data() + off, len);
+            for (std::size_t i = 0; i < len; ++i) single.update(buf.data() + off + i, 1);
+            LSX_EXPECT_EQ(bulk.value(), single.value());
+        }
+    }
+}

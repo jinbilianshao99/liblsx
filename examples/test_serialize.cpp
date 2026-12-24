@@ -500,3 +500,30 @@ LSX_TEST(Serialize, FixedFieldSizeContractIsCheckedBeforeKeyWrite) {
     LSX_EXPECT_EQ(r.readField().varint, 1u);
     LSX_EXPECT_TRUE(!r.fail() && r.remaining() == 0);
 }
+
+LSX_TEST(Serialize, FixedWriterZeroCopyViewsAndEndian16) {
+    std::uint8_t raw[16]{};
+    FixedBinaryWriter fw(raw, sizeof(raw));
+    LSX_EXPECT_TRUE(fw.writeU16(0x80FFu));
+    LSX_EXPECT_TRUE(fw.writeString("hello"));
+    LSX_EXPECT_TRUE(!fw.writeU64(0x123456789ABCDEF0ULL) || fw.size() <= sizeof(raw));
+
+    BinaryReader r(fw.data(), fw.size());
+    LSX_EXPECT_EQ(r.readU16(), std::uint16_t(0x80FFu));
+    std::string_view sv;
+    LSX_EXPECT_TRUE(r.readStringView(sv));
+    LSX_EXPECT_EQ(sv, std::string_view("hello"));
+
+    // Zero-copy view points directly into source buffer
+    const std::uint8_t* ptr = nullptr;
+    std::size_t len = 0;
+    BinaryWriter w;
+    const std::uint8_t payload[] = {0xDE, 0xAD, 0xBE, 0xEF};
+    w.writeBytes(payload, sizeof(payload));
+    BinaryReader r2(w.data());
+    LSX_EXPECT_TRUE(r2.readBytesView(ptr, len));
+    LSX_EXPECT_EQ(len, 4u);
+    LSX_EXPECT_TRUE(ptr >= w.data().data() && ptr < w.data().data() + w.data().size());
+    LSX_EXPECT_EQ(ptr[0], 0xDE);
+    LSX_EXPECT_EQ(ptr[3], 0xEF);
+}

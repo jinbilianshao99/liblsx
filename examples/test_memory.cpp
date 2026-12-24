@@ -28,6 +28,8 @@
 #include "Buffer.h"
 #include "Pipe.h"
 #include "FIFO.h"
+#include "MemoryManagement/ByteRing.h"
+#include "MemoryManagement/AtomicByteRing.h"
 #include "CircularQueue.h"
 #include "CircularFixedSizeQueue.h"
 #include "FixedSizeQueue.h"
@@ -399,6 +401,21 @@ LSX_TEST(BRAMMapper, RejectsInvalidRangeBeforeMapping) {
     catch (const std::invalid_argument&) { empty = true; }
     LSX_EXPECT_TRUE(negative && empty);
 }
+
+LSX_TEST(BRAMMapper, HighPhysicalAddressIsNotRejectedAsNegative) {
+    if (::geteuid() == 0) LSX_SKIP("Skip /dev/mem probe when running as root");
+    bool runtimeError = false;
+    bool invalidArg = false;
+    try {
+        Memory::BRAMMapper mapper(0xF8000000u, 4);
+        (void)mapper;
+    } catch (const std::invalid_argument&) {
+        invalidArg = true;
+    } catch (const std::runtime_error&) {
+        runtimeError = true;
+    }
+    LSX_EXPECT_TRUE(runtimeError && !invalidArg);
+}
 #endif
 
 static_assert(!std::is_move_constructible_v<Memory::Buffer>);
@@ -525,4 +542,62 @@ LSX_TEST(Buffer, OverlappingRangesFollowMoveSemantics) {
     LSX_EXPECT_EQ(buffer.ReadAt(0, 5), (std::vector<std::uint8_t>{1, 1, 2, 3, 4}));
     LSX_EXPECT_EQ(buffer.ReadAt(1, buffer.GetData(), 4), 4u);
     LSX_EXPECT_EQ(buffer.ReadAt(0, 5), (std::vector<std::uint8_t>{1, 2, 3, 4, 4}));
+}
+
+LSX_TEST(ByteRing, ZeroCopySpansWrapAround) {
+    Memory::ByteRing<8> ring;
+    auto ws = ring.writeSpan();
+    LSX_EXPECT_EQ(ws.size, 8u);
+    const std::uint8_t first[] = {1, 2, 3, 4, 5, 6};
+    std::memcpy(ws.data, first, sizeof(first));
+    LSX_EXPECT_EQ(ring.commit(6), 6u);
+    auto rs = ring.readSpan();
+    LSX_EXPECT_EQ(rs.size, 6u);
+    LSX_EXPECT_EQ(ring.consume(4), 4u);
+    auto ws2 = ring.writeSpan();
+    LSX_EXPECT_EQ(ws2.size, 2u);
+    ws2.data[0] = 7;
+    ws2.data[1] = 8;
+    LSX_EXPECT_EQ(ring.commit(2), 2u);
+    auto ws3 = ring.writeSpan();
+    LSX_EXPECT_EQ(ws3.size, 4u);
+    ws3.data[0] = 9;
+    LSX_EXPECT_EQ(ring.commit(1), 1u);
+    std::uint8_t out[5]{};
+    LSX_EXPECT_EQ(ring.read(out, 5), 5u);
+    LSX_EXPECT_EQ((std::vector<std::uint8_t>(out, out + 5)), (std::vector<std::uint8_t>{5, 6, 7, 8, 9}));
+}
+
+LSX_TEST(AtomicByteRing, SpscStressIntegrity) {
+    Memory::AtomicByteRing<256> ring;
+    constexpr std::size_t kTotal = 200000;
+    std::thread producer([&] {
+        std::uint8_t buf[37];
+        std::size_t sent = 0;
+        while (sent < kTotal) {
+            const std::size_t chunk = std::min<std::size_t>(sizeof(buf), kTotal - sent);
+            for (std::size_t i = 0; i < chunk; ++i) buf[i] = static_cast<std::uint8_t>((sent + i) & 0xFF);
+            std::size_t off = 0;
+            while (off < chunk) {
+                const std::size_t w = ring.write(buf + off, chunk - off);
+                off += w;
+                if (w == 0) std::this_thread::yield();
+            }
+            sent += chunk;
+        }
+    });
+    std::uint8_t rx[29];
+    std::size_t got = 0;
+    bool ok = true;
+    while (got < kTotal) {
+        const std::size_t r = ring.read(rx, std::min<std::size_t>(sizeof(rx), kTotal - got));
+        for (std::size_t i = 0; i < r; ++i) {
+            if (rx[i] != static_cast<std::uint8_t>((got + i) & 0xFF)) { ok = false; break; }
+        }
+        got += r;
+        if (r == 0) std::this_thread::yield();
+    }
+    producer.join();
+    LSX_EXPECT_TRUE(ok);
+    LSX_EXPECT_TRUE(ring.empty());
 }

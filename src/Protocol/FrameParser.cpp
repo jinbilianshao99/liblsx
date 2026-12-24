@@ -113,13 +113,45 @@ void FrameParser::feed(const std::uint8_t* data, std::size_t len)
     if (!data) return;
     while (len != 0)
     {
-        // For plain one- or two-byte delimiters only, bytes preceding the
-        // first delimiter prefix cannot end the frame. Keep boundary bytes,
-        // escapes and callbacks in the single-byte state machine.
+        // 1. SeekHeader 快速路径：仅在有效帧缓冲且尚未匹配任何前缀时用 memchr 跳到首字节。
+        if (state_ == State::SeekHeader && !header_.empty() && matched_ == 0 &&
+            max_frame_ > 0 && header_.size() <= max_frame_ && buf_len_ < max_frame_ && len >= 8)
+        {
+            const auto* next = static_cast<const std::uint8_t*>(
+                std::memchr(data, header_.front(), len));
+            if (!next) return;
+            const auto skip = static_cast<std::size_t>(next - data);
+            data += skip;
+            len -= skip;
+        }
+        // 2. 长度模式快速路径（无转义且已知整帧总长）：批量 memcpy 剩余载荷。
+        if (use_length_ && !use_escape_ && state_ == State::InFrame &&
+            expected_total_ != 0 && buf_len_ < expected_total_ && !buf_.empty())
+        {
+            const auto need = expected_total_ - buf_len_;
+            if (len < need)
+            {
+                std::memcpy(buf_.data() + buf_len_, data, len);
+                buf_len_ += len;
+                return;
+            }
+            if (need > 1)
+            {
+                std::memcpy(buf_.data() + buf_len_, data, need - 1);
+                buf_len_ += need - 1;
+                data += need - 1;
+                len -= need - 1;
+            }
+            feed(*data++);
+            --len;
+            continue;
+        }
+        // 3. 分隔符模式快速路径（1~2 字节帧尾、无转义）：memchr 跳过非帧尾首字节。
         if (len < 8 || use_length_ || use_escape_ || ender_.empty() || ender_.size() > 2)
         {
-            for (std::size_t i = 0; i < len; ++i) feed(data[i]);
-            return;
+            feed(*data++);
+            --len;
+            continue;
         }
         if (state_ == State::InFrame && buf_len_ < max_frame_ && !buf_.empty())
         {
@@ -156,9 +188,17 @@ bool FrameParser::matchesEnder() const
 std::size_t FrameParser::declaredLength() const
 {
     std::size_t v = 0;
-    std::size_t off = header_.size() + len_offset_;
-    for (std::size_t i = 0; i < len_bytes_ && off + i < buf_len_; ++i)
-        v |= static_cast<std::size_t>(buf_[off + i]) << (i * 8);  // 小端
+    const std::size_t off = header_.size() + len_offset_;
+    if (length_big_endian_)
+    {
+        for (std::size_t i = 0; i < len_bytes_ && off + i < buf_len_; ++i)
+            v = (v << 8) | static_cast<std::size_t>(buf_[off + i]);
+    }
+    else
+    {
+        for (std::size_t i = 0; i < len_bytes_ && off + i < buf_len_; ++i)
+            v |= static_cast<std::size_t>(buf_[off + i]) << (i * 8);
+    }
     return v;
 }
 
@@ -217,6 +257,7 @@ std::size_t extractFrames(const std::uint8_t* data, std::size_t len,
                           const std::vector<std::uint8_t>& ender,
                           std::vector<std::vector<std::uint8_t>>& out)
 {
+    if (!data || len == 0) return 0;
     // 短批次也要能追踪完整帧头的匹配进度，供调用方留存尾部前缀。
     FrameParser p(std::max(len, header.size()));
     p.setHeader(header);

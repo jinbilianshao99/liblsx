@@ -6,6 +6,7 @@
 #include "IPC/IpcSocket.h"
 #include "ListenerWait.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,7 @@ struct Socket
 {
     int fd = -1;
     int wake[2]{-1, -1};
+    std::atomic_bool cancelled{false};
     std::timed_mutex reading;
     std::timed_mutex writing;
 
@@ -47,12 +49,11 @@ struct Socket
 
 namespace
 {
-/// 向 fd 应用 SO_RCVTIMEO/SO_SNDTIMEO 超时（timeout_ms <= 0 表示阻塞）
+/// 向 fd 应用 SO_RCVTIMEO 超时（timeout_ms <= 0 表示阻塞）；发送超时由 sendAll 内的 MSG_DONTWAIT + poll 控制。
 bool applySocketTimeout(int fd, int timeout_ms)
 {
     if (fd < 0) return true;
-    return DataTransfer::detail::setSocketTimeout(fd, SO_RCVTIMEO, timeout_ms) &&
-           DataTransfer::detail::setSocketTimeout(fd, SO_SNDTIMEO, timeout_ms);
+    return DataTransfer::detail::setSocketTimeout(fd, SO_RCVTIMEO, timeout_ms);
 }
 
 int openUnixSocket()
@@ -110,6 +111,7 @@ SendResult sendAll(const std::shared_ptr<detail::Socket>& socket, const std::uin
     } else {
         write.lock();
     }
+    if (socket->cancelled.load()) return {0, ECANCELED};
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
@@ -148,13 +150,18 @@ ReceiveResult receiveSome(const std::shared_ptr<detail::Socket>& socket,
     if (!socket) return {ReceiveStatus::Error, 0, ENOTCONN};
     if (!buffer || !size) return {ReceiveStatus::Error, 0, EINVAL};
     std::lock_guard<std::timed_mutex> read(socket->reading);
+    if (socket->cancelled.load()) return {ReceiveStatus::Error, 0, ECANCELED};
     ssize_t n;
     do {
         n = ::recv(socket->fd, buffer, size > INT_MAX ? INT_MAX : size, 0);
     } while (n < 0 && errno == EINTR);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return {ReceiveStatus::Timeout};
     if (n < 0) return {ReceiveStatus::Error, 0, errno};
-    if (!n) return {ReceiveStatus::PeerWriteClosed};
+    if (!n)
+    {
+        if (socket->cancelled.load()) return {ReceiveStatus::Error, 0, ECANCELED};
+        return {ReceiveStatus::PeerWriteClosed};
+    }
     return {ReceiveStatus::Data, static_cast<int>(n)};
 }
 
@@ -162,6 +169,7 @@ void disconnect(std::shared_ptr<detail::Socket>& socket)
 {
     if (socket)
     {
+        socket->cancelled.store(true);
         ::shutdown(socket->fd, SHUT_RDWR);
         socket.reset();
     }
@@ -200,7 +208,12 @@ int waitForClient(const detail::Socket& listener, const detail::AcceptDeadline& 
             return -1;
         }
 #endif
-        if (fd >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return fd;
+        if (fd >= 0) return fd;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED
+#ifdef EPROTO
+            && errno != EPROTO
+#endif
+        ) return fd;
     }
 }
 
@@ -253,7 +266,9 @@ bool IpcServer::create()
     std::lock_guard<std::mutex> lock(mtx_);
     if (listener_) return true;
     sockaddr_un addr{};
-    if (!resolveServerPath(socket_path_) || !makeAddress(socket_path_, addr)) return false;
+    std::string resolved = socket_path_;
+    if (!resolveServerPath(resolved) || !makeAddress(resolved, addr)) return false;
+    socket_path_ = std::move(resolved);
     auto listener = std::make_shared<detail::Socket>();
     listener->fd = openUnixSocket();
     if (listener->fd < 0 || !prepareListener(*listener)) return false;

@@ -15,6 +15,7 @@
 #undef CBC
 #undef CTR
 #include "Crypto/Aes.h"
+#include "../../Crypto/SecureZero.h"
 
 #undef _AES_H_
 #undef AES_KEYLEN
@@ -82,11 +83,19 @@ namespace
 template<class Fn>
 void withContext(int bits, const Fn& fn)
 {
+    auto run = [&](auto& ctx) {
+        struct Wipe {
+            void* p;
+            std::size_t n;
+            ~Wipe() { detail::secureZero(p, n); }
+        } wipe{&ctx, sizeof(ctx)};
+        fn(ctx);
+    };
     switch (bits)
     {
-    case 128: { lsx_aes128::AES_ctx ctx{}; fn(ctx); break; }
-    case 192: { lsx_aes192::AES_ctx ctx{}; fn(ctx); break; }
-    case 256: { lsx_aes256::AES_ctx ctx{}; fn(ctx); break; }
+    case 128: { lsx_aes128::AES_ctx ctx{}; run(ctx); break; }
+    case 192: { lsx_aes192::AES_ctx ctx{}; run(ctx); break; }
+    case 256: { lsx_aes256::AES_ctx ctx{}; run(ctx); break; }
     }
 }
 } // namespace

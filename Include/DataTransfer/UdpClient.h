@@ -268,6 +268,9 @@ namespace LSX_LIB
             std::mutex mtx; // 用于保护成员变量和socket操作的互斥锁
             bool addr_valid_ = true;  // 构造时 inet_pton 是否成功；create() 据此拒绝非法地址
 
+            /// 不加锁的创建实现：供派生类 UdpBroadcast::create() 在同一把锁内原子配置 SO_BROADCAST。
+            bool createUnlocked(bool enableBroadcast);
+
             /// 不加锁的关闭实现：供已持有 mtx 的成员函数（create 错误路径、
             /// 派生类 UdpBroadcast::create）调用，避免 std::mutex 重入死锁。
             /// 调用方必须已持有 mtx。

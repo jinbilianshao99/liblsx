@@ -3,9 +3,11 @@
  * @brief SHA-256 / HMAC-SHA256 / Base64 / Hex 实现（FIPS 180-4、RFC 2104、RFC 4648）
  */
 #include "Crypto/Hash.h"
+#include "SecureZero.h"
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 namespace LSX_LIB {
 namespace Crypto {
@@ -56,54 +58,12 @@ void sha256Transform(std::uint32_t state[8], const std::uint8_t block[64])
     }
     state[0]+=a; state[1]+=b; state[2]+=c; state[3]+=d;
     state[4]+=e; state[5]+=f; state[6]+=g; state[7]+=h;
+    detail::secureZero(w, sizeof(w));
 }
 
-class Sha256Ctx
-{
-public:
-    Sha256Ctx() : state_{0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-                        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u} {}
-    void update(const std::uint8_t* d, std::size_t len)
-    {
-        total_ += len;
-        while (len > 0)
-        {
-            std::size_t take = std::min(len, static_cast<std::size_t>(64 - buf_len_));
-            std::memcpy(buf_ + buf_len_, d, take);
-            buf_len_ += take; d += take; len -= take;
-            if (buf_len_ == 64)
-            {
-                sha256Transform(state_, buf_);
-                buf_len_ = 0;
-            }
-        }
-    }
-    std::array<std::uint8_t, 32> final()
-    {
-        std::uint64_t bits = total_ * 8;
-        std::uint8_t pad = 0x80;
-        update(&pad, 1);
-        std::uint8_t zero = 0;
-        while (buf_len_ != 56) update(&zero, 1);
-        std::uint8_t len_be[8];
-        for (int i = 0; i < 8; ++i)
-            len_be[i] = static_cast<std::uint8_t>(bits >> (56 - i*8));
-        update(len_be, 8);
-        std::array<std::uint8_t, 32> out{};
-        for (int i = 0; i < 8; ++i)
-        {
-            out[i*4]   = static_cast<std::uint8_t>(state_[i] >> 24);
-            out[i*4+1] = static_cast<std::uint8_t>(state_[i] >> 16);
-            out[i*4+2] = static_cast<std::uint8_t>(state_[i] >> 8);
-            out[i*4+3] = static_cast<std::uint8_t>(state_[i]);
-        }
-        return out;
-    }
-private:
-    std::uint32_t state_[8];
-    std::uint8_t buf_[64]{};
-    std::size_t buf_len_ = 0;
-    std::uint64_t total_ = 0;
+constexpr std::array<std::uint32_t, 8> kSha256Init = {
+    0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+    0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
 };
 
 const char kHex[] = "0123456789abcdef";
@@ -118,11 +78,74 @@ inline int hexVal(char c)
 }
 } // namespace
 
+Sha256::Sha256() noexcept : state_(kSha256Init), total_(0), buf_{}, buf_len_(0) {}
+
+Sha256::~Sha256()
+{
+    detail::secureZero(state_.data(), sizeof(state_));
+    detail::secureZero(buf_.data(), sizeof(buf_));
+    detail::secureZero(&total_, sizeof(total_));
+    detail::secureZero(&buf_len_, sizeof(buf_len_));
+}
+
+Sha256::Sha256(const Sha256&) noexcept = default;
+Sha256& Sha256::operator=(const Sha256&) noexcept = default;
+
+void Sha256::reset() noexcept
+{
+    detail::secureZero(buf_.data(), sizeof(buf_));
+    state_ = kSha256Init;
+    total_ = 0;
+    buf_len_ = 0;
+}
+
+void Sha256::update(const std::uint8_t* data, std::size_t len)
+{
+    if (!data && len > 0) throw std::invalid_argument("Sha256::update: null data pointer");
+    total_ += len;
+    while (len > 0)
+    {
+        const std::size_t take = std::min(len, static_cast<std::size_t>(64 - buf_len_));
+        std::memcpy(buf_.data() + buf_len_, data, take);
+        buf_len_ += take;
+        data += take;
+        len -= take;
+        if (buf_len_ == 64)
+        {
+            sha256Transform(state_.data(), buf_.data());
+            buf_len_ = 0;
+        }
+    }
+}
+
+std::array<std::uint8_t, 32> Sha256::finish()
+{
+    const std::uint64_t bits = total_ * 8;
+    const std::uint8_t pad = 0x80;
+    update(&pad, 1);
+    const std::uint8_t zero = 0;
+    while (buf_len_ != 56) update(&zero, 1);
+    std::uint8_t len_be[8];
+    for (int i = 0; i < 8; ++i)
+        len_be[i] = static_cast<std::uint8_t>(bits >> (56 - i * 8));
+    update(len_be, 8);
+    std::array<std::uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i)
+    {
+        out[i * 4]     = static_cast<std::uint8_t>(state_[i] >> 24);
+        out[i * 4 + 1] = static_cast<std::uint8_t>(state_[i] >> 16);
+        out[i * 4 + 2] = static_cast<std::uint8_t>(state_[i] >> 8);
+        out[i * 4 + 3] = static_cast<std::uint8_t>(state_[i]);
+    }
+    reset();
+    return out;
+}
+
 std::array<std::uint8_t, 32> sha256(const std::uint8_t* data, std::size_t len)
 {
-    Sha256Ctx ctx;
+    Sha256 ctx;
     ctx.update(data, len);
-    return ctx.final();
+    return ctx.finish();
 }
 
 std::string sha256Hex(const std::uint8_t* data, std::size_t len)
@@ -134,32 +157,49 @@ std::string sha256Hex(const std::uint8_t* data, std::size_t len)
 std::array<std::uint8_t, 32> hmacSha256(const std::uint8_t* key, std::size_t key_len,
                                         const std::uint8_t* data, std::size_t data_len)
 {
+    if (!key && key_len > 0) throw std::invalid_argument("hmacSha256: null key pointer");
+    if (!data && data_len > 0) throw std::invalid_argument("hmacSha256: null data pointer");
     constexpr std::size_t B = 64;
     std::uint8_t k[B]{};
+    std::uint8_t ipad[B]{};
+    std::uint8_t opad[B]{};
+    std::array<std::uint8_t, 32> ih{};
+    struct Wipe {
+        std::uint8_t* k;
+        std::uint8_t* ipad;
+        std::uint8_t* opad;
+        std::array<std::uint8_t, 32>* ih;
+        ~Wipe() {
+            detail::secureZero(k, B);
+            detail::secureZero(ipad, B);
+            detail::secureZero(opad, B);
+            detail::secureZero(ih->data(), ih->size());
+        }
+    } wipe{k, ipad, opad, &ih};
     if (key_len > B)
     {
         auto h = sha256(key, key_len);
         std::memcpy(k, h.data(), h.size());
+        detail::secureZero(h.data(), h.size());
     }
     else if (key_len)
     {
         std::memcpy(k, key, key_len);
     }
-    std::uint8_t ipad[B], opad[B];
     for (std::size_t i = 0; i < B; ++i)
     {
         ipad[i] = static_cast<std::uint8_t>(k[i] ^ 0x36);
         opad[i] = static_cast<std::uint8_t>(k[i] ^ 0x5C);
     }
-    Sha256Ctx inner;
+    Sha256 inner;
     inner.update(ipad, B);
     inner.update(data, data_len);
-    auto ih = inner.final();
+    ih = inner.finish();
 
-    Sha256Ctx outer;
+    Sha256 outer;
     outer.update(opad, B);
     outer.update(ih.data(), ih.size());
-    return outer.final();
+    return outer.finish();
 }
 
 std::string hmacSha256Hex(const std::string& key, const std::string& data)
@@ -170,10 +210,12 @@ std::string hmacSha256Hex(const std::string& key, const std::string& data)
 
 std::string base64Encode(const std::uint8_t* data, std::size_t len)
 {
+    if (!data && len > 0) throw std::invalid_argument("base64Encode: null data pointer");
     std::string out;
+    if (len > (out.max_size() / 4) * 3) throw std::length_error("base64Encode: input too large");
     out.reserve(((len + 2) / 3) * 4);
     std::size_t i = 0;
-    while (i + 3 <= len)
+    while (len - i >= 3)
     {
         std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16) |
                           (static_cast<std::uint32_t>(data[i+1]) << 8) | data[i+2];
@@ -257,7 +299,9 @@ std::vector<std::uint8_t> base64Decode(const std::string& text)
 
 std::string hexEncode(const std::uint8_t* data, std::size_t len)
 {
+    if (!data && len > 0) throw std::invalid_argument("hexEncode: null data pointer");
     std::string out;
+    if (len > out.max_size() / 2) throw std::length_error("hexEncode: input too large");
     out.reserve(len * 2);
     for (std::size_t i = 0; i < len; ++i)
     {
@@ -291,15 +335,12 @@ bool constantTimeEquals(const std::uint8_t* a, std::size_t an,
 {
     // 长度为公开协议属性；同长度时遍历每个字节。
     if (an != bn) return false;
-    volatile std::uint8_t diff = 0;
-    const std::size_t n = an;
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        std::uint8_t x = a[i];
-        std::uint8_t y = b[i];
-        diff |= static_cast<std::uint8_t>(x ^ y);
-    }
-    return diff == 0;
+    if (an > 0 && (!a || !b)) return false;
+    std::uint8_t diff = 0;
+    for (std::size_t i = 0; i < an; ++i)
+        diff = static_cast<std::uint8_t>(diff | static_cast<std::uint8_t>(a[i] ^ b[i]));
+    volatile std::uint8_t sink = diff;
+    return sink == 0;
 }
 
 } // namespace Crypto

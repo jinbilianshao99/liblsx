@@ -171,7 +171,8 @@ public:
         ensureNode(s).on_exit = std::move(a);
     }
 
-    /// 注册转换（精确来源）
+    /// 注册转换（精确来源）。同 (状态, 事件) 多条规则按后注册优先尝试，
+    /// 守卫在锁内调用，若拒绝则继续尝试后续候选、父状态或通配规则。
     void addTransition(State from, Event e, State to,
                        Guard guard = {}, Action action = {})
     {
@@ -443,36 +444,75 @@ private:
         return matchHierarchy(child, [&](const State& s) { return equal(s, ancestor); });
     }
 
-    /// 找到匹配的转换：精确优先 → 父状态回退 → 通配
-    const TransitionT* findTransition(const State& from, const Event& e) const
+    /// 按优先顺序（精确 → 父状态 → 通配，同层后注册优先）选择第一条无守卫或守卫通过的转换。
+    /// 先在不调用守卫的前提下收集候选下标，避免守卫重入 addTransition 导致迭代器/指针失效。
+    /// 若 guard 内重入调用 forceState() 改变 generation_，则中止本次选择并设 aborted=true。
+    void selectTransition(const State& from, const Event& e, std::uint64_t gen,
+                          bool& matched, bool& aborted, bool& found,
+                          State& outTo, Action& outAction)
     {
-        const TransitionT* result = nullptr;
+        matched = false;
+        aborted = false;
+        found = false;
+        std::vector<std::size_t> candidates;
         matchHierarchy(from, [&](const State& s) {
             // 同一层级后注册优先，便于覆盖。
-            for (auto it = transitions_.rbegin(); it != transitions_.rend(); ++it)
+            for (std::size_t i = transitions_.size(); i > 0; --i)
             {
-                if (!it->any_from && equal(it->from, s) && it->event == e)
-                {
-                    result = &(*it);
-                    return true;
-                }
+                const auto& tr = transitions_[i - 1];
+                if (!tr.any_from && equal(tr.from, s) && tr.event == e)
+                    candidates.push_back(i - 1);
             }
             return false;
         });
-        if (result) return result;
-        // 没有精确或父规则时才尝试通配
-        for (auto it = transitions_.rbegin(); it != transitions_.rend(); ++it)
+        // 精确和父规则均未通过时尝试通配
+        for (std::size_t i = transitions_.size(); i > 0; --i)
         {
-            if (it->any_from && it->event == e) return &(*it);
+            const auto& tr = transitions_[i - 1];
+            if (tr.any_from && tr.event == e)
+                candidates.push_back(i - 1);
         }
-        return nullptr;
+        matched = !candidates.empty();
+        for (const std::size_t idx : candidates)
+        {
+            if (idx >= transitions_.size()) continue;
+            Guard guard = transitions_[idx].guard;
+            if (!guard)
+            {
+                outTo = transitions_[idx].to;
+                outAction = transitions_[idx].action;
+                found = true;
+                return;
+            }
+            if (guard(ctx_))
+            {
+                if (generation_ != gen) { aborted = true; return; }
+                if (idx >= transitions_.size()) continue;
+                outTo = transitions_[idx].to;
+                outAction = transitions_[idx].action;
+                found = true;
+                return;
+            }
+            if (generation_ != gen) { aborted = true; return; }
+        }
     }
 
     TransitionResult processOne(Event e)
     {
         State from = current_;
-        const TransitionT* t = findTransition(from, e);
-        if (!t)
+        const auto gen = generation_;
+        bool matched = false;
+        bool aborted = false;
+        bool found = false;
+        State to = from;
+        Action act;
+        selectTransition(from, e, gen, matched, aborted, found, to, act);
+        if (aborted)
+        {
+            notify(from, e, current_, TransitionResult::NoTransition);
+            return TransitionResult::NoTransition;
+        }
+        if (!matched)
         {
             // 观察者可重入 setStrict，但不应改变已经判定的本次结果。
             const auto result = strict_ ? TransitionResult::StrictError
@@ -480,7 +520,7 @@ private:
             notify(from, e, from, result);
             return result;
         }
-        if (t->guard && !t->guard(ctx_))
+        if (!found)
         {
             HistoryT h{from, e, from, time_ms_, true};
             pushHistory(h);
@@ -488,22 +528,35 @@ private:
             return TransitionResult::GuardRejected;
         }
 
-        State to = t->to;
         // onExit：按 UML 语义，自转换（from==to）同样触发 exit + entry
         {
+            Action fn;
             auto it = nodes_.find(from);
-            if (it != nodes_.end() && it->second.on_exit) it->second.on_exit(ctx_);
+            if (it != nodes_.end()) fn = it->second.on_exit;
+            if (fn) fn(ctx_);
+        }
+        if (generation_ != gen)
+        {
+            notify(from, e, current_, TransitionResult::NoTransition);
+            return TransitionResult::NoTransition;
         }
         // 转移动作
-        if (t->action) t->action(ctx_);
+        if (act) act(ctx_);
+        if (generation_ != gen)
+        {
+            notify(from, e, current_, TransitionResult::NoTransition);
+            return TransitionResult::NoTransition;
+        }
 
         // 提交边界：入口和用户观察者在新状态、计时器与历史一致后才会执行。
         commitState(to);
         pushHistory(HistoryT{from, e, to, time_ms_, false});
         // onEntry
         {
+            Action fn;
             auto it = nodes_.find(to);
-            if (it != nodes_.end() && it->second.on_entry) it->second.on_entry(ctx_);
+            if (it != nodes_.end()) fn = it->second.on_entry;
+            if (fn) fn(ctx_);
         }
 
         notify(from, e, to, TransitionResult::Ok);

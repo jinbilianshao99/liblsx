@@ -101,12 +101,19 @@ public:
     /// @return 定时器句柄；shutdown 后返回无效句柄
     TimerId scheduleOnce(std::int64_t delay_ms, Callback func);
 
-    /// @brief 周期性定时器：每 interval_ms 执行一次，直至 cancel/shutdown
+    /// @brief 周期性定时器：每 interval_ms 执行一次（固定延迟，相对本次触发时刻）
     /// @return 定时器句柄；shutdown 后返回无效句柄
     TimerId schedulePeriodic(std::int64_t interval_ms, Callback func);
 
+    /// @brief 固定速率定时器：按绝对节拍累加下次到期时间（抗漂移，落后超一周期时限幅追赶）
+    /// @return 定时器句柄；shutdown 后返回无效句柄
+    TimerId scheduleFixedRate(std::int64_t interval_ms, Callback func);
+
     /// @brief 取消待执行的定时器；已取出的回调仍可完成。不会等待运行中的回调。
     bool cancel(TimerId id);
+
+    /// @brief 清空所有待触发的定时器；不中断已在执行的回调。
+    void cancelAll();
 
     /// @brief 是否仍有待触发的任务；false 不代表已经取出的回调已结束。
     bool isActive(TimerId id) const;
@@ -123,11 +130,12 @@ private:
         TimerId id;
         std::int64_t interval_ms;  // 0 = 一次性
         std::shared_ptr<Callback> func; // 周期任务重复调用同一闭包
+        bool fixed_rate = false;   // true = 按理论节拍累加，减少漂移
     };
 
     struct Control;
     static void workerLoop(Control& control);
-    TimerId insert(std::int64_t delay_ms, std::int64_t interval_ms, Callback func);
+    TimerId insert(std::int64_t delay_ms, std::int64_t interval_ms, Callback func, bool fixed_rate = false);
 
     // 按截止时间排序，加 id 索引以支持立即取消而不保留陈旧队列项。
     using Queue = std::multimap<TimePoint, Entry>;
@@ -145,7 +153,7 @@ private:
     std::shared_ptr<Control> control_ = std::make_shared<Control>();
     std::thread worker_;
     std::mutex join_mutex_;
-    inline static thread_local TimerWheel* current_wheel_ = nullptr;
+    inline static thread_local const Control* current_control_ = nullptr;
 };
 
 /**
@@ -204,18 +212,41 @@ class Deadline
 {
 public:
     explicit Deadline(std::int64_t timeout_ms)
-        : timeout_ms_(timeout_ms), start_(Clock::now()) {}
+        : timeout_ms_(timeout_ms), start_(Clock::now()), immediate_(false) {}
 
-    /// 是否已超时（timeout_ms <= 0 表示永不超时）
+    /// 永不超时的截止时间
+    static Deadline infinite() noexcept { return Deadline(-1); }
+
+    /// 立即超时的截止时间
+    static Deadline immediate() noexcept
+    {
+        Deadline d(0);
+        d.immediate_ = true;
+        return d;
+    }
+
+    /// 对应的绝对时间点；infinite() 返回 TimePoint::max()
+    TimePoint timePoint() const noexcept
+    {
+        if (immediate_) return start_;
+        if (timeout_ms_ <= 0) return TimePoint::max();
+        const auto dur = std::chrono::milliseconds(timeout_ms_);
+        if (dur > TimePoint::max() - start_) return TimePoint::max();
+        return start_ + dur;
+    }
+
+    /// 是否已超时（timeout_ms <= 0 表示永不超时；immediate() 立即超时）
     bool expired() const
     {
+        if (immediate_) return true;
         if (timeout_ms_ <= 0) return false;
         return elapsedMs() >= timeout_ms_;
     }
 
-    /// 剩余毫秒数；永不超时时返回 -1
+    /// 剩余毫秒数；永不超时时返回 -1，immediate() 返回 0
     std::int64_t remainingMs() const
     {
+        if (immediate_) return 0;
         if (timeout_ms_ <= 0) return -1;
         std::int64_t left = timeout_ms_ - elapsedMs();
         return left > 0 ? left : 0;
@@ -230,6 +261,7 @@ private:
 
     std::int64_t timeout_ms_;
     TimePoint start_;
+    bool immediate_ = false;
 };
 
 } // namespace Timer

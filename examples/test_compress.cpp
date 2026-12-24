@@ -249,3 +249,92 @@ LSX_TEST(Compress, RleCallerBufferPlainLimit) {
     LSX_EXPECT_TRUE(std::all_of(plain.begin(), plain.end() - 1, [](auto v) { return v == 0x5a; }));
     LSX_EXPECT_EQ(plain.back(), 0u);
 }
+
+LSX_TEST(Compress, DecodeToSingleStreamAndEdgeCases) {
+    const auto input = textData(4096);
+    for (auto fmt : {Format::RawDeflate, Format::Zlib, Format::Gzip, Format::Rle}) {
+        const auto encoded = encode(fmt, input);
+        LSX_EXPECT_TRUE(encoded.ok());
+
+        std::vector<std::uint8_t> exact(input.size());
+        const auto rExact = decodeTo(fmt, encoded.data.data(), encoded.data.size(), exact.data(), exact.size());
+        LSX_EXPECT_TRUE(rExact.ok() && rExact.written == input.size());
+        LSX_EXPECT_EQ(exact, input);
+
+        std::vector<std::uint8_t> larger(input.size() + 1, 0xCC);
+        const auto rLarger = decodeTo(fmt, encoded.data.data(), encoded.data.size(), larger.data(), larger.size());
+        LSX_EXPECT_TRUE(rLarger.ok() && rLarger.written == input.size());
+        LSX_EXPECT_TRUE(std::equal(input.begin(), input.end(), larger.begin()));
+
+        std::vector<std::uint8_t> smaller(input.size() - 1);
+        const auto rSmall = decodeTo(fmt, encoded.data.data(), encoded.data.size(), smaller.data(), smaller.size());
+        LSX_EXPECT_EQ(rSmall.status, Status::BufferTooSmall);
+
+        auto trailing = encoded.data;
+        trailing.push_back(0x00);
+        LSX_EXPECT_EQ(decodeTo(fmt, trailing.data(), trailing.size(), exact.data(), exact.size()).status,
+                      Status::InvalidData);
+    }
+
+    // Two concatenated gzip members must be rejected by single-stream decodeTo.
+    const auto gz = encode(Format::Gzip, input);
+    LSX_EXPECT_TRUE(gz.ok());
+    auto twoMembers = gz.data;
+    twoMembers.insert(twoMembers.end(), gz.data.begin(), gz.data.end());
+    std::vector<std::uint8_t> out(input.size() * 2);
+    LSX_EXPECT_EQ(decodeTo(Format::Gzip, twoMembers.data(), twoMembers.size(), out.data(), out.size()).status,
+                  Status::InvalidData);
+
+    // Corrupted gzip CRC must be rejected.
+    auto badCrc = gz.data;
+    badCrc[badCrc.size() - 8] ^= 0x01;
+    LSX_EXPECT_EQ(decodeTo(Format::Gzip, badCrc.data(), badCrc.size(), out.data(), out.size()).status,
+                  Status::InvalidData);
+
+    // Empty plaintext round-trip.
+    for (auto fmt : {Format::RawDeflate, Format::Zlib, Format::Gzip}) {
+        const auto encEmpty = encode(fmt, {});
+        LSX_EXPECT_TRUE(encEmpty.ok());
+        const auto rEmpty = decodeTo(fmt, encEmpty.data.data(), encEmpty.data.size(), nullptr, 0);
+        LSX_EXPECT_TRUE(rEmpty.ok() && rEmpty.written == 0u);
+    }
+}
+
+LSX_TEST(Compress, InflateClampsOversizedHintAndGzipMemberCap) {
+    const auto input = textData(128);
+    const auto raw = encode(Format::RawDeflate, input);
+    LSX_EXPECT_TRUE(raw.ok());
+    const auto inflated = inflate(raw.data, 100u * 1024u * 1024u);
+    LSX_EXPECT_EQ(inflated, input);
+
+    const auto emptyGz = encode(Format::Gzip, {});
+    LSX_EXPECT_TRUE(emptyGz.ok());
+    std::vector<std::uint8_t> many20k;
+    many20k.reserve(emptyGz.data.size() * 20000);
+    for (int i = 0; i < 20000; ++i)
+        many20k.insert(many20k.end(), emptyGz.data.begin(), emptyGz.data.end());
+    const auto r20k = decode(Format::Gzip, many20k);
+    LSX_EXPECT_TRUE(r20k.ok() && r20k.data.empty());
+
+    std::vector<std::uint8_t> tooMany;
+    tooMany.reserve(emptyGz.data.size() * 65537);
+    for (int i = 0; i < 65537; ++i)
+        tooMany.insert(tooMany.end(), emptyGz.data.begin(), emptyGz.data.end());
+    LSX_EXPECT_EQ(decode(Format::Gzip, tooMany).status, Status::LimitExceeded);
+}
+
+LSX_TEST(Compress, LargeIncompressibleBoundSafe) {
+    constexpr std::size_t size = 39100000u;
+    std::vector<std::uint8_t> data(size);
+    std::uint32_t x = 0x12345678u;
+    for (std::size_t i = 0; i < size; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        data[i] = static_cast<std::uint8_t>(x);
+    }
+    const auto encoded = encode(Format::RawDeflate, data, MaxPlainSize, Level::Fastest);
+    LSX_EXPECT_TRUE(encoded.ok());
+    const auto decoded = decode(Format::RawDeflate, encoded.data);
+    LSX_EXPECT_TRUE(decoded.ok() && decoded.data == data);
+}

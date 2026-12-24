@@ -378,3 +378,30 @@ LSX_TEST(TimerWheel, PeriodicMutableStateSurvivesRequeue) {
     LSX_EXPECT_EQ(result, std::future_status::ready);
     LSX_EXPECT_EQ(calls, 3);
 }
+
+LSX_TEST(TimerWheel, FixedRateAndCancelAll) {
+    Timer::TimerWheel wheel;
+    wheel.start();
+    std::atomic<int> ticks{0};
+    auto id = wheel.scheduleFixedRate(20, [&] { ++ticks; });
+    LSX_EXPECT_TRUE(id.isValid());
+    std::this_thread::sleep_for(130ms);
+    wheel.cancelAll();
+    const int snapshot = ticks.load();
+    LSX_EXPECT_EQ(wheel.size(), 0u);
+    LSX_EXPECT_TRUE(snapshot >= 3);
+    std::this_thread::sleep_for(80ms);
+    LSX_EXPECT_EQ(ticks.load(), snapshot);
+    wheel.shutdown();
+}
+
+LSX_TEST(Deadline, InfiniteImmediateAndTimePoint) {
+    const auto inf = Timer::Deadline::infinite();
+    LSX_EXPECT_TRUE(!inf.expired());
+    LSX_EXPECT_EQ(inf.remainingMs(), -1);
+    LSX_EXPECT_TRUE(inf.timePoint() == Timer::TimePoint::max());
+
+    const auto imm = Timer::Deadline::immediate();
+    LSX_EXPECT_TRUE(imm.expired());
+    LSX_EXPECT_EQ(imm.remainingMs(), 0);
+}

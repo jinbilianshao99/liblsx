@@ -3,10 +3,11 @@
  * @author 连思鑫
  * @date 10/11/2023
  * @version 1.0
- * @brief 用于通过devmem工具读写寄存器地址的类。
+ * @brief 用于通过 /dev/mem mmap 直接读写物理寄存器地址的类。
  *
  * @details
- * 该类封装了通过devmem工具读写寄存器地址的功能，提供了简单的接口来读取和写入寄存器的值。
+ * 该类直接复用 BRAMMapper 通过 /dev/mem 映射目标 32 位寄存器并读写，
+ * 不再调用外部 devmem 或 shell。使用前需要 /dev/mem 访问权限（root 或 CAP_SYS_RAWIO）。
  *
  * @example
  * 以下是一个使用示例：
@@ -34,9 +35,11 @@
 #include <cerrno>
 #include <cctype>
 #include <limits>
+#include <cstdint>
 #include <sys/wait.h>
 #include <string>
 #include <stdexcept>
+#include "BRAMMapper.h"
 /**
  * @brief LSX 库的根命名空间。
  */
@@ -68,14 +71,15 @@ namespace LSX_LIB::Memory {
 
 /**
  * @class RegisterAccess
- * @brief 用于读写寄存器地址的类。
+ * @brief 用于读写 32 位物理寄存器地址的类。
  *
  * @details
- * 该类通过调用devmem工具实现对寄存器地址的读写操作。
+ * 该类通过 BRAMMapper 直接映射 /dev/mem 读写目标地址（需要 /dev/mem 访问权限），
+ * 不再启动 shell 或外部 devmem 工具。
  */
     class RegisterAccess {
     private:
-        std::string devmem_command; ///< 用于存储devmem命令的字符串
+        std::uint64_t phys_; ///< 目标寄存器的物理地址
 
     public:
         /**
@@ -83,50 +87,39 @@ namespace LSX_LIB::Memory {
          *
          * @param phys_addr 要操作的寄存器物理地址。
          */
-        RegisterAccess(unsigned long phys_addr) : devmem_command("devmem " + std::to_string(phys_addr)) {
+        explicit RegisterAccess(unsigned long phys_addr) : phys_(static_cast<std::uint64_t>(phys_addr)) {
         }
 
         /**
-         * @brief 读取寄存器的值。
+         * @brief 读取 32 位寄存器的值。
          *
          * @return unsigned int 读取到的寄存器值。
          *
-         * @throws std::runtime_error 如果执行命令失败或读取值失败。
-         *
-         * @example
-         * @code
-         * RegisterAccess regAccess(0x4000000C);
-         * int value = regAccess.readRegister();
-         * std::cout << "Value: " << std::hex << value << std::endl;
-         * @endcode
+         * @throws std::runtime_error 如果打开 /dev/mem、映射或参数校验失败。
          */
         unsigned int readRegister() {
-            FILE* pipe = ::popen(devmem_command.c_str(), "r");
-            if (!pipe) throw std::runtime_error("devmem: cannot open pipe");
-            char line[128]{};
-            const auto n = std::fread(line, 1, sizeof(line) - 1, pipe);
-            const bool valid = std::feof(pipe) && !std::ferror(pipe) &&
-                               !std::memchr(line, 0, n);
-            const int status = ::pclose(pipe);
-            return detail::checkedRegisterValue(valid ? line : nullptr, status);
+            try {
+                BRAMMapper mapper(phys_, sizeof(std::uint32_t));
+                return static_cast<unsigned int>(mapper.read<std::uint32_t>(0));
+            } catch (const std::invalid_argument& e) {
+                throw std::runtime_error(e.what());
+            }
         }
 
         /**
-         * @brief 将值写入寄存器。
+         * @brief 将 32 位值写入寄存器。
          *
          * @param value 要写入寄存器的值。
          *
-         * @throws std::runtime_error 如果执行命令失败。
-         *
-         * @example
-         * @code
-         * RegisterAccess regAccess(0x4000000C);
-         * regAccess.writeRegister(0x1234);
-         * @endcode
+         * @throws std::runtime_error 如果打开 /dev/mem、映射或参数校验失败。
          */
         void writeRegister(unsigned int value) {
-            std::string write_command = devmem_command + " 32 " + std::to_string(value);
-            detail::checkRegisterStatus(std::system(write_command.c_str()));
+            try {
+                BRAMMapper mapper(phys_, sizeof(std::uint32_t));
+                mapper.write<std::uint32_t>(0, static_cast<std::uint32_t>(value));
+            } catch (const std::invalid_argument& e) {
+                throw std::runtime_error(e.what());
+            }
         }
     };
 }

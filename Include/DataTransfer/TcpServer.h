@@ -139,11 +139,12 @@
 #pragma once
 // 包含全局错误锁头文件
 #include <memory>
-namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
+namespace LSX_LIB::DataTransfer::detail { struct SocketSession; class WakeSignal; }
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
 #include "ICommunication.h" // 包含通信接口基类
+#include "TcpReceive.h"
 
 // 根据平台包含相应的头文件
 #ifdef _WIN32
@@ -254,6 +255,9 @@ namespace LSX_LIB
              */
             int receive(uint8_t* buffer, size_t size) override; // 修改返回类型
 
+            /// 带状态接收，区分 Data / Timeout / PeerClosed / Cancelled / Error。
+            TcpReceive receiveWithStatus(uint8_t* buffer, size_t size);
+
             /**
              * @brief 关闭当前已接受的客户端连接和监听 socket。
              * 释放服务器占用的所有 socket 资源。多次调用是安全的。
@@ -347,6 +351,7 @@ namespace LSX_LIB
             unsigned closing_ = 0;
             void closePeerLocked();
             std::shared_ptr<detail::SocketSession> session_; // 单次连接独立持有句柄
+            std::shared_ptr<detail::WakeSignal> acceptWake_;
             int sendTimeoutMs_ = -1;
             int receiveTimeoutMs_ = -1;
             mutable std::mutex mtx; // 用于保护成员变量 (listenFd, connFd) 和 socket 操作的互斥锁

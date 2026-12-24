@@ -393,3 +393,21 @@ LSX_TEST(IpcSocket, RelativeNameSurvivesChdir) {
     LSX_EXPECT_EQ(::waitpid(child, &status, 0), child);
     LSX_EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+
+LSX_TEST(IpcSocket, LocalCloseReportsCancelledNotEof) {
+    const auto path = sock_path("cancel");
+    IPC::IpcServer server(path);
+    listenLocal(server);
+    IPC::IpcClient client(path);
+    connectLocal(server, client);
+    auto waiting = std::async(std::launch::async, [&] {
+        std::uint8_t byte = 0;
+        return client.receiveWithStatus(&byte, 1);
+    });
+    const auto pending = waiting.wait_for(40ms);
+    client.close();
+    const auto result = waiting.get();
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_EQ(result.status, IPC::ReceiveStatus::Error);
+    LSX_EXPECT_EQ(result.error, ECANCELED);
+}

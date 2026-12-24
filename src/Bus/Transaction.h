@@ -10,9 +10,21 @@
 
 namespace LSX_LIB::Bus::detail {
 
+namespace strerr_impl {
+inline const char* format(int /*rc*/, const char* buf, int e) noexcept {
+    return buf[0] ? buf : (e == 0 ? "success" : "unknown error");
+}
+inline const char* format(const char* result, const char* buf, int /*e*/) noexcept {
+    return result ? result : buf;
+}
+} // namespace strerr_impl
+
 inline std::string errnoMsg(const char* what, int e = errno)
 {
-    return std::string(what) + ": " + std::strerror(e) + " (errno=" + std::to_string(e) + ")";
+    char buf[128]{};
+    // Overload resolution handles both XSI (int) and GNU (char*) strerror_r portably.
+    const char* text = strerr_impl::format(::strerror_r(e, buf, sizeof(buf)), buf, e);
+    return std::string(what) + ": " + text + " (errno=" + std::to_string(e) + ")";
 }
 
 // A short transfer can already have side effects, so report it and never retry.
@@ -39,13 +51,16 @@ constexpr std::uint32_t withMode(std::uint32_t flags, std::uint8_t mode)
 
 // Zero speed/bits means use the current device settings (also after reopening).
 inline spi_ioc_transfer spiMessage(const std::uint8_t* tx, std::uint8_t* rx,
-                                   std::size_t size, std::uint32_t speed)
+                                   std::size_t size, std::uint32_t speed,
+                                   std::uint16_t delay_usecs = 0, bool cs_change = false)
 {
     spi_ioc_transfer tr{};
     if (tx) tr.tx_buf = reinterpret_cast<std::uintptr_t>(tx);
     if (rx) tr.rx_buf = reinterpret_cast<std::uintptr_t>(rx);
     tr.len = static_cast<std::uint32_t>(size);
     tr.speed_hz = speed;
+    tr.delay_usecs = delay_usecs;
+    tr.cs_change = cs_change ? 1 : 0;
     return tr;
 }
 } // namespace LSX_LIB::Bus::detail

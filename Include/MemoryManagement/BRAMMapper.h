@@ -48,10 +48,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
-#include <stdexcept>
 #include <cstdint>
-#include <mutex>
 #include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <type_traits>
 /**
  * @brief LSX 库的根命名空间。
  */
@@ -70,7 +71,7 @@ namespace LSX_LIB::Memory {
          * @param physicalAddress 物理地址。
          * @param mapSize 映射大小。
          */
-        BRAMMapper(off_t physicalAddress, size_t mapSize)
+        BRAMMapper(std::uint64_t physicalAddress, size_t mapSize)
                 : physicalAddress_(alignToPage(physicalAddress)),
                   baseOffset_(static_cast<size_t>(physicalAddress - physicalAddress_)),
                   mapSize_(mapSize),
@@ -98,6 +99,8 @@ namespace LSX_LIB::Memory {
          */
         template<typename T>
         T read(size_t offset) {
+            static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>,
+                          "BRAMMapper::read<T> requires a trivially copyable non-pointer type");
             std::lock_guard<std::mutex> lock(mutex_);
             validateOffset<T>(offset);
             return *reinterpret_cast<volatile T *>(static_cast<uint8_t *>(mappedBase_) + baseOffset_ + offset);
@@ -114,13 +117,15 @@ namespace LSX_LIB::Memory {
          */
         template<typename T>
         void write(size_t offset, T value) {
+            static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>,
+                          "BRAMMapper::write<T> requires a trivially copyable non-pointer type");
             std::lock_guard<std::mutex> lock(mutex_);
             validateOffset<T>(offset);
             *reinterpret_cast<volatile T *>(static_cast<uint8_t *>(mappedBase_) + baseOffset_ + offset) = value;
         }
 
     private:
-        off_t physicalAddress_; // 物理地址
+        std::uint64_t physicalAddress_; // 物理地址
         size_t baseOffset_;
         size_t mapSize_; // 映射大小
         size_t mappingSize_;
@@ -134,13 +139,13 @@ namespace LSX_LIB::Memory {
          * @param address 物理地址。
          * @return 对齐后的物理地址。
          */
-        static off_t alignToPage(off_t address) {
+        static std::uint64_t alignToPage(std::uint64_t address) {
             long pageSize = sysconf(_SC_PAGESIZE);
             if (pageSize <= 0) {
                 throw std::runtime_error("Failed to get page size");
             }
-            if (address < 0) throw std::invalid_argument("Negative physical address");
-            return address - address % pageSize;
+            const auto page = static_cast<std::uint64_t>(pageSize);
+            return address - address % page;
         }
 
         /**
@@ -164,16 +169,32 @@ namespace LSX_LIB::Memory {
          * @throws std::runtime_error 如果打开或映射失败。
          */
         void mapMemory() {
-            fd_ = open("/dev/mem", O_RDWR | O_SYNC);
+#if defined(__GLIBC__) && !defined(__LP64__) && !(defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
+            if (physicalAddress_ > static_cast<std::uint64_t>(std::numeric_limits<off64_t>::max()))
+                throw std::invalid_argument("Physical address out of range");
+#else
+            if (physicalAddress_ > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+                throw std::invalid_argument("Physical address out of range");
+#endif
+            fd_ = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
             if (fd_ < 0) {
                 throw std::runtime_error("Failed to open /dev/mem");
             }
 
-            mappedBase_ = mmap(nullptr, mappingSize_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, physicalAddress_);
+#if defined(__GLIBC__) && !defined(__LP64__) && !(defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
+            mappedBase_ = ::mmap64(nullptr, mappingSize_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_,
+                                   static_cast<off64_t>(physicalAddress_));
+#else
+            mappedBase_ = mmap(nullptr, mappingSize_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_,
+                               static_cast<off_t>(physicalAddress_));
+#endif
             if (mappedBase_ == MAP_FAILED) {
                 close(fd_);
+                fd_ = -1;
                 throw std::runtime_error("Memory mapping failed");
             }
+            close(fd_);
+            fd_ = -1;
         }
 
         /**

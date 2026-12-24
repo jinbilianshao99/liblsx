@@ -101,12 +101,14 @@
 #define LSX_TCP_CLIENT_H
 #pragma once
 // 包含全局错误锁头文件
+#include <atomic>
 #include <memory>
 namespace LSX_LIB::DataTransfer::detail { struct SocketSession; }
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
 #include "ICommunication.h" // 包含通信接口基类
+#include "TcpReceive.h"
 #include <string> // 包含 std::string
 
 // 根据平台包含相应的头文件
@@ -170,6 +172,12 @@ namespace LSX_LIB
             bool create() override; // 创建 socket 并连接
 
             /**
+             * @brief 使用非阻塞 connect 在指定超时时间内连接服务器（等待期间不持有对象锁）。
+             * @param timeout_ms 超时毫秒数；<= 0 时退化为阻塞连接。
+             */
+            bool connect(int timeout_ms);
+
+            /**
              * @brief 发送数据。
              * 将指定缓冲区中的数据通过 TCP 连接发送出去。
              * 此方法会尝试发送所有指定字节，可能阻塞直到数据发送完成或发生错误/超时。
@@ -193,6 +201,9 @@ namespace LSX_LIB
              * - < 0: 发生错误。
              */
             int receive(uint8_t* buffer, size_t size) override; // 修改返回类型，读取可用数据
+
+            /// 带状态接收，区分 Data / Timeout / PeerClosed / Cancelled / Error。
+            TcpReceive receiveWithStatus(uint8_t* buffer, size_t size);
 
             /**
              * @brief 关闭 TCP 连接并释放资源。
@@ -258,6 +269,8 @@ namespace LSX_LIB
              * 用于保护 TcpClient 对象的成员变量和对底层 socket 句柄的访问，确保线程安全。
              */
             std::shared_ptr<detail::SocketSession> session_; // 单次连接独立持有句柄
+            bool connecting_ = false;
+            std::atomic_bool connectCancelled_{false};
             int sendTimeoutMs_ = -1;
             int receiveTimeoutMs_ = -1;
             std::mutex mtx; // 用于保护成员变量和socket操作的互斥锁

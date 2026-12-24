@@ -72,16 +72,16 @@ bool SharedMemory::Create(const std::string& key_or_name, size_t size) {
         return false;
     }
 
-    // Check if the mapping object already existed (we are the creator if not)
-    if (GetLastError() != ERROR_ALREADY_EXISTS) {
-         is_owner_ = true;
-         // std::cout << "SharedMemory [Win]: Created segment '" << key_or_name << "' size " << size << std::endl; // Use logging
-    } else {
-         is_owner_ = false; // It existed, we just got a handle to it
-         // std::cout << "SharedMemory [Win]: Opened existing segment '" << key_or_name << "' size " << size << std::endl; // Use logging
-         // Note: If opening existing, the actual size is determined by the creator.
-         // A robust library might check actual size vs requested size here using GetFileSize, etc.
+    // Check if the mapping object already existed: match POSIX IPC_EXCL semantics.
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(hMapFile_);
+        hMapFile_ = NULL;
+        key_name_.clear();
+        size_ = 0;
+        is_owner_ = false;
+        return false;
     }
+    is_owner_ = true;
 
     // Attach/map the view
     lpBaseAddress_ = MapViewOfFile(
@@ -328,7 +328,7 @@ size_t SharedMemory::Write(size_t offset, const uint8_t* data, size_t size) {
      size_t bytes_to_write = std::min(size, size_ - offset);
      if (bytes_to_write > 0) {
          uint8_t* dest = static_cast<uint8_t*>(GetAddressLocked()) + offset;
-         std::memcpy(dest, data, bytes_to_write);
+         std::memmove(dest, data, bytes_to_write);
         // std::cout << "SharedMemory: Wrote " << bytes_to_write << " bytes at offset " << offset << "." << std::endl; // Use logging
      }
      return bytes_to_write;
@@ -358,7 +358,7 @@ size_t SharedMemory::Read(size_t offset, uint8_t* buffer, size_t size) const {
     size_t bytes_to_read = std::min(size, size_ - offset);
      if (bytes_to_read > 0) {
         const uint8_t* src = static_cast<const uint8_t*>(GetAddressLocked()) + offset;
-        std::memcpy(buffer, src, bytes_to_read);
+        std::memmove(buffer, src, bytes_to_read);
         // std::cout << "SharedMemory: Read " << bytes_to_read << " bytes from offset " << offset << "." << std::endl; // Use logging
      }
     return bytes_to_read;

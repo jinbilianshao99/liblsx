@@ -122,6 +122,8 @@
 #include <iostream>  // 用于控制台输出
 #include <string>    // 用于字符串操作
 #include <vector>    // 用于动态数组
+#include <cctype>
+#include <climits>
 #include <stdexcept> // 用于标准异常
 #include <mutex>     // 用于线程互斥锁
 #include <memory>
@@ -187,17 +189,16 @@ namespace LSX_LIB
                                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
             if (rc != SQLITE_OK) {
                 // 如果打开失败，获取错误消息，并确保关闭可能的半开连接。
-                std::string errMsg = "无法打开数据库: " + std::string(sqlite3_errmsg(state_->handle));
+                std::string errMsg = state_->handle ? sqlite3_errmsg(state_->handle) : "无法打开数据库";
                 if (state_->handle) sqlite3_close(state_->handle); // 确保在抛出异常前关闭句柄
                 state_->handle = nullptr; // 将句柄置空
-                throw std::runtime_error(errMsg);
+                throw Error(rc, "open", errMsg.c_str());
             }
 
             // 数据库成功打开后，立即启用外键约束。
             // 外键约束在 SQLite 中默认是关闭的，需要显式开启以维护数据引用完整性。
             // executeSQL 内部会再次加锁，但由于 state_->mutex 是递归的，这不会造成死锁。
             executeSQL("PRAGMA foreign_keys = ON;");
-            std::cout << "数据库打开成功: " << dbName_ << std::endl;
         }
 
         // 未结束的事务仍持有连接，最后一个持有者负责关闭。
@@ -218,8 +219,10 @@ namespace LSX_LIB
             // 查询 sqlite_master 表以检查表是否存在。使用 ? 占位符进行参数绑定，防止 SQL 注入。
             std::string sql = "SELECT name FROM sqlite_master WHERE type='table' AND name=?;";
             auto stmt = prepare(sql, "tableExists.prepare");
-            check(sqlite3_bind_text(stmt.get(), 1, tableName.c_str(), -1, SQLITE_TRANSIENT),
-                  "tableExists.bind");
+            if (tableName.size() > static_cast<std::size_t>(INT_MAX))
+                throw std::length_error("tableName exceeds INT_MAX");
+            check(sqlite3_bind_text(stmt.get(), 1, tableName.data(), static_cast<int>(tableName.size()),
+                                    SQLITE_TRANSIENT), "tableExists.bind");
             const int rc = sqlite3_step(stmt.get());
             if (rc != SQLITE_ROW && rc != SQLITE_DONE) fail(rc, "tableExists.step");
             return rc == SQLITE_ROW;
@@ -344,14 +347,18 @@ namespace LSX_LIB
             placeholders += ")";
             std::string sql = "INSERT INTO " + escapeIdentifier(tableName) + " " + columnsSql + " VALUES " + placeholders + ";";
 
-            auto stmt = prepare(sql, "insert.prepare");
             for (const auto& rowValues : values) {
                 if (rowValues.size() != columns.size()) {
                     throw std::invalid_argument("插入数据时，某行的值的数量与列的数量不匹配。");
                 }
+            }
+            auto stmt = prepare(sql, "insert.prepare");
+            for (const auto& rowValues : values) {
                 for (size_t i = 0; i < rowValues.size(); ++i) {
-                    check(sqlite3_bind_text(stmt.get(), static_cast<int>(i + 1), rowValues[i].c_str(),
-                                            -1, SQLITE_TRANSIENT), "insert.bind");
+                    if (rowValues[i].size() > static_cast<std::size_t>(INT_MAX))
+                        throw std::length_error("insert value exceeds INT_MAX");
+                    check(sqlite3_bind_text(stmt.get(), static_cast<int>(i + 1), rowValues[i].data(),
+                                            static_cast<int>(rowValues[i].size()), SQLITE_TRANSIENT), "insert.bind");
                 }
                 const int rc = sqlite3_step(stmt.get());
                 if (rc != SQLITE_DONE) fail(rc, "insert.step");
@@ -372,7 +379,7 @@ namespace LSX_LIB
             removeAffected(tableName, condition);
         }
 
-        /// 删除并在释放连接锁前返回此语句直接影响的行数（不含触发器）。
+        /// 删除并在释放连接锁前返回此语句直接影响的行数（不含触发器）。仅允许单条 SQL 语句。
         int removeAffected(const std::string& tableName, const std::string& condition = "") {
             auto lock = acquire();
             std::string sql = "DELETE FROM " + escapeIdentifier(tableName);
@@ -380,7 +387,17 @@ namespace LSX_LIB
                 sql += " WHERE " + condition; // 条件字符串由用户提供，需自行确保安全性。
             }
             sql += ";";
-            executeSQL(sql); // 执行 SQL 语句
+            sqlite3_stmt* raw = nullptr;
+            const char* tail = nullptr;
+            check(sqlite3_prepare_v2(state_->handle, sql.c_str(), -1, &raw, &tail), "remove.prepare");
+            Statement stmt(raw, sqlite3_finalize);
+            if (tail) {
+                while (*tail && std::isspace(static_cast<unsigned char>(*tail))) ++tail;
+                if (*tail != '\0')
+                    throw std::invalid_argument("removeAffected only permits a single SQL statement");
+            }
+            const int rc = sqlite3_step(stmt.get());
+            if (rc != SQLITE_DONE) fail(rc, "remove.step");
             return sqlite3_changes(state_->handle);
         }
 
@@ -425,8 +442,10 @@ namespace LSX_LIB
 
             auto stmt = prepare(sql, "update.prepare");
             for (size_t i = 0; i < values.size(); ++i) {
-                check(sqlite3_bind_text(stmt.get(), static_cast<int>(i + 1), values[i].c_str(),
-                                        -1, SQLITE_TRANSIENT), "update.bind");
+                if (values[i].size() > static_cast<std::size_t>(INT_MAX))
+                    throw std::length_error("update value exceeds INT_MAX");
+                check(sqlite3_bind_text(stmt.get(), static_cast<int>(i + 1), values[i].data(),
+                                        static_cast<int>(values[i].size()), SQLITE_TRANSIENT), "update.bind");
             }
             const int rc = sqlite3_step(stmt.get());
             if (rc != SQLITE_DONE) fail(rc, "update.step");
@@ -601,7 +620,7 @@ namespace LSX_LIB
             if (rc != SQLITE_OK) {
                 std::string error = "SQL执行错误: " + std::string(errMsg ? errMsg : "未知错误") + " (SQL: " + sql + ")";
                 sqlite3_free(errMsg); // 释放由 sqlite3_exec 分配的错误消息内存
-                throw std::runtime_error(error);
+                throw Error(rc, "executeSQL", error.c_str());
             }
         }
 
@@ -636,7 +655,9 @@ namespace LSX_LIB
                     const auto* text = sqlite3_column_text(stmt.get(), i);
                     if (!text && sqlite3_errcode(state_->handle) == SQLITE_NOMEM)
                         fail(SQLITE_NOMEM, "query.column");
-                    row.emplace_back(text ? reinterpret_cast<const char*>(text) : "");
+                    const int bytes = text ? sqlite3_column_bytes(stmt.get(), i) : 0;
+                    row.emplace_back(text ? std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes))
+                                          : std::string{});
                 }
             }
             if (rc != SQLITE_DONE) fail(rc, "query.step");

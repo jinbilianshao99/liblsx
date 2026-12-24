@@ -146,6 +146,17 @@ namespace LSX_LIB
      */
     namespace DataTransfer
     {
+        enum class Parity { None, Even, Odd };
+        enum class StopBits { One, Two };
+
+        struct SerialConfig {
+            int baudRate = 115200; // <= 0 保留当前端口波特率（POSIX / Windows DCB）
+            int dataBits = 8;      // 5, 6, 7, 8
+            Parity parity = Parity::None;
+            StopBits stopBits = StopBits::One;
+            bool rtsCts = false;
+        };
+
         /**
          * @brief 串口通信实现类。
          * 实现了 ICommunication 接口，用于在 Windows 和 POSIX 系统上进行串口通信。
@@ -156,13 +167,16 @@ namespace LSX_LIB
         public:
             /**
              * @brief 构造函数。
-             * 初始化 SerialPort 对象，设置串口名称和波特率。
+             * 初始化 SerialPort 对象，设置串口名称和波特率（默认 8N1、无流控）。
              * 注意：构造函数不打开串口，需要调用 create() 方法来建立连接。
              *
              * @param portName 串口名称 (例如 Windows 上的 "COM1"，Linux 上的 "/dev/ttyS0")。
              * @param baudRate 波特率 (例如 9600, 115200)，0 保留已有速率。
              */
-            SerialPort(const std::string& portName, int baudRate);
+            SerialPort(const std::string& portName, int baudRate = 115200);
+
+            /// 使用完整串口参数（波特率、数据位、校验、停止位、硬件流控）构造。
+            SerialPort(const std::string& portName, const SerialConfig& config);
 
             /**
              * @brief 打开并配置串口。
@@ -212,41 +226,27 @@ namespace LSX_LIB
 
             /**
              * @brief 设置发送操作的超时时间。
-             * Windows 单次 WriteFile 配置 100 ms；POSIX 无总发送时限，可从另一线程 close() 取消。
-             *
-             * @param timeout_ms 超时时间，单位为毫秒。
-             * @return 当前实现返回 false。
+             * @param timeout_ms 超时时间（毫秒）。-1 或 0 表示无限等待；> 0 表示总超时。<-1 返回 false。
              */
             bool setSendTimeout(int timeout_ms) override;
 
             /**
              * @brief 设置接收操作的超时时间。
-             * 当前实现固定读取等待 100 ms，不包含同向排队。
-             *
-             * @param timeout_ms 超时时间，单位为毫秒。
-             * @return 当前实现返回 false。
+             * 默认 100 ms。
+             * @param timeout_ms 超时时间（毫秒）。-1 或 0 表示无限等待；> 0 表示单次等待超时。<-1 返回 false。
              */
             bool setReceiveTimeout(int timeout_ms) override;
 
         private: // SerialPort 没有被其他类继承，所以保持 private 即可
-            /**
-             * @brief 串口名称。
-             * 存储构造函数中指定的串口名称字符串。
-             */
             std::string portName;
-            /**
-             * @brief 波特率。
-             * 存储构造函数中指定的波特率数值。
-             */
             int baudRate;
+            SerialConfig config_;
+            int sendTimeoutMs_ = 0;      // 0 = 无总时限
+            int receiveTimeoutMs_ = 100; // 默认 100 ms
 
 #ifdef _WIN32
-            /**
-             * @brief Windows 串口句柄。
-             * 在 Windows 系统下，用于标识打开的串口设备。
-             * 初始化为 INVALID_HANDLE_VALUE。
-             */
-            HANDLE hComm = INVALID_HANDLE_VALUE; // 初始化句柄为无效状态
+            struct WinSession;
+            std::shared_ptr<WinSession> winSession_;
 #else
             // One session per open; pending calls cannot follow an fd into a later session.
             struct PosixSession;

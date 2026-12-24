@@ -166,30 +166,28 @@ struct Upgrade {
 };
 
 Result<void> readHeader(Wire& wire, std::string& storage, Deadline end) {
-    while (storage.size() < headerLimit) {
-        char c;
-        auto r = wire.readExact(&c, 1, end);
-        if (r.isErr()) return r;
-        storage += c;
-        if (c == '\n' && storage.size() >= 4 && storage.compare(storage.size() - 4, 4, "\r\n\r\n") == 0)
-            return {};
-    }
-    return failure(ErrorCode::Protocol, "WebSocket HTTP header limit exceeded");
+    return wire.readHeaderChunk(storage, headerLimit, end);
 }
 
 Result<void> clientUpgrade(Wire& wire, const ClientOptions& o, Deadline end) {
     std::array<Byte, 16> nonce{};
     if (!randomBytes(nonce.data(), nonce.size())) return failure(ErrorCode::Io, "OS random source unavailable");
     const auto key = encode64(nonce);
-    const auto host = o.host.find(':') == std::string::npos ? o.host : "[" + o.host + "]";
-    std::string request = "GET " + o.target + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(o.port) +
+    std::string hostValue = o.host;
+    if (hostValue.find(':') != std::string::npos) {
+        const auto zone = hostValue.find('%');
+        if (zone != std::string::npos) hostValue.erase(zone);
+        hostValue = "[" + hostValue + "]";
+    }
+    if (o.port != 80) hostValue += ":" + std::to_string(o.port);
+    std::string request = "GET " + o.target + " HTTP/1.1\r\nHost: " + hostValue +
         "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
         key + "\r\n";
     if (!o.origin.empty()) request += "Origin: " + o.origin + "\r\n";
     request += "\r\n";
     if (request.size() > headerLimit)
         return failure(ErrorCode::InvalidArgument, "WebSocket HTTP request exceeds the header limit");
-    auto r = wire.socket.writeAll(request.data(), request.size(), end);
+    auto r = wire.stream().writeAll(request.data(), request.size(), end);
     if (r.isErr()) return r;
     std::string response;
     r = readHeader(wire, response, end);
@@ -229,13 +227,13 @@ Result<void> serverUpgrade(Wire& wire, const ServerOptions& o, Deadline end) {
         std::string reject = "HTTP/1.1 " + std::string(status) + "\r\nConnection: close\r\n";
         if (status.substr(0, 3) == "426") reject += "Sec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n";
         reject += "Content-Length: 0\r\n\r\n";
-        r = wire.socket.writeAll(reject.data(), reject.size(), end);
+        r = wire.stream().writeAll(reject.data(), reject.size(), end);
         if (r.isErr()) return r;
         return failure(ErrorCode::Rejected, "HTTP " + std::string(status.substr(0, 3)));
     }
     const auto response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                           "Connection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey(h.key) + "\r\n\r\n";
-    return wire.socket.writeAll(response.data(), response.size(), end);
+    return wire.stream().writeAll(response.data(), response.size(), end);
 }
 } // namespace
 } // namespace LSX_LIB::DataTransfer::WebSocket

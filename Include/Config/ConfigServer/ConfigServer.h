@@ -15,14 +15,12 @@
 #include <map>
 #include <mutex>
 #include <atomic>        // ADDED: 用于 std::atomic，确保线程安全的数据标志
+#include <chrono>
+#include <thread>
 
 #include "Http/httplib.h"               // HTTP库，用于创建HTTP服务器 (cpp-httplib)
 #include "Http/json.hpp"       // JSON库，用于处理JSON数据 (nlohmann/json)
 #include "SQL/SQLite3/SQLiteDB.h"              // SQLite数据库操作类 (您提供的头文件)
-
-// 使用 httplib 和 nlohmann/json 的命名空间简化代码
-using namespace httplib;
-using json = nlohmann::json;
 
 /**
  * @brief LSX_LIB 库的根命名空间
@@ -34,6 +32,7 @@ namespace LSX_LIB
      */
     namespace Config
     {
+        using json = nlohmann::json;
         /**
          * @class ConfigServer
          * @brief 基于 HTTP 的配置项管理服务器。
@@ -70,8 +69,16 @@ namespace LSX_LIB
             ConfigServer(const std::string& dbPath, const std::string& baseDir = ".", int port = 3000)
                 : db_(dbPath), port_(port), baseDir_(baseDir), newDataFlag_(false)
             {
-                // 不能让 cpp-httplib 默认的 SO_REUSEPORT 把两个配置库的请求随机分流。
-                svr_.set_socket_options([](socket_t) {});
+                // 不能让 cpp-httplib 默认的 SO_REUSEPORT 把两个配置库的请求随机分流；
+                // POSIX 下仅启用 SO_REUSEADDR 以便快速重启监听端口。
+                svr_.set_socket_options([](socket_t sock) {
+#ifndef _WIN32
+                    int opt = 1;
+                    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#else
+                    (void)sock;
+#endif
+                });
             }
 
             /**
@@ -100,12 +107,19 @@ namespace LSX_LIB
              * @brief 显式选择监听地址（建议填写数字 IP）；端口 0 请求系统分配空闲端口。
              * 默认路由不提供认证。非回环部署必须先配置访问控制，勿直接暴露到公网。
              * 请先 initialize()，后台运行时先 stop() 并等待 run 返回，再销毁对象。
+             * 若在调用 run/runOn 之前调用了 stop()，下一次 run/runOn 会立即返回 true。
              */
             bool runOn(const std::string& host)
             {
                 std::unique_lock<std::mutex> lock(runMutex_, std::try_to_lock);
                 if (!lock || host.empty() || host.find('\0') != std::string::npos ||
                     port_ < 0 || port_ > 65535) return false;
+                runActive_.store(true);
+                struct ActiveGuard {
+                    std::atomic<bool>& active;
+                    ~ActiveGuard() { active.store(false); }
+                } activeGuard{runActive_};
+                if (stopRequested_.exchange(false)) return true;
 
                 // 本项目所带 cpp-httplib 在 bind_to_* 中完成 bind 和 listen。
                 const int port = port_ == 0 ? svr_.bind_to_any_port(host)
@@ -122,10 +136,17 @@ namespace LSX_LIB
             /// 正在接收请求时返回实际端口，否则返回 0。
             int listeningPort() const { return svr_.is_running() ? boundPort_.load() : 0; }
 
-            /// 等待 listeningPort() 非零后可从控制线程停止服务。
+            /// 从控制线程停止服务。若在 run/runOn 启动前调用，会使下一次 run/runOn 立即返回。
             void stop()
             {
-                if (svr_.is_running() && boundPort_.exchange(0) != 0) svr_.stop();
+                stopRequested_.store(true);
+                while (runActive_.load() && !svr_.is_running())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (svr_.is_running() && boundPort_.exchange(0) != 0)
+                {
+                    svr_.stop();
+                    stopRequested_.store(false);
+                }
             }
 
             /**
@@ -134,10 +155,10 @@ namespace LSX_LIB
              * 允许用户在默认路由之外添加自定义的请求处理器。
              * @param method HTTP 方法 (例如 "GET", "POST", "PUT", "DELETE")。
              * @param pattern URL 路由模式 (例如 "/custom/path", "/items/:id")。
-             * @param handler 处理该路由请求的回调函数 (std::function<void(const Request &, Response &)>)。
+             * @param handler 处理该路由请求的回调函数 (std::function<void(const httplib::Request &, httplib::Response &)>)。
              */
             void addCustomRoute(const std::string& method, const std::string& pattern,
-                                const std::function<void(const Request&, Response&)>& handler)
+                                const std::function<void(const httplib::Request&, httplib::Response&)>& handler)
             {
                 if (method == "GET")
                 {
@@ -198,32 +219,47 @@ namespace LSX_LIB
                 }
             }
 
+            static bool parseId(const std::string& s, long long& out)
+            {
+                if (s.empty() || s.size() > 18) return false;
+                long long val = 0;
+                for (unsigned char c : s)
+                {
+                    if (c < '0' || c > '9') return false;
+                    val = val * 10 + (c - '0');
+                }
+                if (val <= 0) return false;
+                out = val;
+                return true;
+            }
+
             /**
              * @brief 设置服务器的默认路由规则。
              */
             void setupRoutes()
             {
-                svr_.Get("/", [this](const Request& req, Response& res)
+                svr_.Get("/", [this](const httplib::Request& req, httplib::Response& res)
                 {
+                    (void)req;
                     serveIndexPage(res);
                 });
 
-                svr_.Get("/api/data", [this](const Request& req, Response& res)
+                svr_.Get("/api/data", [this](const httplib::Request& req, httplib::Response& res)
                 {
                     getAllConfigs(req, res);
                 });
 
-                svr_.Post("/api/data", [this](const Request& req, Response& res)
+                svr_.Post("/api/data", [this](const httplib::Request& req, httplib::Response& res)
                 {
                     addConfig(req, res);
                 });
 
-                svr_.Put("/api/data/:id", [this](const Request& req, Response& res)
+                svr_.Put("/api/data/:id", [this](const httplib::Request& req, httplib::Response& res)
                 {
                     updateConfig(req, res);
                 });
 
-                svr_.Delete("/api/data/:id", [this](const Request& req, Response& res)
+                svr_.Delete("/api/data/:id", [this](const httplib::Request& req, httplib::Response& res)
                 {
                     deleteConfig(req, res);
                 });
@@ -251,7 +287,7 @@ namespace LSX_LIB
             /**
              * @brief 提供内嵌的首页 HTML 页面。
              */
-            void serveIndexPage(Response& res)
+            void serveIndexPage(httplib::Response& res)
             {
                 std::string html_content = R"HTML_CONTENT(
 <!DOCTYPE html>
@@ -770,7 +806,7 @@ namespace LSX_LIB
             /**
              * @brief 处理获取所有配置项的API请求。
              */
-            void getAllConfigs(const Request& req, Response& res)
+            void getAllConfigs(const httplib::Request& req, httplib::Response& res)
             {
                 try
                 {
@@ -816,7 +852,7 @@ namespace LSX_LIB
             /**
              * @brief 处理新增配置项的API请求。
              */
-            void addConfig(const Request& req, Response& res)
+            void addConfig(const httplib::Request& req, httplib::Response& res)
             {
                 try
                 {
@@ -850,6 +886,12 @@ namespace LSX_LIB
                 {
                     res.status = 400;
                     json error_res = {{"message", "无效的JSON格式: " + std::string(e.what())}};
+                    res.set_content(error_res.dump(), "application/json; charset=utf-8");
+                }
+                catch (const json::out_of_range& e)
+                {
+                    res.status = 400;
+                    json error_res = {{"message", "请求的JSON中缺少必须的字段 (key 或 value): " + std::string(e.what())}};
                     res.set_content(error_res.dump(), "application/json; charset=utf-8");
                 }
                 catch (const json::type_error& e)
@@ -898,7 +940,7 @@ namespace LSX_LIB
             /**
              * @brief 处理更新指定ID配置项的API请求。
              */
-            void updateConfig(const Request& req, Response& res)
+            void updateConfig(const httplib::Request& req, httplib::Response& res)
             {
                 long long id_val = 0;
                 try
@@ -912,7 +954,13 @@ namespace LSX_LIB
                         return;
                     }
 
-                    id_val = std::stoll(req.path_params.at("id"));
+                    if (!parseId(req.path_params.at("id"), id_val))
+                    {
+                        res.status = 400;
+                        json error_res = {{"message", "提供的ID参数不是一个有效的数字。"}};
+                        res.set_content(error_res.dump(), "application/json; charset=utf-8");
+                        return;
+                    }
 
                     auto jsonData = json::parse(req.body);
                     std::string key = jsonData.at("key").get<std::string>();
@@ -987,6 +1035,12 @@ namespace LSX_LIB
                     json error_res = {{"message", "无效的JSON格式: " + std::string(e.what())}};
                     res.set_content(error_res.dump(), "application/json; charset=utf-8");
                 }
+                catch (const json::out_of_range& e)
+                {
+                    res.status = 400;
+                    json error_res = {{"message", "请求的JSON中缺少必须的字段 (key 或 value): " + std::string(e.what())}};
+                    res.set_content(error_res.dump(), "application/json; charset=utf-8");
+                }
                 catch (const json::type_error& e)
                 {
                     res.status = 400;
@@ -1027,7 +1081,7 @@ namespace LSX_LIB
             /**
              * @brief 处理删除指定ID配置项的API请求。
              */
-            void deleteConfig(const Request& req, Response& res)
+            void deleteConfig(const httplib::Request& req, httplib::Response& res)
             {
                 long long id_val = 0;
                 try
@@ -1041,7 +1095,13 @@ namespace LSX_LIB
                         return;
                     }
 
-                    id_val = std::stoll(req.path_params.at("id"));
+                    if (!parseId(req.path_params.at("id"), id_val))
+                    {
+                        res.status = 400;
+                        json error_res = {{"message", "提供的ID参数不是一个有效的数字。"}};
+                        res.set_content(error_res.dump(), "application/json; charset=utf-8");
+                        return;
+                    }
 
                     if (db_.removeAffected("config", "id = " + std::to_string(id_val)) == 0)
                     {
@@ -1085,7 +1145,7 @@ namespace LSX_LIB
             /**
              * @brief 内部辅助方法：获取并返回所有配置项的JSON列表。
              */
-            void returnAllConfigs(Response& res)
+            void returnAllConfigs(httplib::Response& res)
             {
                 try
                 {
@@ -1124,7 +1184,9 @@ namespace LSX_LIB
         private:
             std::mutex runMutex_;
             std::atomic<int> boundPort_{0};
-            Server svr_; ///< httplib 的 HTTP 服务器实例。
+            std::atomic<bool> stopRequested_{false};
+            std::atomic<bool> runActive_{false};
+            httplib::Server svr_; ///< httplib 的 HTTP 服务器实例。
             LSX_LIB::SQLiteDB db_; ///< SQLite 数据库操作实例
             int port_; ///< 服务器监听的端口号。
             std::string baseDir_; ///< 静态文件服务的基础目录。

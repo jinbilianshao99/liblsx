@@ -17,6 +17,7 @@
 #endif
 #include "example_temp_file.h"
 #include "Config/GpioConfig/GPIOReader.h"
+#include "Config/GpioConfig/GpioLine.h"
 
 #include "INIReader.h"
 
@@ -212,4 +213,28 @@ LSX_TEST(INIReader, FileAndStreamCallbacksAreConsistent) {
     std::rewind(input.get());
     auto reject = [](void*, const char*, const char*, const char*) -> int { return 0; };
     LSX_EXPECT_EQ(ini_parse_file(input.get(), reject, nullptr), 2); // 报错行号从 1 起
+}
+
+LSX_TEST(Gpio, ReaderSafetyAndChardevV2EventPipe) {
+    Config::GPIOReader empty("");
+    LSX_EXPECT_TRUE(empty.hanError());
+    Config::GPIOReader nul(std::string("/tmp/gpio\0x", 11));
+    LSX_EXPECT_TRUE(nul.hanError());
+
+#if defined(__linux__) && defined(GPIO_V2_GET_LINE_IOCTL)
+    int fds[2]{-1, -1};
+    LSX_EXPECT_EQ(::pipe(fds), 0);
+    auto line = Config::GpioLine::fromFdForTesting(fds[0], true);
+    gpio_v2_line_event ev{};
+    ev.id = GPIO_V2_LINE_EVENT_RISING_EDGE;
+    ev.timestamp_ns = 123456789ULL;
+    LSX_EXPECT_EQ(::write(fds[1], &ev, sizeof(ev)), static_cast<ssize_t>(sizeof(ev)));
+    ::close(fds[1]);
+    auto got = line.waitEvent(200);
+    LSX_EXPECT_TRUE(got.isOk());
+    LSX_EXPECT_TRUE(got.value().rising);
+    LSX_EXPECT_EQ(got.value().timestampNs, 123456789ULL);
+    auto missing = Config::GpioLine::open("/dev/definitely-not-a-gpiochip", {});
+    LSX_EXPECT_TRUE(missing.isErr());
+#endif
 }

@@ -1,6 +1,6 @@
 # 全部断言用例索引
 
-共 492 个不同的 `LSX_TEST` 名称，含条件编译的 Linux、Windows 用例。**这是源码索引，不是实跑数量或覆盖率。**
+共 528 个不同的 `LSX_TEST` 名称，含条件编译的 Linux、Windows 用例。**这是源码索引，不是实跑数量或覆盖率。**
 运行 `lsx_tests --list` 查看目标实际编入的用例，`lsx_tests test_memory.cpp` 选模块，也可以复制下面的名称精确运行。
 例如 `lsx_tests ByteRing.DeterministicReferenceModel`。
 
@@ -8,7 +8,7 @@
 - 可选依赖使用独立程序：[SQLite](optional/sqlite_regression.cpp) · [配置服务](optional/config_server_regression.cpp)
 - 用例由 `scripts/test-index.py` 生成；新增或移动断言后在源码根运行 `python3 scripts/test-index.py`。
 
-## test_bus.cpp · 29 项
+## test_bus.cpp · 30 项
 
 - [`I2cBus.OpenInjectAndClose`](test_bus.cpp#L97)
 - [`I2cBus.OwnedDescriptorClosedAtDestruction`](test_bus.cpp#L113)
@@ -39,6 +39,7 @@
 - [`I2cBus.BothBackendsEnforceAddressRange`](test_bus.cpp#L418)
 - [`SpiBus.DescriptorFlagsLengthDirectionAndSpeed`](test_bus.cpp#L432)
 - [`SpiBus.ClosedDescriptorsCannotReopenOrQuery`](test_bus.cpp#L449)
+- [`Bus.Phase2PathsMultiAddrAndSpiBatch`](test_bus.cpp#L469)
 
 ## test_channel.cpp · 14 项
 
@@ -57,7 +58,7 @@
 - [`Channel.ContendedDeadlineStillChecksReadiness`](test_channel.cpp#L335)
 - [`Channel.ReceiveMoveConstructsWithoutAssignmentOrExtraTags`](test_channel.cpp#L364)
 
-## test_checksum.cpp · 12 项
+## test_checksum.cpp · 13 项
 
 - [`Checksum.Crc32StandardVector`](test_checksum.cpp#L20)
 - [`Checksum.Crc32Empty`](test_checksum.cpp#L26)
@@ -71,8 +72,9 @@
 - [`Checksum.LargeBufferDeterministic`](test_checksum.cpp#L88)
 - [`Checksum.EverySplitAndResetForAllCrcTypes`](test_checksum.cpp#L110)
 - [`Checksum.EmptyAndWrappingSums`](test_checksum.cpp#L117)
+- [`Checksum.Crc32cAndOptimizedEquivalence`](test_checksum.cpp#L129)
 
-## test_compress.cpp · 21 项
+## test_compress.cpp · 24 项
 
 - [`Compress.DeflateInflateRoundtrip`](test_compress.cpp#L27)
 - [`Compress.DeflateEmptyReturnsEmpty`](test_compress.cpp#L36)
@@ -95,25 +97,29 @@
 - [`Compress.CheckedEmptyAndPlainLimits`](test_compress.cpp#L205)
 - [`Compress.RleCallerBuffers`](test_compress.cpp#L223)
 - [`Compress.RleCallerBufferPlainLimit`](test_compress.cpp#L236)
+- [`Compress.DecodeToSingleStreamAndEdgeCases`](test_compress.cpp#L253)
+- [`Compress.InflateClampsOversizedHintAndGzipMemberCap`](test_compress.cpp#L303)
+- [`Compress.LargeIncompressibleBoundSafe`](test_compress.cpp#L326)
 
-## test_config.cpp · 14 项
+## test_config.cpp · 15 项
 
-- [`INIReader.ParseBasicTypes`](test_config.cpp#L34)
-- [`INIReader.DefaultValuesOnMissing`](test_config.cpp#L51)
-- [`INIReader.SectionNameCaseInsensitive`](test_config.cpp#L59)
-- [`INIReader.CommentsAndBlankLinesIgnored`](test_config.cpp#L64)
-- [`INIReader.NonexistentFileReportsError`](test_config.cpp#L74)
-- [`INIReader.MissingValueWithEmptyDefault`](test_config.cpp#L80)
-- [`INIReader.FileStreamBomSectionsAndContinuation`](test_config.cpp#L86)
-- [`INIReader.FirstMalformedLineReported`](test_config.cpp#L103)
-- [`GPIOReader.MissingValueFileReportsError`](test_config.cpp#L108)
-- [`INIReader.LegacyNumericPrefixes`](test_config.cpp#L117)
-- [`GPIOReader.ReportsBufferedWriteFailure`](test_config.cpp#L129)
-- [`GPIOReader.DistinguishesLowFromInvalidOrMissing`](test_config.cpp#L164)
-- [`INIReader.NonAsciiNamesKeepAsciiCaseFolding`](test_config.cpp#L185)
-- [`INIReader.FileAndStreamCallbacksAreConsistent`](test_config.cpp#L190)
+- [`INIReader.ParseBasicTypes`](test_config.cpp#L35)
+- [`INIReader.DefaultValuesOnMissing`](test_config.cpp#L52)
+- [`INIReader.SectionNameCaseInsensitive`](test_config.cpp#L60)
+- [`INIReader.CommentsAndBlankLinesIgnored`](test_config.cpp#L65)
+- [`INIReader.NonexistentFileReportsError`](test_config.cpp#L75)
+- [`INIReader.MissingValueWithEmptyDefault`](test_config.cpp#L81)
+- [`INIReader.FileStreamBomSectionsAndContinuation`](test_config.cpp#L87)
+- [`INIReader.FirstMalformedLineReported`](test_config.cpp#L104)
+- [`GPIOReader.MissingValueFileReportsError`](test_config.cpp#L109)
+- [`INIReader.LegacyNumericPrefixes`](test_config.cpp#L118)
+- [`GPIOReader.ReportsBufferedWriteFailure`](test_config.cpp#L130)
+- [`GPIOReader.DistinguishesLowFromInvalidOrMissing`](test_config.cpp#L165)
+- [`INIReader.NonAsciiNamesKeepAsciiCaseFolding`](test_config.cpp#L186)
+- [`INIReader.FileAndStreamCallbacksAreConsistent`](test_config.cpp#L191)
+- [`Gpio.ReaderSafetyAndChardevV2EventPipe`](test_config.cpp#L218)
 
-## test_configstore.cpp · 35 项
+## test_configstore.cpp · 37 项
 
 - [`ConfigStore.LoadParseAndTypedGet`](test_configstore.cpp#L35)
 - [`ConfigStore.CaseInsensitiveSectionAndKey`](test_configstore.cpp#L55)
@@ -150,38 +156,44 @@
 - [`ConfigStore.FloatingRangeAndSyntax`](test_configstore.cpp#L532)
 - [`ConfigStore.EmptySectionsPersistInOrder`](test_configstore.cpp#L546)
 - [`ConfigStore.InvalidNamesNeverMutateOrNotify`](test_configstore.cpp#L563)
+- [`ConfigStore.BomSectionCommentsTryGetAndLoadLimit`](test_configstore.cpp#L592)
+- [`ConfigStore.SaveLongFilenamePosix`](test_configstore.cpp#L616)
 
-## test_crypto.cpp · 27 项
+## test_crypto.cpp · 31 项
 
-- [`Aes.InvalidKeyLengthRejected`](test_crypto.cpp#L23)
-- [`Aes.EcbStandardVectorAes128`](test_crypto.cpp#L29)
-- [`Aes.EcbStandardVectorAes192`](test_crypto.cpp#L44)
-- [`Aes.EcbStandardVectorAes256`](test_crypto.cpp#L58)
-- [`Aes.CbcRoundtripAllKeySizes`](test_crypto.cpp#L73)
-- [`Aes.CbcStandardVectorNist80038a`](test_crypto.cpp#L90)
-- [`Aes.CtrRoundtrip`](test_crypto.cpp#L109)
-- [`Aes.BadIvRejected`](test_crypto.cpp#L121)
-- [`Aes.Pkcs7PadUnpad`](test_crypto.cpp#L127)
-- [`Aes.TamperedCbcDetectedByPadding`](test_crypto.cpp#L138)
-- [`Hash.Sha256StandardVectors`](test_crypto.cpp#L151)
-- [`Hash.Sha256LongInput`](test_crypto.cpp#L156)
-- [`Hash.HmacRfc4231Vector`](test_crypto.cpp#L162)
-- [`Hash.HmacKeyLongerThanBlock`](test_crypto.cpp#L168)
-- [`Hash.Base64StandardVectors`](test_crypto.cpp#L176)
-- [`Hash.Base64RoundtripBinary`](test_crypto.cpp#L184)
-- [`Hash.Base64RejectsInvalid`](test_crypto.cpp#L192)
-- [`Hash.HexRoundtrip`](test_crypto.cpp#L198)
-- [`Hash.ConstantTimeEquals`](test_crypto.cpp#L209)
-- [`Aes.CtrStandardVectorAndPartialBlock`](test_crypto.cpp#L218)
-- [`Aes.StringKeysAndDispatchAllModes`](test_crypto.cpp#L229)
-- [`Aes.PaddingFullBlockAndInvalidBlockSizes`](test_crypto.cpp#L249)
-- [`Hash.EmbeddedZerosInMessageAndKey`](test_crypto.cpp#L263)
-- [`Aes.MoveCopyAndReassignment`](test_crypto.cpp#L275)
-- [`Aes.CheckedEmptyMessage`](test_crypto.cpp#L291)
-- [`Aes.IndependentCbcAndCtrTwoBlocksAllKeys`](test_crypto.cpp#L303)
-- [`Hash.CheckedEncodingsAndLineFolding`](test_crypto.cpp#L330)
+- [`Aes.InvalidKeyLengthRejected`](test_crypto.cpp#L25)
+- [`Aes.EcbStandardVectorAes128`](test_crypto.cpp#L31)
+- [`Aes.EcbStandardVectorAes192`](test_crypto.cpp#L46)
+- [`Aes.EcbStandardVectorAes256`](test_crypto.cpp#L60)
+- [`Aes.CbcRoundtripAllKeySizes`](test_crypto.cpp#L75)
+- [`Aes.CbcStandardVectorNist80038a`](test_crypto.cpp#L92)
+- [`Aes.CtrRoundtrip`](test_crypto.cpp#L111)
+- [`Aes.BadIvRejected`](test_crypto.cpp#L123)
+- [`Aes.Pkcs7PadUnpad`](test_crypto.cpp#L129)
+- [`Aes.TamperedCbcDetectedByPadding`](test_crypto.cpp#L140)
+- [`Hash.Sha256StandardVectors`](test_crypto.cpp#L153)
+- [`Hash.Sha256LongInput`](test_crypto.cpp#L158)
+- [`Hash.HmacRfc4231Vector`](test_crypto.cpp#L164)
+- [`Hash.HmacKeyLongerThanBlock`](test_crypto.cpp#L170)
+- [`Hash.Base64StandardVectors`](test_crypto.cpp#L178)
+- [`Hash.Base64RoundtripBinary`](test_crypto.cpp#L186)
+- [`Hash.Base64RejectsInvalid`](test_crypto.cpp#L194)
+- [`Hash.HexRoundtrip`](test_crypto.cpp#L200)
+- [`Hash.ConstantTimeEquals`](test_crypto.cpp#L211)
+- [`Aes.CtrStandardVectorAndPartialBlock`](test_crypto.cpp#L220)
+- [`Aes.StringKeysAndDispatchAllModes`](test_crypto.cpp#L231)
+- [`Aes.PaddingFullBlockAndInvalidBlockSizes`](test_crypto.cpp#L251)
+- [`Hash.EmbeddedZerosInMessageAndKey`](test_crypto.cpp#L265)
+- [`Aes.MoveCopyAndReassignment`](test_crypto.cpp#L277)
+- [`Aes.CheckedEmptyMessage`](test_crypto.cpp#L293)
+- [`Aes.IndependentCbcAndCtrTwoBlocksAllKeys`](test_crypto.cpp#L305)
+- [`Hash.CheckedEncodingsAndLineFolding`](test_crypto.cpp#L332)
+- [`Aes.Pkcs7UnpadConstantTimeAllSizesAndErrors`](test_crypto.cpp#L345)
+- [`Hash.StreamingSha256AndReuse`](test_crypto.cpp#L363)
+- [`Hash.NullPointersAndRandomBytes`](test_crypto.cpp#L382)
+- [`Aead.ChaCha20Poly1305Rfc8439VectorAndTamper`](test_crypto.cpp#L408)
 
-## test_datatransfer.cpp · 25 项
+## test_datatransfer.cpp · 28 项
 
 - [`Tcp.ClientServerLoopback`](test_datatransfer.cpp#L34)
 - [`Tcp.LargePayloadTransfer`](test_datatransfer.cpp#L67)
@@ -195,19 +207,22 @@
 - [`Udp.MulticastJoinAndSend`](test_datatransfer.cpp#L218)
 - [`Udp.ServerSendWithoutPeerIsRejected`](test_datatransfer.cpp#L232)
 - [`Factory.SerialOnInvalidDeviceDoesNotCrash`](test_datatransfer.cpp#L241)
-- [`Factory.TcpTypeCreatesInstance`](test_datatransfer.cpp#L251)
-- [`Udp.TimeoutsCanBeClearedAndSocketCanBeCreatedAgain`](test_datatransfer.cpp#L257)
-- [`Tcp.InvalidAddressDoesNotConnect`](test_datatransfer.cpp#L275)
-- [`Tcp.AcceptTimeoutCancelAndReuse`](test_datatransfer.cpp#L285)
-- [`Factory.TcpTimeoutSurvivesReaccept`](test_datatransfer.cpp#L304)
-- [`Factory.UdpTimeoutSurvivesRecreate`](test_datatransfer.cpp#L325)
-- [`Udp.EmptyDatagramIsNotTimeout`](test_datatransfer.cpp#L341)
-- [`Udp.CompleteTruncatedTimeoutAndZeroCapacity`](test_datatransfer.cpp#L362)
-- [`Tcp.ReceiveAllowsReplyCloseAndReuse`](test_datatransfer.cpp#L396)
-- [`Udp.CloseDuringReadAndReopen`](test_datatransfer.cpp#L428)
-- [`Factory.SerialDefaultPreservesRate`](test_datatransfer.cpp#L453)
-- [`Serial.BackpressureAllowsReadCloseAndReuse`](test_datatransfer.cpp#L493)
-- [`Serial.PartialWritesPreserveBinaryStream`](test_datatransfer.cpp#L539)
+- [`Factory.TcpTypeCreatesInstance`](test_datatransfer.cpp#L254)
+- [`Udp.TimeoutsCanBeClearedAndSocketCanBeCreatedAgain`](test_datatransfer.cpp#L260)
+- [`Tcp.InvalidAddressDoesNotConnect`](test_datatransfer.cpp#L278)
+- [`Tcp.AcceptTimeoutCancelAndReuse`](test_datatransfer.cpp#L288)
+- [`Factory.TcpTimeoutSurvivesReaccept`](test_datatransfer.cpp#L307)
+- [`Factory.UdpTimeoutSurvivesRecreate`](test_datatransfer.cpp#L328)
+- [`Udp.EmptyDatagramIsNotTimeout`](test_datatransfer.cpp#L344)
+- [`Udp.CompleteTruncatedTimeoutAndZeroCapacity`](test_datatransfer.cpp#L365)
+- [`Tcp.ReceiveAllowsReplyCloseAndReuse`](test_datatransfer.cpp#L399)
+- [`Udp.CloseDuringReadAndReopen`](test_datatransfer.cpp#L431)
+- [`Factory.SerialDefaultPreservesRate`](test_datatransfer.cpp#L456)
+- [`Serial.BackpressureAllowsReadCloseAndReuse`](test_datatransfer.cpp#L496)
+- [`Serial.PartialWritesPreserveBinaryStream`](test_datatransfer.cpp#L542)
+- [`Tcp.LocalCloseReturnsNegativeOneFromReceive`](test_datatransfer.cpp#L571)
+- [`Tcp.ConnectWithTimeoutAndReceiveWithStatus`](test_datatransfer.cpp#L590)
+- [`Serial.ConfigAndReceiveTimeoutOnPty`](test_datatransfer.cpp#L620)
 
 ## test_embedded.cpp · 4 项
 
@@ -261,7 +276,7 @@
 - [`Interfaces.CrossModuleTypesCompose`](test_interfaces.cpp#L57)
 - [`Interfaces.TimerDeadlineZeroMeansNeverExpires`](test_interfaces.cpp#L77)
 
-## test_ipc.cpp · 19 项
+## test_ipc.cpp · 20 项
 
 - [`IpcSocket.ClientServerRoundtrip`](test_ipc.cpp#L98)
 - [`IpcSocket.LargePayloadRoundtrip`](test_ipc.cpp#L106)
@@ -282,6 +297,7 @@
 - [`IpcSocket.TransferStatusBeforeConnect`](test_ipc.cpp#L346)
 - [`IpcSocket.ActivePeerTimeoutEofAndReconnect`](test_ipc.cpp#L354)
 - [`IpcSocket.RelativeNameSurvivesChdir`](test_ipc.cpp#L375)
+- [`IpcSocket.LocalCloseReportsCancelledNotEof`](test_ipc.cpp#L397)
 
 ## test_lock.cpp · 16 项
 
@@ -302,90 +318,99 @@
 - [`SharedLockGuard.TimedCustomMutexDispatch`](test_lock.cpp#L293)
 - [`Condition.TwoValuesAlreadyPublishedAreConsumedOnceEach`](test_lock.cpp#L306)
 
-## test_logger.cpp · 14 项
+## test_logger.cpp · 18 项
 
-- [`Logger.LevelFilteringEnforced`](test_logger.cpp#L26)
-- [`Logger.FileRotationRespectsMaxLines`](test_logger.cpp#L47)
-- [`Logger.ConcurrentMultiThreadWrites`](test_logger.cpp#L70)
-- [`Logger.LogMessageContainsMetadata`](test_logger.cpp#L98)
-- [`Logger.SwitchModeAndFlushBeforeDestruction`](test_logger.cpp#L116)
-- [`Logger.SourceLabelsStripBothKindsOfSeparators`](test_logger.cpp#L138)
-- [`Logger.FormatterAndOneLineFileWriter`](test_logger.cpp#L149)
-- [`Logger.SharedPathUsesOneWindowAcrossWriters`](test_logger.cpp#L173)
-- [`Logger.ReopenRestoresPhysicalLinesAndNormalizesEndings`](test_logger.cpp#L188)
-- [`Logger.FailedOpenIsObservable`](test_logger.cpp#L203)
-- [`Logger.ModeSwitchRetainsMostRecentWindow`](test_logger.cpp#L212)
-- [`Logger.RotationAtDirectoryNameLimit`](test_logger.cpp#L251)
-- [`Logger.FileModePinsFirstResolvedRelativePath`](test_logger.cpp#L272)
-- [`Logger.RolloverFailurePreservesSnapshotAndCanRecover`](test_logger.cpp#L300)
+- [`Logger.LevelFilteringEnforced`](test_logger.cpp#L28)
+- [`Logger.FileRotationRespectsMaxLines`](test_logger.cpp#L49)
+- [`Logger.ConcurrentMultiThreadWrites`](test_logger.cpp#L72)
+- [`Logger.LogMessageContainsMetadata`](test_logger.cpp#L100)
+- [`Logger.SwitchModeAndFlushBeforeDestruction`](test_logger.cpp#L118)
+- [`Logger.SourceLabelsStripBothKindsOfSeparators`](test_logger.cpp#L140)
+- [`Logger.FormatterAndOneLineFileWriter`](test_logger.cpp#L151)
+- [`Logger.SharedPathUsesOneWindowAcrossWriters`](test_logger.cpp#L175)
+- [`Logger.ReopenRestoresPhysicalLinesAndNormalizesEndings`](test_logger.cpp#L190)
+- [`Logger.FailedOpenIsObservable`](test_logger.cpp#L205)
+- [`Logger.ModeSwitchRetainsMostRecentWindow`](test_logger.cpp#L214)
+- [`Logger.RotationAtDirectoryNameLimit`](test_logger.cpp#L253)
+- [`Logger.RotationPreservesPosixPermissions`](test_logger.cpp#L274)
+- [`Logger.FileModePinsFirstResolvedRelativePath`](test_logger.cpp#L294)
+- [`Logger.RolloverFailurePreservesSnapshotAndCanRecover`](test_logger.cpp#L322)
+- [`Logger.RotatingFileWriterRollsAndPrunes`](test_logger.cpp#L347)
+- [`Logger.AsyncLogWriterFlushBarrierAndDropPolicy`](test_logger.cpp#L376)
+- [`Logger.ConsoleWriterConcurrentSmoke`](test_logger.cpp#L408)
 
-## test_memory.cpp · 29 项
+## test_memory.cpp · 32 项
 
-- [`Buffer.ConstructAndResize`](test_memory.cpp#L42)
-- [`Buffer.CapacityIsWritableBytes`](test_memory.cpp#L54)
-- [`Buffer.WriteReadAtOffsets`](test_memory.cpp#L63)
-- [`Pipe.WriteThenReadRoundtrip`](test_memory.cpp#L76)
-- [`Pipe.PeekDoesNotConsume`](test_memory.cpp#L87)
-- [`Pipe.BlockingWriteReadAcrossThreads`](test_memory.cpp#L98)
-- [`FIFO.PushPopOrder`](test_memory.cpp#L120)
-- [`FIFO.ConcurrentProducerConsumer`](test_memory.cpp#L135)
-- [`CircularQueue.WrapAroundPreservesOrder`](test_memory.cpp#L159)
-- [`CircularQueue.EmptyCheckAfterDrain`](test_memory.cpp#L178)
-- [`CircularQueue.ReleasesCopyOnlyEventAfterRead`](test_memory.cpp#L187)
-- [`CircularQueue.ExceptionsDoNotCommitQueueChanges`](test_memory.cpp#L207)
-- [`FixedSizeQueue.UmbrellaHeaderExample`](test_memory.cpp#L236)
-- [`FixedSizeQueue.PutGetRoundtripInBlocks`](test_memory.cpp#L243)
-- [`FixedSizeQueue.CapacityLimitEnforced`](test_memory.cpp#L253)
-- [`FixedSizeQueue.MultiThreadTransfer`](test_memory.cpp#L261)
-- [`SharedMemory.CreateWriteReadDestroy`](test_memory.cpp#L294)
-- [`SharedMemory.SecondProcessOrObjectOpensSameRegion`](test_memory.cpp#L313)
-- [`CircularFixedSizeQueue.NegativeTimeoutWaitsForDataAndSpace`](test_memory.cpp#L337)
-- [`SharedMemory.DetachedOwnerCannotLoseSegmentOnReuse`](test_memory.cpp#L359)
-- [`FixedSizePipe.SizesPointersAndTimeouts`](test_memory.cpp#L374)
-- [`BRAMMapper.RejectsInvalidRangeBeforeMapping`](test_memory.cpp#L394)
-- [`Buffer.VectorReadsAreSizedToAvailableData`](test_memory.cpp#L406)
-- [`FIFO.ClearReleasesOldElementsAfterUnlock`](test_memory.cpp#L447)
-- [`CircularQueue.ClearReleasesOldElementsAfterUnlock`](test_memory.cpp#L452)
-- [`SharedMemory.OnlyCreatingProcessCanRemoveSegment`](test_memory.cpp#L457)
-- [`RegisterAccess.SimulatedToolStatusAndOutput`](test_memory.cpp#L482)
-- [`Buffer.TruncationAndRejectedResizePreserveData`](test_memory.cpp#L503)
-- [`Buffer.OverlappingRangesFollowMoveSemantics`](test_memory.cpp#L520)
+- [`Buffer.ConstructAndResize`](test_memory.cpp#L44)
+- [`Buffer.CapacityIsWritableBytes`](test_memory.cpp#L56)
+- [`Buffer.WriteReadAtOffsets`](test_memory.cpp#L65)
+- [`Pipe.WriteThenReadRoundtrip`](test_memory.cpp#L78)
+- [`Pipe.PeekDoesNotConsume`](test_memory.cpp#L89)
+- [`Pipe.BlockingWriteReadAcrossThreads`](test_memory.cpp#L100)
+- [`FIFO.PushPopOrder`](test_memory.cpp#L122)
+- [`FIFO.ConcurrentProducerConsumer`](test_memory.cpp#L137)
+- [`CircularQueue.WrapAroundPreservesOrder`](test_memory.cpp#L161)
+- [`CircularQueue.EmptyCheckAfterDrain`](test_memory.cpp#L180)
+- [`CircularQueue.ReleasesCopyOnlyEventAfterRead`](test_memory.cpp#L189)
+- [`CircularQueue.ExceptionsDoNotCommitQueueChanges`](test_memory.cpp#L209)
+- [`FixedSizeQueue.UmbrellaHeaderExample`](test_memory.cpp#L238)
+- [`FixedSizeQueue.PutGetRoundtripInBlocks`](test_memory.cpp#L245)
+- [`FixedSizeQueue.CapacityLimitEnforced`](test_memory.cpp#L255)
+- [`FixedSizeQueue.MultiThreadTransfer`](test_memory.cpp#L263)
+- [`SharedMemory.CreateWriteReadDestroy`](test_memory.cpp#L296)
+- [`SharedMemory.SecondProcessOrObjectOpensSameRegion`](test_memory.cpp#L315)
+- [`CircularFixedSizeQueue.NegativeTimeoutWaitsForDataAndSpace`](test_memory.cpp#L339)
+- [`SharedMemory.DetachedOwnerCannotLoseSegmentOnReuse`](test_memory.cpp#L361)
+- [`FixedSizePipe.SizesPointersAndTimeouts`](test_memory.cpp#L376)
+- [`BRAMMapper.RejectsInvalidRangeBeforeMapping`](test_memory.cpp#L396)
+- [`BRAMMapper.HighPhysicalAddressIsNotRejectedAsNegative`](test_memory.cpp#L405)
+- [`Buffer.VectorReadsAreSizedToAvailableData`](test_memory.cpp#L423)
+- [`FIFO.ClearReleasesOldElementsAfterUnlock`](test_memory.cpp#L464)
+- [`CircularQueue.ClearReleasesOldElementsAfterUnlock`](test_memory.cpp#L469)
+- [`SharedMemory.OnlyCreatingProcessCanRemoveSegment`](test_memory.cpp#L474)
+- [`RegisterAccess.SimulatedToolStatusAndOutput`](test_memory.cpp#L499)
+- [`Buffer.TruncationAndRejectedResizePreserveData`](test_memory.cpp#L520)
+- [`Buffer.OverlappingRangesFollowMoveSemantics`](test_memory.cpp#L537)
+- [`ByteRing.ZeroCopySpansWrapAround`](test_memory.cpp#L547)
+- [`AtomicByteRing.SpscStressIntegrity`](test_memory.cpp#L571)
 
 ## test_memory_cleanup.cpp · 2 项
 
 - [`MemoryCleanup.WindowsRetriesOnlyFailedOperations`](test_memory_cleanup.cpp#L7)
 - [`MemoryCleanup.SysVDetachAndRemovalHaveSeparateState`](test_memory_cleanup.cpp#L31)
 
-## test_protocol.cpp · 26 项
+## test_protocol.cpp · 28 项
 
-- [`FrameParser.BasicHeaderEnderExtraction`](test_protocol.cpp#L17)
-- [`FrameParser.NoiseBeforeHeaderIgnored`](test_protocol.cpp#L34)
-- [`FrameParser.OverlappingPartialHeader`](test_protocol.cpp#L48)
-- [`FrameParser.StickyPacketsMultipleFrames`](test_protocol.cpp#L61)
-- [`FrameParser.HalfPacketAcrossFeeds`](test_protocol.cpp#L78)
-- [`FrameParser.CheckCallbackRejectsBadFrame`](test_protocol.cpp#L93)
-- [`FrameParser.LengthFieldMode`](test_protocol.cpp#L117)
-- [`FrameParser.LengthFieldTwoByteLittleEndian`](test_protocol.cpp#L131)
-- [`FrameParser.EscapeByteHandling`](test_protocol.cpp#L145)
-- [`FrameParser.OversizedFrameRejected`](test_protocol.cpp#L162)
-- [`FrameParser.ResetClearsState`](test_protocol.cpp#L173)
-- [`FrameParser.ExtractFramesBatch`](test_protocol.cpp#L183)
-- [`FrameParser.BatchRetainsLongHeaderAtEverySplit`](test_protocol.cpp#L195)
-- [`FrameParser.ContentOfStripsHeaderEnder`](test_protocol.cpp#L230)
-- [`FrameParser.RetainsLongestOverlappingHeaderPrefix`](test_protocol.cpp#L239)
-- [`FrameParser.EscapedDelimiterPrefixStaysInPayload`](test_protocol.cpp#L251)
-- [`FrameParser.EscapedLastByteCompletesLengthFrameImmediately`](test_protocol.cpp#L272)
-- [`FrameParser.LengthFieldFourBytesWithOffsetAndEmptyPayload`](test_protocol.cpp#L294)
-- [`FrameParser.DisableEscapeRestoresLiteralByte`](test_protocol.cpp#L307)
-- [`FrameParser.DelimiterSuffixAloneIsPayloadAtEverySplit`](test_protocol.cpp#L321)
-- [`FrameParser.CallbackCanResetAndSelectNextDelimiter`](test_protocol.cpp#L343)
-- [`FrameParser.NestedFrameAtEverySplitKeepsOuterViewAndPending`](test_protocol.cpp#L370)
-- [`FrameParser.ExceptionsLeaveNextFrameIndependent`](test_protocol.cpp#L395)
-- [`FrameParser.Crc8CoverageIncludesChecksumOnlyFrame`](test_protocol.cpp#L436)
-- [`FrameParser.ExactLimitRetainsNextHeaderAcrossChunks`](test_protocol.cpp#L449)
-- [`FrameParser.BulkMatchesBytewiseAtEveryChunkBoundary`](test_protocol.cpp#L471)
+- [`FrameParser.BasicHeaderEnderExtraction`](test_protocol.cpp#L18)
+- [`FrameParser.NoiseBeforeHeaderIgnored`](test_protocol.cpp#L35)
+- [`FrameParser.OverlappingPartialHeader`](test_protocol.cpp#L49)
+- [`FrameParser.StickyPacketsMultipleFrames`](test_protocol.cpp#L62)
+- [`FrameParser.HalfPacketAcrossFeeds`](test_protocol.cpp#L79)
+- [`FrameParser.CheckCallbackRejectsBadFrame`](test_protocol.cpp#L94)
+- [`FrameParser.LengthFieldMode`](test_protocol.cpp#L118)
+- [`FrameParser.LengthFieldTwoByteLittleEndian`](test_protocol.cpp#L132)
+- [`FrameParser.EscapeByteHandling`](test_protocol.cpp#L146)
+- [`FrameParser.OversizedFrameRejected`](test_protocol.cpp#L163)
+- [`FrameParser.ResetClearsState`](test_protocol.cpp#L174)
+- [`FrameParser.ExtractFramesBatch`](test_protocol.cpp#L184)
+- [`FrameParser.BatchRetainsLongHeaderAtEverySplit`](test_protocol.cpp#L196)
+- [`FrameParser.ContentOfStripsHeaderEnder`](test_protocol.cpp#L231)
+- [`FrameParser.RetainsLongestOverlappingHeaderPrefix`](test_protocol.cpp#L240)
+- [`FrameParser.EscapedDelimiterPrefixStaysInPayload`](test_protocol.cpp#L252)
+- [`FrameParser.EscapedLastByteCompletesLengthFrameImmediately`](test_protocol.cpp#L273)
+- [`FrameParser.LengthFieldFourBytesWithOffsetAndEmptyPayload`](test_protocol.cpp#L295)
+- [`FrameParser.DisableEscapeRestoresLiteralByte`](test_protocol.cpp#L308)
+- [`FrameParser.DelimiterSuffixAloneIsPayloadAtEverySplit`](test_protocol.cpp#L322)
+- [`FrameParser.CallbackCanResetAndSelectNextDelimiter`](test_protocol.cpp#L344)
+- [`FrameParser.NestedFrameAtEverySplitKeepsOuterViewAndPending`](test_protocol.cpp#L371)
+- [`FrameParser.ExceptionsLeaveNextFrameIndependent`](test_protocol.cpp#L396)
+- [`FrameParser.Crc8CoverageIncludesChecksumOnlyFrame`](test_protocol.cpp#L437)
+- [`FrameParser.ExactLimitRetainsNextHeaderAcrossChunks`](test_protocol.cpp#L450)
+- [`FrameParser.BulkMatchesBytewiseAtEveryChunkBoundary`](test_protocol.cpp#L472)
+- [`FrameParser.BigEndianLengthDisableAndConfigReset`](test_protocol.cpp#L511)
+- [`StaticFrameParser.ZeroHeapHeaderEnderAndBigEndianLength`](test_protocol.cpp#L545)
 
-## test_result.cpp · 21 项
+## test_result.cpp · 22 项
 
 - [`Result.OkCarriesValue`](test_result.cpp#L16)
 - [`Result.ErrCarriesError`](test_result.cpp#L23)
@@ -408,6 +433,7 @@
 - [`Result.ArraySnapshotAndExplicitBorrow`](test_result.cpp#L231)
 - [`Result.CopyOnlyErrorMap`](test_result.cpp#L251)
 - [`Result.ErrorMapRespectsMoveExceptions`](test_result.cpp#L280)
+- [`Result.ConvertingCtorsSameTypeAndCombinators`](test_result.cpp#L302)
 
 ## test_review_fixes.cpp · 15 项
 
@@ -427,7 +453,7 @@
 - [`ReviewFix.SerializeRejectsUnknownWireType`](test_review_fixes.cpp#L232)
 - [`ReviewFix.CompressEmptyInputSafe`](test_review_fixes.cpp#L245)
 
-## test_serialize.cpp · 29 项
+## test_serialize.cpp · 30 项
 
 - [`Serialize.FixedWidthRoundtrip`](test_serialize.cpp#L20)
 - [`Serialize.LittleEndianLayout`](test_serialize.cpp#L52)
@@ -458,8 +484,9 @@
 - [`Serialize.ReaderBorrowsOnlyFromNamedWriterData`](test_serialize.cpp#L441)
 - [`Serialize.WriterCanReuseOwnOutputSafely`](test_serialize.cpp#L472)
 - [`Serialize.FixedFieldSizeContractIsCheckedBeforeKeyWrite`](test_serialize.cpp#L487)
+- [`Serialize.FixedWriterZeroCopyViewsAndEndian16`](test_serialize.cpp#L504)
 
-## test_statemachine.cpp · 38 项
+## test_statemachine.cpp · 41 项
 
 - [`StateMachine.BasicTransitions`](test_statemachine.cpp#L36)
 - [`StateMachine.ConditionalDispatchFiltersStaleEvents`](test_statemachine.cpp#L47)
@@ -499,8 +526,11 @@
 - [`StateMachine.TickDoesNotReviveOldGenerationAfterEntryException`](test_statemachine.cpp#L601)
 - [`StateMachine.ParentCycleRejectedWithoutChangingLinks`](test_statemachine.cpp#L618)
 - [`StateMachine.NonDefaultConstructibleKeysAndCustomDot`](test_statemachine.cpp#L641)
+- [`StateMachine.GuardAwareFallbackAndHierarchy`](test_statemachine.cpp#L666)
+- [`StateMachine.OnExitSelfReplacementAndReentrantForceState`](test_statemachine.cpp#L685)
+- [`StateMachine.GuardReentrantAddTransitionSafe`](test_statemachine.cpp#L708)
 
-## test_thread.cpp · 32 项
+## test_thread.cpp · 35 项
 
 - [`ThreadWrapper.StartStopRunsTask`](test_thread.cpp#L22)
 - [`ThreadWrapper.StopWithoutStartIsSafe`](test_thread.cpp#L37)
@@ -534,8 +564,11 @@
 - [`Scheduler.NonpositivePeriodicIntervalDoesNotRun`](test_thread.cpp#L521)
 - [`ThreadPool.DirectTasksIsolateExceptionsAndKeepWorkerAlive`](test_thread.cpp#L534)
 - [`Scheduler.WorkerStopStillWaitsForExternalShutdown`](test_thread.cpp#L546)
+- [`ThreadPool.ShutdownFromWorkerDoesNotDeadlock`](test_thread.cpp#L575)
+- [`ThreadPool.SubmitPendingAndWaitIdle`](test_thread.cpp#L586)
+- [`Scheduler.CancelTaskByIdAndRapidShutdown`](test_thread.cpp#L612)
 
-## test_timer.cpp · 25 项
+## test_timer.cpp · 27 项
 
 - [`TimerWheel.StartStopIdempotent`](test_timer.cpp#L19)
 - [`TimerWheel.OnceFiresAfterDelay`](test_timer.cpp#L29)
@@ -562,15 +595,18 @@
 - [`TimerWheel.CallbackShutdownAndExternalJoin`](test_timer.cpp#L332)
 - [`TimerWheel.CancelReleasesCaptureOutsideLock`](test_timer.cpp#L348)
 - [`TimerWheel.PeriodicMutableStateSurvivesRequeue`](test_timer.cpp#L364)
+- [`TimerWheel.FixedRateAndCancelAll`](test_timer.cpp#L382)
+- [`Deadline.InfiniteImmediateAndTimePoint`](test_timer.cpp#L398)
 
-## test_websocket.cpp · 9 项
+## test_websocket.cpp · 10 项
 
-- [`WebSocket.RoundTripTextBinaryEmptyAndClose`](test_websocket.cpp#L46)
-- [`WebSocket.InvalidOptionsAndAcceptTimeout`](test_websocket.cpp#L94)
-- [`WebSocket.PathAndOriginPolicy`](test_websocket.cpp#L125)
-- [`WebSocket.EnforcesMessageLimitAndRejectsInvalidLocalText`](test_websocket.cpp#L153)
-- [`WebSocket.ReceiveDeadlineClosesSession`](test_websocket.cpp#L177)
-- [`WebSocket.ExplicitNumericRoute`](test_websocket.cpp#L197)
-- [`WebSocket.HandshakeEofIsIo`](test_websocket.cpp#L215)
-- [`WebSocket.PayloadLengthTransitions`](test_websocket.cpp#L242)
-- [`WebSocket.SessionOutlivesListenerAndServerInitiatesClose`](test_websocket.cpp#L278)
+- [`WebSocket.RoundTripTextBinaryEmptyAndClose`](test_websocket.cpp#L49)
+- [`WebSocket.InvalidOptionsAndAcceptTimeout`](test_websocket.cpp#L97)
+- [`WebSocket.PathAndOriginPolicy`](test_websocket.cpp#L128)
+- [`WebSocket.EnforcesMessageLimitAndRejectsInvalidLocalText`](test_websocket.cpp#L156)
+- [`WebSocket.ReceiveIdleTimeoutKeepsSession`](test_websocket.cpp#L180)
+- [`WebSocket.ExplicitNumericRoute`](test_websocket.cpp#L206)
+- [`WebSocket.HandshakeEofIsIo`](test_websocket.cpp#L224)
+- [`WebSocket.PayloadLengthTransitions`](test_websocket.cpp#L251)
+- [`WebSocket.SessionOutlivesListenerAndServerInitiatesClose`](test_websocket.cpp#L287)
+- [`WebSocket.PingCustomCloseAndByteStreamAttach`](test_websocket.cpp#L321)

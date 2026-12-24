@@ -571,3 +571,60 @@ LSX_TEST(Scheduler, WorkerStopStillWaitsForExternalShutdown) {
     sched.shutdown();
     LSX_EXPECT_EQ(result, std::future_status::ready);
 }
+
+LSX_TEST(ThreadPool, ShutdownFromWorkerDoesNotDeadlock) {
+    Thread::ThreadPool pool(2);
+    auto done = pool.enqueue([&] {
+        pool.shutdown();
+        return 7;
+    });
+    LSX_EXPECT_TRUE(done.wait_for(2s) == std::future_status::ready);
+    LSX_EXPECT_EQ(done.get(), 7);
+    pool.shutdown();
+}
+
+LSX_TEST(ThreadPool, SubmitPendingAndWaitIdle) {
+    Thread::ThreadPool pool(2);
+    auto f1 = pool.submit([](int a, int b) { return a + b; }, 19, 23);
+    auto f2 = pool.submit([] {
+        throw std::runtime_error("boom");
+    });
+    pool.waitIdle();
+    LSX_EXPECT_EQ(pool.pendingTasks(), 0u);
+    LSX_EXPECT_EQ(f1.get(), 42);
+    bool threw = false;
+    try { f2.get(); } catch (const std::runtime_error&) { threw = true; }
+    LSX_EXPECT_TRUE(threw);
+
+    // Calling waitIdle from worker thread must throw instead of deadlocking.
+    auto selfGuard = pool.submit([&pool] {
+        bool caught = false;
+        try { pool.waitIdle(); } catch (const std::logic_error&) { caught = true; }
+        return caught;
+    });
+    LSX_EXPECT_TRUE(selfGuard.get());
+    pool.shutdown();
+    bool stoppedThrew = false;
+    try { (void)pool.submit([] { return 1; }); } catch (const std::runtime_error&) { stoppedThrew = true; }
+    LSX_EXPECT_TRUE(stoppedThrew);
+}
+
+LSX_TEST(Scheduler, CancelTaskByIdAndRapidShutdown) {
+    Thread::Scheduler scheduler;
+    std::atomic<int> onceHits{0};
+    const auto id = scheduler.scheduleOnceWithId(200, [&] { ++onceHits; });
+    LSX_EXPECT_TRUE(id != Thread::Scheduler::kInvalidTaskId);
+    LSX_EXPECT_TRUE(scheduler.cancel(id));
+    LSX_EXPECT_TRUE(!scheduler.cancel(Thread::Scheduler::kInvalidTaskId));
+    std::this_thread::sleep_for(260ms);
+    LSX_EXPECT_EQ(onceHits.load(), 0);
+
+    std::atomic<int> ticks{0};
+    const auto pid = scheduler.schedulePeriodicWithId(20, [&] { ++ticks; });
+    LSX_EXPECT_TRUE(pid != Thread::Scheduler::kInvalidTaskId);
+    std::this_thread::sleep_for(70ms);
+    LSX_EXPECT_TRUE(scheduler.cancel(pid));
+    scheduler.shutdown();
+    const int after = ticks.load();
+    LSX_EXPECT_TRUE(after >= 1);
+}

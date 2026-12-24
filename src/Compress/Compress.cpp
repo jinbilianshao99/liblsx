@@ -32,11 +32,16 @@ CodecResult pack(const std::uint8_t* data, std::size_t len, Level level, Format 
     const std::uint8_t empty = 0;
     if (!len) data = &empty; // miniz 即使输入长为 0 也会推进指针。
     const bool gzip = format == Format::Gzip;
-    const auto bound = mz_compressBound(static_cast<mz_ulong>(len));
+    // 用 64 位计算压缩上界，避免 Windows x64 (LLP64) / ARM32 上 mz_ulong (32 位) 乘法回绕。
+    const std::uint64_t n = static_cast<std::uint64_t>(len);
+    const std::uint64_t boundA = 128u + (n * 110u) / 100u;
+    const std::uint64_t boundB = 128u + n + ((n / 31744u) + 1u) * 5u;
+    const std::uint64_t bound64 = std::max(boundA, boundB);
     const std::size_t overhead = gzip ? 18 : 0;
-    if (bound < len || bound > maxInput || bound > Bytes{}.max_size() - overhead)
+    if (bound64 > maxInput || bound64 > Bytes{}.max_size() - overhead)
         return {Status::LimitExceeded, {}};
-    Bytes out(static_cast<std::size_t>(bound) + overhead);
+    const std::size_t bound = static_cast<std::size_t>(bound64);
+    Bytes out(bound + overhead);
     mz_stream stream{};
     const int window = format == Format::Zlib ? MZ_DEFAULT_WINDOW_BITS : -MZ_DEFAULT_WINDOW_BITS;
     if (mz_deflateInit2(&stream, std::clamp(static_cast<int>(level), 0, 10),
@@ -66,13 +71,10 @@ CodecResult pack(const std::uint8_t* data, std::size_t len, Level level, Format 
     return {Status::Ok, std::move(out)};
 }
 
-// 每次只处理一个流。pos 指向下一个未消费的输入，used 是跨成员累计的有效输出。
-Status unpackStream(const std::uint8_t* data, std::size_t len, std::size_t& pos, int window,
+// 每次只处理一个流，复用调用方初始化的 mz_stream。pos 指向下一个未消费的输入，used 是跨成员累计的有效输出。
+Status unpackStream(mz_stream& stream, const std::uint8_t* data, std::size_t len, std::size_t& pos,
                     Bytes& out, std::size_t& used, std::size_t limit)
 {
-    mz_stream stream{};
-    if (mz_inflateInit2(&stream, window) != MZ_OK) return Status::CodecError;
-    struct End { mz_stream& stream; ~End() { mz_inflateEnd(&stream); } } end{stream};
     stream.next_in = data + pos;
     stream.avail_in = static_cast<unsigned int>(len - pos);
     for (;;)
@@ -151,19 +153,31 @@ CodecResult unpack(const std::uint8_t* data, std::size_t len, Format format,
                    std::size_t limit, std::size_t hint = 0)
 {
     if (!data || len == 0) return {Status::InvalidData, {}};
-    if (len > maxInput || hint > limit) return {Status::LimitExceeded, {}};
+    if (len > maxInput) return {Status::LimitExceeded, {}};
     if (format == Format::Zlib && needsZlibDictionary(data, len))
         return {Status::UnsupportedDictionary, {}};
+    hint = std::min(hint, limit);
     const auto initial = std::min(len, limit / 4) * 4;
     Bytes out(hint ? hint : std::min(limit, std::max<std::size_t>(1024, initial)));
     std::size_t pos = 0, used = 0;
     const int window = format == Format::Zlib ? MZ_DEFAULT_WINDOW_BITS : -MZ_DEFAULT_WINDOW_BITS;
     const bool gzip = format == Format::Gzip;
+    mz_stream stream{};
+    if (mz_inflateInit2(&stream, window) != MZ_OK) return {Status::CodecError, {}};
+    struct End { mz_stream& s; ~End() { mz_inflateEnd(&s); } } end{stream};
+    constexpr std::size_t maxGzipMembers = 65536;
+    std::size_t members = 0;
     do
     {
-        if (gzip && !readGzipHeader(data, len, pos)) return {Status::InvalidData, {}};
+        if (gzip)
+        {
+            if (members >= maxGzipMembers) return {Status::LimitExceeded, {}};
+            if (!readGzipHeader(data, len, pos)) return {Status::InvalidData, {}};
+            if (members > 0 && mz_inflateReset(&stream) != MZ_OK) return {Status::CodecError, {}};
+            ++members;
+        }
         const auto start = used;
-        const auto status = unpackStream(data, len, pos, window, out, used, limit);
+        const auto status = unpackStream(stream, data, len, pos, out, used, limit);
         if (status != Status::Ok) return {status, {}};
         if (!gzip) break;
         if (len - pos < 8 || readLE(data + pos + 4, 4) != used - start)
@@ -239,6 +253,53 @@ BufferResult rleDecodeTo(const std::uint8_t* data, std::size_t len, std::uint8_t
 {
     if (!out && capacity) return {Status::InvalidData, 0};
     return rle(data, len, out, capacity, false);
+}
+
+BufferResult decodeTo(Format format, const std::uint8_t* data, std::size_t len,
+                      std::uint8_t* out, std::size_t capacity) noexcept
+{
+    if (format == Format::Rle) return rleDecodeTo(data, len, out, capacity);
+    if (!data || len == 0 || (!out && capacity)) return {Status::InvalidData, 0};
+    if (format != Format::RawDeflate && format != Format::Zlib && format != Format::Gzip)
+        return {Status::InvalidData, 0};
+
+    const std::uint8_t* body = data;
+    std::size_t bodyLen = len;
+    int flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    std::uint32_t expectedCrc = 0;
+    std::uint32_t expectedSize = 0;
+
+    if (format == Format::Gzip)
+    {
+        std::size_t pos = 0;
+        if (!readGzipHeader(data, len, pos)) return {Status::InvalidData, 0};
+        body = data + pos;
+        bodyLen = len - pos - 8;
+        expectedCrc = readLE(data + len - 8, 4);
+        expectedSize = readLE(data + len - 4, 4);
+    }
+    else if (format == Format::Zlib)
+    {
+        if (needsZlibDictionary(data, len)) return {Status::UnsupportedDictionary, 0};
+        flags |= TINFL_FLAG_PARSE_ZLIB_HEADER;
+    }
+
+    tinfl_decompressor decoder;
+    tinfl_init(&decoder);
+    std::uint8_t dummy = 0;
+    std::uint8_t* dst = capacity ? out : &dummy;
+    std::size_t inLen = bodyLen;
+    std::size_t outLen = capacity;
+    const auto status = tinfl_decompress(&decoder, body, &inLen, dst, dst, &outLen, flags);
+    if (status == TINFL_STATUS_HAS_MORE_OUTPUT) return {Status::BufferTooSmall, 0};
+    if (status != TINFL_STATUS_DONE || inLen != bodyLen) return {Status::InvalidData, 0};
+    if (format == Format::Gzip)
+    {
+        const auto actualCrc = outLen == 0 ? 0u : crc32(dst, outLen);
+        if (static_cast<std::uint32_t>(outLen) != expectedSize || actualCrc != expectedCrc)
+            return {Status::InvalidData, 0};
+    }
+    return {Status::Ok, outLen};
 }
 
 CodecResult encode(Format format, const Bytes& data, std::size_t maxPlain, Level level)

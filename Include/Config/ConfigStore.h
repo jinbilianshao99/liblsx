@@ -48,6 +48,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <type_traits>
@@ -87,10 +88,14 @@ public:
     // ---- 读写文件 ----
 
     /// @brief 从 INI 文件加载；返回 Result（打开、读取或解析失败时携带路径，保留旧配置）
+    /// Windows 下路径按 UTF-8 解释（非法 UTF-8 回退 ANSI）；POSIX 下按原样传递。
     // 成功加载会替换所有键，并在锁外通知变化。
     OpResult load(const std::string& path);
 
-    /// @brief 保存到 INI 文件（覆盖写）；失败返回 Err
+    /// @brief 从 INI 文件加载，并限制最大读取字节数；超过 maxBytes 时返回 Err。
+    OpResult load(const std::string& path, std::size_t maxBytes);
+
+    /// @brief 保存到 INI 文件（覆盖写）；失败返回 Err。Windows 下路径按 UTF-8 解释。
     OpResult save(const std::string& path) const;
 
     /// @brief 从字符串解析（便于测试或网络下发配置）
@@ -129,6 +134,20 @@ public:
             return parseValue<T>(getString(section, key), default_value);
         else
             static_assert(sizeof(T) == 0, "ConfigStore::get<T> unsupported type");
+    }
+
+    /// 严格取值：键不存在或无法按 T 解析时返回 std::nullopt（区分缺失与非法请配合 has()）。
+    template <typename T>
+    std::optional<T> tryGet(const std::string& section, const std::string& key) const
+    {
+        static_assert(std::is_same_v<T, std::string> || std::is_same_v<T, bool> ||
+                      std::is_floating_point_v<T> || std::is_integral_v<T>,
+                      "ConfigStore::tryGet<T> unsupported type");
+        if (!has(section, key)) return std::nullopt;
+        const auto raw = getString(section, key);
+        T out{};
+        if (!tryParseValue<T>(raw, out)) return std::nullopt;
+        return out;
     }
 
     /// 名称须能无损写入 INI：非空，无首尾空白、NUL、CR、LF；
@@ -253,30 +272,36 @@ private:
     }
 
     template <typename T>
-    static T parseValue(const std::string& s, T def)
+    static bool tryParseValue(const std::string& s, T& out)
     {
-        if constexpr (std::is_same_v<T, std::string>) return s;
+        if constexpr (std::is_same_v<T, std::string>)
+        {
+            out = s;
+            return true;
+        }
         else if constexpr (std::is_same_v<T, bool>)
         {
             auto t = trim(s);
             for (auto& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (t == "true" || t == "yes" || t == "on" || t == "1") return true;
-            if (t == "false" || t == "no" || t == "off" || t == "0") return false;
-            return def;
+            if (t == "true" || t == "yes" || t == "on" || t == "1") { out = true; return true; }
+            if (t == "false" || t == "no" || t == "off" || t == "0") { out = false; return true; }
+            return false;
         }
         else
         {
             const auto t = trim(s);
-            if (t.empty()) return def;
+            if (t.empty()) return false;
             try
             {
                 if constexpr (std::is_floating_point_v<T>)
                 {
                     long double value;
                     if (!parseFloating(t, value) ||
-                        std::abs(value) > (std::numeric_limits<T>::max)()) return def;
+                        std::abs(value) > (std::numeric_limits<T>::max)()) return false;
                     const auto converted = static_cast<T>(value);
-                    return converted == 0 && value != 0 ? def : converted;
+                    if (converted == 0 && value != 0) return false;
+                    out = converted;
+                    return true;
                 }
                 else
                 {
@@ -286,23 +311,32 @@ private:
                         (t[start + 1] == 'x' || t[start + 1] == 'X') ? 16 : 10;
                     if constexpr (std::is_unsigned_v<T>)
                     {
-                        if (t.front() == '-') return def;
+                        if (t.front() == '-') return false;
                         const auto value = std::stoull(t, &n, base);
-                        if (n != t.size() || value > (std::numeric_limits<T>::max)()) return def;
-                        return static_cast<T>(value);
+                        if (n != t.size() || value > (std::numeric_limits<T>::max)()) return false;
+                        out = static_cast<T>(value);
+                        return true;
                     }
                     else
                     {
                         const auto value = std::stoll(t, &n, base);
                         if (n != t.size() || value < (std::numeric_limits<T>::lowest)() ||
-                            value > (std::numeric_limits<T>::max)()) return def;
-                        return static_cast<T>(value);
+                            value > (std::numeric_limits<T>::max)()) return false;
+                        out = static_cast<T>(value);
+                        return true;
                     }
                 }
             }
-            catch (const std::invalid_argument&) { return def; }
-            catch (const std::out_of_range&) { return def; }
+            catch (const std::invalid_argument&) { return false; }
+            catch (const std::out_of_range&) { return false; }
         }
+    }
+
+    template <typename T>
+    static T parseValue(const std::string& s, T def)
+    {
+        T out{};
+        return tryParseValue<T>(s, out) ? out : def;
     }
 
     const std::string& ensureSection(const std::string& section);

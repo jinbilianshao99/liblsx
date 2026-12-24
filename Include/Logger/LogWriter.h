@@ -194,6 +194,31 @@ namespace LSX_LIB {
             std::shared_ptr<State> state_;
         };
 
+        /**
+         * @brief 按字节或行数滚动的多文件日志输出器（保留持久缓冲 FILE*）。
+         * @details 与 FileWriter（单文件保留最近 N 行）互补：当写入超过 maxBytes 或 maxLines 时，
+         * 将当前文件重命名为 path.1，历史文件依次向后滚动直至 path.<maxFiles>。
+         */
+        class RotatingFileWriter : public LogWriter {
+        public:
+            RotatingFileWriter(const std::string& filePath,
+                               std::size_t maxBytes = 10 * 1024 * 1024,
+                               std::size_t maxFiles = 5,
+                               std::size_t maxLines = 0);
+            ~RotatingFileWriter() override;
+
+            void Write(const std::string& text) override;
+            void Flush() override;
+            std::size_t ErrorCount() const noexcept;
+
+            RotatingFileWriter(const RotatingFileWriter&) = delete;
+            RotatingFileWriter& operator=(const RotatingFileWriter&) = delete;
+
+        private:
+            struct Impl;
+            std::unique_ptr<Impl> impl_;
+        };
+
     } // namespace Logger
 } // namespace LSX_LIB
 

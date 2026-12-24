@@ -16,7 +16,8 @@
  *
  * @example
  * @code
- * #include <iostream>
+ * #include <algorithm>
+#include <iostream>
  * #include <unistd.h>
  * #include <ThreadPool.h>
  * #include <IThreadPool.h> // 包含接口头文件
@@ -81,7 +82,9 @@
 #include "DataTransfer/GlobalErrorMutex.h"
 // 包含 LIBLSX::LockManager::LockGuard 头文件
 #include "LockManager/LockGuard.h"
+#include <algorithm>
 #include <iostream>
+#include <stdexcept>
 #include <queue>
 #include <thread>
 #include <mutex>
@@ -133,10 +136,15 @@ namespace LSX_LIB
                 if (numThreads == 0) numThreads = 1;
 
                 workers.reserve(numThreads);
+                worker_ids_.reserve(numThreads);
                 try
                 {
                     for (size_t i = 0; i < numThreads; ++i)
+                    {
+                        std::lock_guard<std::mutex> lock(ids_mutex_);
                         workers.emplace_back([this] { runWorker(); });
+                        worker_ids_.push_back(workers.back().get_id());
+                    }
                 }
                 catch (...)
                 {
@@ -224,12 +232,54 @@ namespace LSX_LIB
                     }
 
                     // 将 packaged_task 的执行包装成 std::function<void()> 并添加到任务队列
-                    tasks.emplace([task]() { (*task)(); });
+                    tasks.emplace([task = std::move(task)]() { (*task)(); });
                 }
                 // 通知一个等待中的工作线程有新任务
                 condition.notify_one();
                 // 返回 future 对象
                 return res;
+            }
+
+            /// 与 enqueue(f, args...) 等价的语义化别名；停止后抛出 std::runtime_error。
+            template <class F, class... Args>
+            auto submit(F&& f, Args&&... args) -> std::future<std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>>
+            {
+                using return_type = std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>;
+                auto task = std::make_shared<std::packaged_task<return_type()>>(
+                    [fn = std::forward<F>(f),
+                     params = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]()
+                    mutable -> return_type {
+                        return std::apply([&](auto&... values) -> return_type {
+                            return std::invoke(static_cast<StoredArg<F>>(fn),
+                                               static_cast<StoredArg<Args>>(values)...);
+                        }, params);
+                    });
+
+                std::future<return_type> res = task->get_future();
+                {
+                    std::lock_guard<std::mutex> lock(queue_mutex);
+                    if (stop)
+                        throw std::runtime_error("submit on stopped ThreadPool");
+                    tasks.emplace([task = std::move(task)]() { (*task)(); });
+                }
+                condition.notify_one();
+                return res;
+            }
+
+            /// 当前排队等待执行的任务数量。
+            std::size_t pendingTasks() const
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex);
+                return tasks.size();
+            }
+
+            /// 阻塞直到所有已提交任务执行完毕（队列为空且无活跃任务）。不可从工作线程内调用。
+            void waitIdle()
+            {
+                if (onWorkerThread())
+                    throw std::logic_error("waitIdle called from ThreadPool worker thread");
+                std::unique_lock<std::mutex> lock(queue_mutex);
+                idle_condition_.wait(lock, [this] { return tasks.empty() && active_tasks_ == 0; });
             }
 
             /// 停止接受新任务，已提交的任务继续执行。可从任意线程调用，不等待任务完成。
@@ -248,7 +298,7 @@ namespace LSX_LIB
             void shutdown() override
             {
                 requestStop();
-                if (current_pool == this)
+                if (onWorkerThread())
                     return;
 
                 std::lock_guard<std::mutex> lock(join_mutex);
@@ -268,9 +318,15 @@ namespace LSX_LIB
             }
 
         private:
+            bool onWorkerThread() const
+            {
+                std::lock_guard<std::mutex> lock(ids_mutex_);
+                const auto self = std::this_thread::get_id();
+                return std::find(worker_ids_.begin(), worker_ids_.end(), self) != worker_ids_.end();
+            }
+
             void runWorker()
             {
-                current_pool = this;
                 while (true)
                 {
                     std::function<void()> task;
@@ -281,6 +337,7 @@ namespace LSX_LIB
                             return;
                         task = std::move(tasks.front());
                         tasks.pop();
+                        ++active_tasks_;
                     }
                     // packaged_task 将异常交给 future；纯 void 接口没有 future，
                     // 故在工作线程边界处理，不能让单个任务终止整个进程。
@@ -296,15 +353,24 @@ namespace LSX_LIB
                     {
                         std::cerr << "[LIBLSX] ThreadPool task failed.\n";
                     }
+                    {
+                        std::lock_guard<std::mutex> lock(queue_mutex);
+                        --active_tasks_;
+                        if (tasks.empty() && active_tasks_ == 0)
+                            idle_condition_.notify_all();
+                    }
                 }
             }
 
-            inline static thread_local const ThreadPool* current_pool = nullptr;
             std::vector<std::thread> workers; /**< 工作线程数组。存储线程池中的工作线程对象。 */
+            std::vector<std::thread::id> worker_ids_; /**< 由 ids_mutex_ 保护的线程 ID（避免与 join 或构造竞态）。 */
+            mutable std::mutex ids_mutex_;
             std::queue<std::function<void()>> tasks; /**< 任务队列。存储待执行的任务，每个任务是一个 `std::function<void()>`。 */
-            std::mutex queue_mutex; /**< 互斥锁，保护任务队列的并发访问。 */
+            mutable std::mutex queue_mutex; /**< 互斥锁，保护任务队列的并发访问。 */
             std::mutex join_mutex; /**< 串行化外部调用者对工作线程的 join。 */
             std::condition_variable condition; /**< 条件变量，用于工作线程在任务队列为空时等待，以及在有新任务或线程池停止时被唤醒。 */
+            std::condition_variable idle_condition_;
+            std::size_t active_tasks_ = 0;
             bool stop = false; /**< 由 queue_mutex 保护的停止标志。 */
         };
     }

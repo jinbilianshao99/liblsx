@@ -45,6 +45,7 @@
 #include <stdexcept>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -95,24 +96,27 @@ public:
 
     void writeU16(std::uint16_t v)
     {
-        buf_.push_back(static_cast<std::uint8_t>(v));
-        buf_.push_back(static_cast<std::uint8_t>(v >> 8));
+        const std::uint8_t tmp[2]{
+            static_cast<std::uint8_t>(v),
+            static_cast<std::uint8_t>(v >> 8)
+        };
+        buf_.insert(buf_.end(), tmp, tmp + 2);
     }
 
     void writeU32(std::uint32_t v)
     {
+        std::uint8_t tmp[4];
         for (int i = 0; i < 4; ++i)
-        {
-            buf_.push_back(static_cast<std::uint8_t>(v >> (i * 8)));
-        }
+            tmp[i] = static_cast<std::uint8_t>(v >> (i * 8));
+        buf_.insert(buf_.end(), tmp, tmp + 4);
     }
 
     void writeU64(std::uint64_t v)
     {
+        std::uint8_t tmp[8];
         for (int i = 0; i < 8; ++i)
-        {
-            buf_.push_back(static_cast<std::uint8_t>(v >> (i * 8)));
-        }
+            tmp[i] = static_cast<std::uint8_t>(v >> (i * 8));
+        buf_.insert(buf_.end(), tmp, tmp + 8);
     }
 
     void writeI8(std::int8_t v)   { writeU8(static_cast<std::uint8_t>(v)); }
@@ -159,9 +163,10 @@ public:
 
     // ---- 字符串与字节数组 ----
 
-    /// varint 长度前缀 + 原始字节（无 NUL 结尾）
+    /// varint 长度前缀 + 原始字节（无 NUL 结尾），预留总容量以提供更强异常安全。
     void writeString(const std::string& s)
     {
+        buf_.reserve(buf_.size() + s.size() + 10);
         writeVarint(s.size());
         buf_.insert(buf_.end(), s.begin(), s.end());
     }
@@ -176,6 +181,7 @@ public:
             writeBytes(snapshot);
             return;
         }
+        buf_.reserve(buf_.size() + len + 10);
         writeVarint(len);
         if (len) buf_.insert(buf_.end(), data, data + len);
     }
@@ -444,6 +450,51 @@ public:
         return s;
     }
 
+    /// 零拷贝读取 varint 长度前缀 + 字符串视图（不分配内存，视图随源缓冲存活）。
+    bool readStringView(std::string_view& out) noexcept
+    {
+        const std::uint64_t len = readVarint();
+        if (len > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            err_ = ReadError::LengthOverflow;
+            out = {};
+            return false;
+        }
+        const auto n = static_cast<std::size_t>(len);
+        if (fail() || !check(n))
+        {
+            out = {};
+            return false;
+        }
+        out = std::string_view(reinterpret_cast<const char*>(data_ + pos_), n);
+        pos_ += n;
+        return true;
+    }
+
+    /// 零拷贝读取 varint 长度前缀 + 原始字节指针视图（不分配内存，视图随源缓冲存活）。
+    bool readBytesView(const std::uint8_t*& out, std::size_t& out_len) noexcept
+    {
+        const std::uint64_t len = readVarint();
+        if (len > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            err_ = ReadError::LengthOverflow;
+            out = nullptr;
+            out_len = 0;
+            return false;
+        }
+        const auto n = static_cast<std::size_t>(len);
+        if (fail() || !check(n))
+        {
+            out = nullptr;
+            out_len = 0;
+            return false;
+        }
+        out = data_ + pos_;
+        out_len = n;
+        pos_ += n;
+        return true;
+    }
+
     /// 读取 varint 长度前缀 + 字节数组（与 writeBytes 对称）
     std::vector<std::uint8_t> readBytes()
     {
@@ -573,6 +624,118 @@ private:
     std::size_t size_;
     std::size_t pos_ = 0;
     ReadError err_ = ReadError::None;
+};
+
+/**
+ * @class FixedBinaryWriter
+ * @brief 零堆分配、无异常的小端二进制写入器，写入调用方提供的固定缓冲区。
+ */
+class FixedBinaryWriter
+{
+public:
+    FixedBinaryWriter(std::uint8_t* buffer, std::size_t capacity) noexcept
+        : data_(buffer), capacity_(buffer ? capacity : 0) {}
+
+    std::size_t size() const noexcept { return pos_; }
+    std::size_t capacity() const noexcept { return capacity_; }
+    std::size_t remaining() const noexcept { return capacity_ - pos_; }
+    void reset() noexcept { pos_ = 0; }
+    const std::uint8_t* data() const noexcept { return data_; }
+
+    bool writeU8(std::uint8_t v) noexcept
+    {
+        if (remaining() < 1) return false;
+        data_[pos_++] = v;
+        return true;
+    }
+
+    bool writeU16(std::uint16_t v) noexcept
+    {
+        if (remaining() < 2) return false;
+        data_[pos_++] = static_cast<std::uint8_t>(v);
+        data_[pos_++] = static_cast<std::uint8_t>(v >> 8);
+        return true;
+    }
+
+    bool writeU32(std::uint32_t v) noexcept
+    {
+        if (remaining() < 4) return false;
+        for (int i = 0; i < 4; ++i)
+            data_[pos_ + i] = static_cast<std::uint8_t>(v >> (i * 8));
+        pos_ += 4;
+        return true;
+    }
+
+    bool writeU64(std::uint64_t v) noexcept
+    {
+        if (remaining() < 8) return false;
+        for (int i = 0; i < 8; ++i)
+            data_[pos_ + i] = static_cast<std::uint8_t>(v >> (i * 8));
+        pos_ += 8;
+        return true;
+    }
+
+    bool writeI8(std::int8_t v) noexcept   { return writeU8(static_cast<std::uint8_t>(v)); }
+    bool writeI16(std::int16_t v) noexcept { return writeU16(static_cast<std::uint16_t>(v)); }
+    bool writeI32(std::int32_t v) noexcept { return writeU32(static_cast<std::uint32_t>(v)); }
+    bool writeI64(std::int64_t v) noexcept { return writeU64(static_cast<std::uint64_t>(v)); }
+
+    bool writeF32(float v) noexcept
+    {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return writeU32(bits);
+    }
+
+    bool writeF64(double v) noexcept
+    {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return writeU64(bits);
+    }
+
+    bool writeBool(bool v) noexcept { return writeU8(v ? 1 : 0); }
+
+    bool writeVarint(std::uint64_t v) noexcept
+    {
+        std::uint8_t tmp[10];
+        std::size_t n = 0;
+        while (v >= 0x80u)
+        {
+            tmp[n++] = static_cast<std::uint8_t>(v) | 0x80u;
+            v >>= 7;
+        }
+        tmp[n++] = static_cast<std::uint8_t>(v);
+        if (remaining() < n) return false;
+        std::memcpy(data_ + pos_, tmp, n);
+        pos_ += n;
+        return true;
+    }
+
+    bool writeBytes(const std::uint8_t* src, std::size_t len) noexcept
+    {
+        if (len && !src) return false;
+        const std::size_t saved = pos_;
+        if (!writeVarint(len)) return false;
+        if (remaining() < len)
+        {
+            pos_ = saved;
+            return false;
+        }
+        if (len) std::memcpy(data_ + pos_, src, len);
+        pos_ += len;
+        return true;
+    }
+
+    bool writeString(std::string_view s) noexcept
+    {
+        return writeBytes(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
+    }
+
+private:
+    std::uint8_t* data_ = nullptr;
+    std::size_t capacity_ = 0;
+    std::size_t pos_ = 0;
 };
 
 } // namespace Serialize

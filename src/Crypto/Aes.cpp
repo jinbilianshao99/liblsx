@@ -3,6 +3,7 @@
  * @brief AES C++ 封装实现（分发到 vendor 的 128/192/256 三实例）
  */
 #include "Crypto/Aes.h"
+#include "SecureZero.h"
 
 #include <algorithm>
 #include <utility>
@@ -16,15 +17,26 @@ constexpr std::size_t kBlock = 16;
 using Bytes = std::vector<std::uint8_t>;
 } // namespace
 
-Aes::Aes(const std::vector<std::uint8_t>& key) : key_(key)
+Aes::Aes(const std::vector<std::uint8_t>& key)
 {
     if (key.size() == 16) key_bits_ = 128;
     else if (key.size() == 24) key_bits_ = 192;
     else if (key.size() == 32) key_bits_ = 256;
+    if (key_bits_ != 0) key_ = key;
 }
 
 Aes::Aes(const std::string& key)
-    : Aes(std::vector<std::uint8_t>(key.begin(), key.end())) {}
+{
+    if (key.size() == 16) key_bits_ = 128;
+    else if (key.size() == 24) key_bits_ = 192;
+    else if (key.size() == 32) key_bits_ = 256;
+    if (key_bits_ != 0) key_.assign(key.begin(), key.end());
+}
+
+Aes::~Aes()
+{
+    detail::secureZero(key_.data(), key_.size());
+}
 
 Aes::Aes(Aes&& other) noexcept
     : key_(std::move(other.key_)), key_bits_(std::exchange(other.key_bits_, 0)) {}
@@ -33,6 +45,7 @@ Aes& Aes::operator=(Aes&& other) noexcept
 {
     if (this != &other)
     {
+        detail::secureZero(key_.data(), key_.size());
         key_ = std::move(other.key_);
         key_bits_ = std::exchange(other.key_bits_, 0);
     }
@@ -54,11 +67,15 @@ std::vector<std::uint8_t> pkcs7Pad(const std::vector<std::uint8_t>& data, std::s
 bool pkcs7Unpad(std::vector<std::uint8_t>& data, std::size_t block)
 {
     if (block == 0 || block > 255 || data.empty() || data.size() % block != 0) return false;
-    std::uint8_t pad = data.back();
-    if (pad == 0 || pad > block || pad > data.size()) return false;
-    for (std::size_t i = data.size() - pad; i < data.size(); ++i)
-        if (data[i] != pad) return false;
-    data.resize(data.size() - pad);
+    const std::size_t n = data.size();
+    const std::uint32_t pad = data[n - 1];
+    std::uint32_t bad = ((pad - 1u) >> 31) | ((static_cast<std::uint32_t>(block) - pad) >> 31);
+    for (std::size_t i = 0; i < block; ++i) {
+        const std::uint32_t mask = 0u - ((static_cast<std::uint32_t>(i) - pad) >> 31);
+        bad |= (static_cast<std::uint32_t>(data[n - 1 - i]) ^ pad) & mask;
+    }
+    if (bad != 0) return false;
+    data.resize(n - pad);
     return true;
 }
 

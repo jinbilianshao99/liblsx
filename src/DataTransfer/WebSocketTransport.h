@@ -15,7 +15,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <bcrypt.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -26,11 +25,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #endif
 
+#include "Crypto/Random.h"
 #include "DataTransfer/WebSocket.h"
 #include <algorithm>
 #include <array>
@@ -91,45 +88,10 @@ auto ioError(const char* operation, int e = lastError()) {
 
 // Client nonce and per-frame masking key must be unpredictable. No weak fallback.
 bool randomBytes(Byte* out, std::size_t size) {
-#ifdef _WIN32
-    return ::BCryptGenRandom(nullptr, out, static_cast<ULONG>(size),
-                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-#else
-#if defined(__linux__) && defined(SYS_getrandom)
-    // Use the syscall to keep the library buildable with older embedded libc.
-    // GRND_NONBLOCK = 1: fail closed when boot-time entropy is not ready.
-    while (size) {
-        const auto n = ::syscall(SYS_getrandom, out, size, 1u);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno == ENOSYS) break;
-        if (n <= 0) return false;
-        out += n;
-        size -= static_cast<std::size_t>(n);
-    }
-    if (!size) return true;
-#endif
-    int fd;
-    do {
-        fd = ::open("/dev/urandom", O_RDONLY
-#ifdef O_CLOEXEC
-                    | O_CLOEXEC
-#endif
-        );
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    while (size) {
-        const auto n = ::read(fd, out, size);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        out += n;
-        size -= static_cast<std::size_t>(n);
-    }
-    ::close(fd);
-    return size == 0;
-#endif
+    return LSX_LIB::Crypto::randomFill(out, size);
 }
 
-class Socket {
+class Socket : public ByteStream {
     Handle fd_ = invalid;
 
     Result<void> wait(bool writing, Deadline end) const {
@@ -190,6 +152,9 @@ public:
     Socket& operator=(const Socket&) = delete;
     ~Socket() { reset(); }
     bool open() const noexcept { return fd_ != invalid; }
+    bool isOpen() const noexcept override { return open(); }
+    void close() noexcept override { reset(); }
+    Result<void> waitReadable(Deadline end) override { return wait(false, end); }
     void reset() noexcept {
         if (!open()) return;
 #ifdef _WIN32
@@ -220,6 +185,10 @@ public:
     Result<void> listenOn(const addrinfo& addr, std::uint16_t& port) {
         auto r = prepare(::socket(addr.ai_family, SOCK_STREAM, IPPROTO_TCP));
         if (r.isErr()) return r;
+#ifndef _WIN32
+        const int reuse = 1;
+        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
         if (::bind(fd_, addr.ai_addr, static_cast<AddressLength>(addr.ai_addrlen)) != 0)
             return ioError("bind");
         if (::listen(fd_, SOMAXCONN) != 0) return ioError("listen");
@@ -240,13 +209,22 @@ public:
             if (fd != invalid) return peer.prepare(fd);
             const auto e = lastError();
             if (interrupted(e)) continue;
+#ifdef _WIN32
+            if (e == WSAECONNRESET) continue;
+#else
+            if (e == ECONNABORTED
+#ifdef EPROTO
+                || e == EPROTO
+#endif
+            ) continue;
+#endif
             if (!blocked(e)) return ioError("accept", e);
             auto r = wait(false, end);
             if (r.isErr()) return r;
         }
     }
 
-    Result<void> writeAll(const void* data, std::size_t size, Deadline end) const {
+    Result<void> writeAll(const void* data, std::size_t size, Deadline end) override {
         auto p = static_cast<const char*>(data);
         while (size) {
             if (Clock::now() >= end) return timedOut();
@@ -271,7 +249,7 @@ public:
         return {};
     }
 
-    Result<std::size_t> readSome(void* data, std::size_t size, Deadline end) const {
+    Result<std::size_t> readSome(void* data, std::size_t size, Deadline end) override {
         for (;;) {
             if (Clock::now() >= end) return timedOut();
             const auto n = ::recv(fd_, static_cast<char*>(data), static_cast<int>(size), 0);
@@ -292,18 +270,60 @@ class Wire {
     std::array<Byte, 4096> input_{};
     std::size_t pos_ = 0;
     std::size_t used_ = 0;
+    std::unique_ptr<ByteStream> owned_;
+    ByteStream* stream_ = nullptr;
 
 public:
-    Socket socket;
-    bool buffered() const { return pos_ < used_; }
+    Wire() : owned_(std::make_unique<Socket>()), stream_(owned_.get()) {}
+    explicit Wire(std::unique_ptr<ByteStream> custom)
+        : owned_(std::move(custom)), stream_(owned_.get()) {}
+
+    ByteStream& stream() noexcept { return *stream_; }
+    const ByteStream& stream() const noexcept { return *stream_; }
+    Socket* rawSocket() noexcept { return dynamic_cast<Socket*>(stream_); }
+    bool isOpen() const noexcept { return stream_ && stream_->isOpen(); }
+    void close() noexcept { if (stream_) stream_->close(); }
+    bool buffered() const noexcept { return pos_ < used_; }
+
+    Result<void> readHeaderChunk(std::string& storage, std::size_t limit, Deadline end) {
+        for (;;) {
+            if (buffered()) {
+                const std::size_t avail = used_ - pos_;
+                const auto* begin = reinterpret_cast<const char*>(input_.data() + pos_);
+                const std::size_t room = limit - storage.size();
+                const std::size_t scan = std::min(avail, room);
+                storage.append(begin, scan);
+                const auto found = storage.find("\r\n\r\n");
+                if (found != std::string::npos) {
+                    const std::size_t endPos = found + 4;
+                    const std::size_t prevLen = storage.size() - scan;
+                    const std::size_t consumedFromChunk = endPos > prevLen ? (endPos - prevLen) : 0;
+                    pos_ += consumedFromChunk;
+                    storage.resize(endPos);
+                    return {};
+                }
+                pos_ += scan;
+                if (storage.size() >= limit) {
+                    return failure(ErrorCode::Protocol, "WebSocket HTTP header limit exceeded");
+                }
+                continue;
+            }
+            if (Clock::now() >= end) return timedOut();
+            auto n = stream_->readSome(input_.data(), input_.size(), end);
+            if (n.isErr()) return Err(std::move(n).error());
+            pos_ = 0;
+            used_ = n.value();
+        }
+    }
+
     Result<void> readExact(void* data, std::size_t size, Deadline end) {
         auto p = static_cast<Byte*>(data);
         while (size) {
             if (Clock::now() >= end) return timedOut();
             if (!buffered()) {
                 const bool direct = size >= input_.size();
-                auto n = direct ? socket.readSome(p, size, end)
-                                : socket.readSome(input_.data(), input_.size(), end);
+                auto n = direct ? stream_->readSome(p, size, end)
+                                : stream_->readSome(input_.data(), input_.size(), end);
                 if (n.isErr()) return Err(std::move(n).error());
                 if (direct) {
                     p += n.value();

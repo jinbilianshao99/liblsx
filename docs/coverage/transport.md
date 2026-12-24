@@ -51,7 +51,7 @@ cmake --build build/transport --parallel 2 --target lsx_tests example_datatransf
 | 监听、主动连接、文本、含 NUL 的二进制、空消息与关闭握手 | `listen`、`port`、`accept`、`connect`、`sendText`、`sendBinary`、`receive`、`close`、`isOpen` | `RoundTripTextBinaryEmptyAndClose`，含 70,000 字节二进制和重复关闭 |
 | 配置、地址与路由 | 指定 `host`、`connectAddress`、端口与每次 I/O 超时 | `ExplicitNumericRoute`、`InvalidOptionsAndAcceptTimeout`：检查错误地址、预解析回环和监听等待超时后的成功接入 |
 | 路径与来源策略 | 监听端和客户端指定目标、Origin | `PathAndOriginPolicy`：路径不匹配、来源不匹配、正常接受 |
-| 消息上限、UTF-8 与超时后行为 | 本地超长发送报错，连接仍可收发 | `EnforcesMessageLimitAndRejectsInvalidLocalText`、`ReceiveDeadlineClosesSession`：边界、对端超限、会话超时关闭 |
+| 消息上限、UTF-8 与超时后行为 | 本地超长发送报错，连接仍可收发 | `EnforcesMessageLimitAndRejectsInvalidLocalText`、`ReceiveIdleTimeoutKeepsSession`：边界、对端超限、空闲超时保持连接 |
 | 握手时连接提前断开 | 正常路径见回显示例 | `HandshakeEofIsIo`：无 HTTP 字节的对端退出归类为 Io 而非 Protocol |
 | 消息长度编码变化 | 代码中直接比较原始字节 | `PayloadLengthTransitions`：两端回环检查 0、1、125、126、127、65535、65536 字节数据 |
 | 会话生命周期、连续消息、监听端主动关闭 | 已建立的会话可独立于监听端存在 | `SessionOutlivesListenerAndServerInitiatesClose`：关闭监听、移动会话、连续收取文本/二进制/文本、服务端发起关闭 |

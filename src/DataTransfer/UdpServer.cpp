@@ -49,34 +49,43 @@ namespace LSX_LIB::DataTransfer
         auto pending = std::make_shared<detail::SocketSession>();
 
 #ifdef _WIN32
-  sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (sockfd == INVALID_SOCKET) {
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpServer::create: socket failed. Error: " << WSAGetLastError() << std::endl;
-    return false;
-  }
+        sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sockfd == INVALID_SOCKET) {
+            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
+            std::cerr << "[LIBLSX] UdpServer::create: socket failed. Error: " << WSAGetLastError() << std::endl;
+            return false;
+        }
+        detail::disableUdpConnReset(sockfd);
+        if (!detail::setSocketNonblocking(sockfd, true)) {
+            ::closesocket(sockfd);
+            sockfd = INVALID_SOCKET;
+            return false;
+        }
 #else
-        sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, 0);
         if (sockfd < 0)
         {
-            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
+            LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex);
             std::cerr << "[LIBLSX] UdpServer::create: socket failed. Error: " << strerror(errno) << std::endl;
             return false;
         }
 #endif
+#ifdef _WIN32
+        {
+            int exclusive = 1;
+            ::setsockopt(sockfd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                         reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+        }
+#else
         // 允许套接字地址重用
         int opt = 1;
         if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt)) < 0)
         {
-#ifdef _WIN32
-    LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
-    std::cerr << "[LIBLSX] UdpServer::create: setsockopt(SO_REUSEADDR) failed. Error: " << WSAGetLastError() << std::endl;
-#else
             LSX_LIB::LockManager::LockGuard<std::mutex> lock_err(g_error_mutex); // 锁定错误输出
             std::cerr << "[LIBLSX] UdpServer::create: setsockopt(SO_REUSEADDR) failed. Error: " << strerror(errno) << std::endl;
-#endif
             // 不是关键错误，但报告
         }
+#endif
 
         if (bind(sockfd,
                  reinterpret_cast<struct sockaddr*>(&localAddr),
@@ -116,25 +125,22 @@ namespace LSX_LIB::DataTransfer
 
     bool UdpServer::sendTo(const uint8_t* data, size_t size, const sockaddr_in& peer)
     {
-        std::lock_guard<std::mutex> lock(mtx);
-#ifdef _WIN32
-        const bool valid_socket = sockfd != INVALID_SOCKET;
-#else
-        const bool valid_socket = sockfd >= 0;
-#endif
-        if (!valid_socket || peer.sin_family != AF_INET || peer.sin_port == 0 ||
+        std::shared_ptr<detail::SocketSession> session;
+        int timeout = -1;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            session = session_;
+            timeout = sendTimeoutMs_;
+        }
+        if (!session || peer.sin_family != AF_INET || peer.sin_port == 0 ||
             size > 65507 || (!data && size))
         {
             std::lock_guard<std::mutex> error_lock(g_error_mutex);
             std::cerr << "[LIBLSX] UdpServer::sendTo: "
-                      << (valid_socket ? "Invalid destination or datagram." : "Socket is closed.") << '\n';
+                      << (session ? "Invalid destination or datagram." : "Socket is closed.") << '\n';
             return false;
         }
-        const char empty = 0;
-        const auto sent = ::sendto(sockfd, data ? reinterpret_cast<const char*>(data) : &empty,
-                                   static_cast<int>(size), 0,
-                                   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
-        if (sent >= 0 && static_cast<size_t>(sent) == size) return true;
+        if (detail::sendDatagram(session, data, size, peer, timeout)) return true;
         std::lock_guard<std::mutex> error_lock(g_error_mutex);
         std::cerr << "[LIBLSX] UdpServer::sendTo failed: "
 #ifdef _WIN32

@@ -151,7 +151,7 @@ namespace LSX_LIB {
              * 在 Logger 对象销毁时自动调用 Flush()，确保所有缓冲的日志都被写入。
              * 同时负责释放 LogWriter 资源。
              */
-            ~Logger() = default;
+            ~Logger();
 
             // 禁止拷贝和赋值，Logger 对象管理 LogWriter 资源和状态，拷贝不安全且无意义。
             /**
@@ -194,11 +194,28 @@ namespace LSX_LIB {
             /**
              * @brief 动态设置日志输出模式。
              * 切换日志消息的输出目标。如果模式发生变化，会创建新的 LogWriter 实例并替换当前的。
-             * 此方法是线程安全的。
+             * 此方法是线程安全的，且提供强异常安全保证（新 writer 构造成功后才替换旧 writer）。
              *
              * @param mode 新的输出模式 (Console 或 File)。
              */
             void SetOutputMode(OutputMode mode);
+
+            /**
+             * @brief 动态更改文件输出路径与最大行数。
+             * 若当前处于 File 模式（非自定义 writer），会立即切换到新的 FileWriter。
+             */
+            void SetFilePath(const std::string& path, std::size_t maxLines = 1000);
+
+            /**
+             * @brief 设置自定义日志输出器（如 RotatingFileWriter 或 AsyncLogWriter）。
+             * 切换前会 Flush 旧的输出器。传入 nullptr 时忽略。
+             */
+            void SetCustomWriter(std::unique_ptr<LogWriter> writer);
+
+            /**
+             * @brief 无锁判断指定级别的日志是否会被记录。
+             */
+            bool ShouldLog(LogLevel level) const noexcept;
 
             /**
              * @brief 获取当前输出模式。
@@ -273,6 +290,7 @@ namespace LSX_LIB {
              * 用于判断是否需要切换 LogWriter 实例。
              */
             OutputMode current_output_mode_;          // 追踪当前输出模式，避免不必要的切换
+            bool custom_writer_ = false;              // 是否使用 SetCustomWriter 设置的自定义输出器
         };
 
         // --- 日志宏 ---
@@ -282,7 +300,7 @@ namespace LSX_LIB {
 
         /**
          * @brief 通用日志记录宏。
-         * 这是其他级别日志宏的基础。根据指定的日志级别和消息，调用 Logger 实例的 Log 方法。
+         * 这是其他级别日志宏的基础。先通过 ShouldLog 短路过滤，未达级别时不求值 message。
          * 自动捕获源代码文件名、行号和函数名。
          *
          * @param logger_instance Logger 类的实例。
@@ -290,7 +308,13 @@ namespace LSX_LIB {
          * @param message 日志消息体字符串。
          */
 #define LSX_LOG_COMMON(logger_instance, level, message) \
-            (logger_instance).Log((level), (message), __FILE__, __LINE__, __func__)
+            do { \
+                auto& _lsx_logger_ref = (logger_instance); \
+                const auto _lsx_log_level = (level); \
+                if (_lsx_logger_ref.ShouldLog(_lsx_log_level)) { \
+                    _lsx_logger_ref.Log(_lsx_log_level, (message), __FILE__, __LINE__, __func__); \
+                } \
+            } while (0)
 
         /**
          * @brief 记录 DEBUG 级别日志的宏。

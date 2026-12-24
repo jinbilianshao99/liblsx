@@ -460,8 +460,13 @@ inline int ini_parse_stream(ini_reader reader, void *stream,
  * @param user
  * @return
  */
+inline char *lsx_ini_fgets(char *s, int n, void *st) {
+    return std::fgets(s, n, static_cast<FILE *>(st));
+}
+
 inline int ini_parse_file(FILE *file, ini_handler handler, void *user) {
-    return ini_parse_stream((ini_reader) fgets, file, handler, user);
+    if (!file) return -1;
+    return ini_parse_stream(lsx_ini_fgets, file, handler, user);
 }
 
 /**
@@ -594,7 +599,7 @@ namespace LSX_LIB::Config {
                         bool default_value) const;
 
     protected:
-        int _error; /**< 解析错误代码 */
+        int _error = 0; /**< 解析错误代码 */
         std::map<std::string, std::string> _values; /**< 存储键值对的映射 */
         std::set<std::string> _sections; /**< 存储节名称的集合 */
 

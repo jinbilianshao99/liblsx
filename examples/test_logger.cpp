@@ -14,11 +14,13 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include "Logger.h"
 #include "LogCommon.h"
+#include "AsyncLogWriter.h"
 
 using namespace LSX_LIB;
 using namespace std::chrono_literals;
@@ -269,6 +271,26 @@ LSX_TEST(Logger, RotationAtDirectoryNameLimit) {
     dir.path[0] = 0;
 }
 
+LSX_TEST(Logger, RotationPreservesPosixPermissions) {
+    LogTestDirectory dir;
+    const auto path = std::string(dir.path) + "/perm.log";
+    {
+        std::ofstream init(path, std::ios::binary);
+        init << "seed\n";
+    }
+    LSX_EXPECT_EQ(::chmod(path.c_str(), 0644), 0);
+    Logger::FileWriter writer(path, 2);
+    for (const auto* line : {"a", "b", "c", "d", "e"}) writer.Write(line);
+    struct stat st{};
+    const int rc = ::lstat(path.c_str(), &st);
+    const auto contents = readLog(path);
+    std::remove(path.c_str());
+    LSX_EXPECT_EQ(rc, 0);
+    LSX_EXPECT_EQ(st.st_mode & 0777, 0644);
+    LSX_EXPECT_EQ(writer.ErrorCount(), 0u);
+    LSX_EXPECT_EQ(contents, std::string("d\ne\n"));
+}
+
 LSX_TEST(Logger, FileModePinsFirstResolvedRelativePath) {
     LogTestDirectory a, b;
     RestoreWorkingDirectory restore;
@@ -321,3 +343,78 @@ LSX_TEST(Logger, RolloverFailurePreservesSnapshotAndCanRecover) {
     LSX_EXPECT_EQ(final, std::string("recovered\n"));
 }
 #endif
+
+LSX_TEST(Logger, RotatingFileWriterRollsAndPrunes) {
+    example::TemporaryFile file;
+    const std::string p1 = file.path + ".1";
+    const std::string p2 = file.path + ".2";
+    const std::string p3 = file.path + ".3";
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
+    std::remove(p3.c_str());
+    {
+        Logger::RotatingFileWriter writer(file.path, 30, 2, 0);
+        for (int i = 0; i < 8; ++i) {
+            writer.Write("line-" + std::to_string(i) + "-abcdefghij");
+        }
+        writer.Flush();
+        LSX_EXPECT_EQ(writer.ErrorCount(), 0u);
+    }
+    const auto cur = readLog(file.path);
+    const auto b1 = readLog(p1);
+    const auto b2 = readLog(p2);
+    const bool b3Exists = std::ifstream(p3).good();
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
+    std::remove(p3.c_str());
+    LSX_EXPECT_TRUE(!cur.empty());
+    LSX_EXPECT_TRUE(!b1.empty());
+    LSX_EXPECT_TRUE(!b2.empty());
+    LSX_EXPECT_TRUE(!b3Exists);
+}
+
+LSX_TEST(Logger, AsyncLogWriterFlushBarrierAndDropPolicy) {
+    struct CountingWriter : Logger::LogWriter {
+        std::atomic<int> writes{0};
+        std::atomic<int> flushes{0};
+        void Write(const std::string&) override { ++writes; }
+        void Flush() override { ++flushes; }
+    };
+    auto raw = std::make_unique<CountingWriter>();
+    auto* observer = raw.get();
+    {
+        Logger::AsyncLogWriter async(std::move(raw), 64, Logger::AsyncLogWriter::OverflowPolicy::Block);
+        for (int i = 0; i < 50; ++i) async.Write("msg");
+        async.Flush();
+        LSX_EXPECT_EQ(observer->writes.load(), 50);
+        LSX_EXPECT_TRUE(observer->flushes.load() >= 1);
+    }
+    // Custom writer integration + ShouldLog short-circuit
+    example::TemporaryFile file;
+    Logger::Logger logger({Logger::LogLevel::WARNING, Logger::OutputMode::Console, file.path, 10});
+    int evalCount = 0;
+    auto expensive = [&]() { ++evalCount; return std::string("debug"); };
+    LSX_LOG_DEBUG(logger, expensive());
+    LSX_LOG_INFO(logger, expensive());
+    LSX_EXPECT_EQ(evalCount, 0);
+    auto sink = std::make_unique<Logger::RotatingFileWriter>(file.path, 1024, 2, 0);
+    logger.SetCustomWriter(std::make_unique<Logger::AsyncLogWriter>(std::move(sink), 16));
+    LSX_LOG_ERROR(logger, expensive());
+    logger.Flush();
+    LSX_EXPECT_EQ(evalCount, 1);
+    LSX_EXPECT_TRUE(readLog(file.path).find("debug") != std::string::npos);
+}
+
+LSX_TEST(Logger, ConsoleWriterConcurrentSmoke) {
+    Logger::ConsoleWriter cw;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&cw, t] {
+            for (int i = 0; i < 5; ++i) {
+                cw.Write("[smoke] t=" + std::to_string(t) + " i=" + std::to_string(i));
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    LSX_EXPECT_TRUE(true);
+}

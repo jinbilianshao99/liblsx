@@ -68,7 +68,13 @@ namespace LSX_LIB
     namespace DataTransfer {
 
         /**
-         * @brief 用于保护全局错误输出的互斥锁。
+         * @brief 返回全局错误输出互斥锁引用。
+         * Windows 下链接共享库 (DLL) 时优先使用此函数，避免 MSVC 下直接导入数据符号导致 LNK2001。
+         */
+        std::mutex& errorMutex() noexcept;
+
+        /**
+         * @brief 用于保护全局错误输出的互斥锁（已过时：MSVC 下链接 DLL 请改用 errorMutex()）。
          * 在多线程环境中，当多个线程可能同时向标准错误流 (std::cerr) 写入时，
          * 应使用此互斥锁来同步访问，防止输出交错或数据竞争。
          */

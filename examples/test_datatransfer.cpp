@@ -239,10 +239,13 @@ LSX_TEST(Udp, ServerSendWithoutPeerIsRejected) {
 }
 
 LSX_TEST(Factory, SerialOnInvalidDeviceDoesNotCrash) {
-    // The serial implementation does not support generic millisecond timeouts.
+    // SerialPort now supports millisecond timeouts; -2 is rejected cleanly.
+    auto badTimeout = DataTransfer::CommunicationFactory::create(
+        DataTransfer::CommType::SERIAL, "", 0, "/dev/null", 115200, -2);
+    LSX_EXPECT_TRUE(!badTimeout);
     auto serial = DataTransfer::CommunicationFactory::create(
         DataTransfer::CommType::SERIAL, "", 0, "/dev/null", 115200, 100);
-    LSX_EXPECT_TRUE(!serial);
+    LSX_EXPECT_TRUE(serial && !serial->create());
     auto device = DataTransfer::CommunicationFactory::create(
         DataTransfer::CommType::SERIAL, "", 0, "/definitely-not-a-device", 115200);
     LSX_EXPECT_TRUE(device && !device->create());
@@ -560,6 +563,84 @@ LSX_TEST(Serial, PartialWritesPreserveBinaryStream) {
     }
     if (total != copy.size()) port.close();
     LSX_EXPECT_TRUE(sending.get() && parked && total == copy.size() && copy == data);
+#else
+    LSX_SKIP("Linux PTY required");
+#endif
+}
+
+LSX_TEST(Tcp, LocalCloseReturnsNegativeOneFromReceive) {
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.create());
+    const uint16_t port = server.port();
+    LSX_EXPECT_TRUE(port != 0);
+    auto accepting = std::async(std::launch::async, [&] { return server.acceptConnection(2000); });
+    DataTransfer::TcpClient client("127.0.0.1", port);
+    LSX_EXPECT_TRUE(client.create());
+    LSX_EXPECT_TRUE(accepting.get());
+    auto receiving = std::async(std::launch::async, [&] {
+        std::uint8_t byte = 0;
+        return client.receive(&byte, 1);
+    });
+    const auto pending = receiving.wait_for(40ms);
+    client.close();
+    LSX_EXPECT_EQ(pending, std::future_status::timeout);
+    LSX_EXPECT_EQ(receiving.get(), -1);
+}
+
+LSX_TEST(Tcp, ConnectWithTimeoutAndReceiveWithStatus) {
+    DataTransfer::TcpServer server(0);
+    LSX_EXPECT_TRUE(server.create() && server.port());
+    LSX_EXPECT_TRUE(server.setReceiveTimeout(80));
+    DataTransfer::TcpClient client("127.0.0.1", server.port());
+    LSX_EXPECT_TRUE(client.setReceiveTimeout(80));
+    auto accepting = std::async(std::launch::async, [&] { return server.acceptConnection(2000); });
+    LSX_EXPECT_TRUE(client.connect(1000));
+    LSX_EXPECT_TRUE(accepting.get());
+
+    // Timeout status
+    std::uint8_t buf[16]{};
+    auto t = client.receiveWithStatus(buf, sizeof(buf));
+    LSX_EXPECT_EQ(t.status, DataTransfer::TcpStatus::Timeout);
+
+    // Data status
+    const std::uint8_t msg[] = {0x11, 0x22, 0x33};
+    LSX_EXPECT_TRUE(server.send(msg, sizeof(msg)));
+    auto d = client.receiveWithStatus(buf, sizeof(buf));
+    LSX_EXPECT_EQ(d.status, DataTransfer::TcpStatus::Data);
+    LSX_EXPECT_EQ(d.bytes, 3);
+    LSX_EXPECT_TRUE(std::memcmp(buf, msg, 3) == 0);
+
+    // PeerClosed status
+    server.closeClientConnection();
+    auto closed = client.receiveWithStatus(buf, sizeof(buf));
+    LSX_EXPECT_EQ(closed.status, DataTransfer::TcpStatus::PeerClosed);
+    client.close();
+}
+
+LSX_TEST(Serial, ConfigAndReceiveTimeoutOnPty) {
+#ifdef __linux__
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) ::close(value); }
+    } master{::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK)};
+    LSX_EXPECT_TRUE(master.value >= 0 && ::grantpt(master.value) == 0 && ::unlockpt(master.value) == 0);
+    const char* path = ::ptsname(master.value);
+    LSX_EXPECT_TRUE(path != nullptr);
+    DataTransfer::SerialConfig cfg;
+    cfg.baudRate = 115200;
+    cfg.dataBits = 7;
+    cfg.parity = DataTransfer::Parity::Even;
+    cfg.stopBits = DataTransfer::StopBits::Two;
+    DataTransfer::SerialPort port(path, cfg);
+    LSX_EXPECT_TRUE(port.setReceiveTimeout(-2) == false);
+    LSX_EXPECT_TRUE(port.setReceiveTimeout(50));
+    LSX_EXPECT_TRUE(port.create());
+    std::uint8_t b = 0;
+    const auto start = std::chrono::steady_clock::now();
+    LSX_EXPECT_EQ(port.receive(&b, 1), 0);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    LSX_EXPECT_TRUE(elapsed >= 30ms && elapsed < 500ms);
+    port.close();
 #else
     LSX_SKIP("Linux PTY required");
 #endif

@@ -20,12 +20,14 @@ template<bool Big, class T>
 inline Word<T> read(const std::uint8_t* data, std::size_t length, T& result) noexcept
 {
     if (!data || length < sizeof(T)) return false;
-    T value = 0;
+    // Promote narrow unsigned words to unsigned int before shifting to avoid signed int UB.
+    using ShiftT = std::conditional_t<(sizeof(T) < sizeof(unsigned int)), unsigned int, T>;
+    ShiftT value = 0;
     for (std::size_t i = 0; i < sizeof(T); ++i) {
         const auto index = Big ? sizeof(T) - 1 - i : i;
-        value |= static_cast<T>(static_cast<T>(data[index]) << (8 * i));
+        value |= static_cast<ShiftT>(static_cast<ShiftT>(data[index]) << (8 * i));
     }
-    result = value;
+    result = static_cast<T>(value);
     return true;
 }
 

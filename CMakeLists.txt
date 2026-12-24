@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.15)
-project(lsx VERSION 0.9.0 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
+project(lsx VERSION 0.10.0 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
 
 # Bump when the binary layout of a public type changes, even for source-compatible releases.
-set(LSX_SOVERSION 3 CACHE INTERNAL "liblsx shared library ABI major")
+set(LSX_SOVERSION 4 CACHE INTERNAL "liblsx shared library ABI major")
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
@@ -89,7 +89,7 @@ endif()
 # paths or a developer's checkout (especially a host SQLite binary distribution).
 set(include_root "${CMAKE_CURRENT_SOURCE_DIR}/Include")
 set(public_root "$<BUILD_INTERFACE:${include_root}>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/lsx>")
-file(GLOB_RECURSE public_headers RELATIVE "${include_root}" Include/*.h Include/*.hpp)
+file(GLOB_RECURSE public_headers CONFIGURE_DEPENDS RELATIVE "${include_root}" Include/*.h Include/*.hpp)
 list(FILTER public_headers EXCLUDE REGEX "^(third_party/|SQL/SQLite3/sqlite3-)")
 set(module_includes "")
 foreach(header IN LISTS public_headers)
@@ -145,7 +145,7 @@ function(lsx_library variant)
         if(WIN32)
             # Avoid colliding with the static library's .lib on MSVC.
             set_target_properties(${tgt} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON ARCHIVE_OUTPUT_NAME lsx_import)
-            if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            if(MINGW)
                 # GNU ld auto-exports C symbols on PE even with hidden visibility.
                 set(adapter "${include_root}/third_party/miniz/miniz_export.h")
                 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${adapter}")

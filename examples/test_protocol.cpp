@@ -9,6 +9,7 @@
 
 #define emit // 模拟 Qt 的空宏，避免公共头再次与之冲突
 #include "Protocol/FrameParser.h"
+#include "Protocol/StaticFrameParser.h"
 #undef emit
 
 using namespace LSX_LIB;
@@ -505,4 +506,64 @@ LSX_TEST(FrameParser, BulkMatchesBytewiseAtEveryChunkBoundary) {
             }
         }
     }
+}
+
+LSX_TEST(FrameParser, BigEndianLengthDisableAndConfigReset) {
+    FrameParser p(64);
+    p.setHeader({0xAA, 0x55});
+    p.setLengthField(0, 2, /*big_endian=*/true);
+    std::vector<std::vector<std::uint8_t>> frames;
+    p.onFrame([&](const std::uint8_t* f, std::size_t n) { frames.emplace_back(f, f + n); });
+    // Half frame should be cleared when config changes.
+    const std::uint8_t partial[] = {0xAA, 0x55, 0x00};
+    p.feed(partial, sizeof(partial));
+    LSX_EXPECT_TRUE(p.pending() > 0);
+    p.setLengthField(0, 2, /*big_endian=*/true);
+    LSX_EXPECT_EQ(p.pending(), 0u);
+
+    const std::uint8_t pkt[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                0xAA, 0x55, 0x00, 0x04, 0x10, 0x20, 0x30, 0x40};
+    p.feed(pkt, sizeof(pkt));
+    LSX_EXPECT_EQ(frames.size(), 1u);
+    LSX_EXPECT_EQ(frames[0].size(), 8u);
+    LSX_EXPECT_EQ(frames[0][4], 0x10);
+    LSX_EXPECT_EQ(frames[0][7], 0x40);
+
+    p.disableLengthField();
+    p.setEnder({0x0A});
+    frames.clear();
+    const std::uint8_t delim[] = {0xAA, 0x55, 0x99, 0x0A};
+    p.feed(delim, sizeof(delim));
+    LSX_EXPECT_EQ(frames.size(), 1u);
+
+    // Null pointer with nonzero len must not crash extractFrames.
+    std::vector<std::vector<std::uint8_t>> out;
+    LSX_EXPECT_EQ(extractFrames(nullptr, 10, {0xAA}, {0x0A}, out), 0u);
+    LSX_EXPECT_TRUE(out.empty());
+}
+
+LSX_TEST(StaticFrameParser, ZeroHeapHeaderEnderAndBigEndianLength) {
+    StaticFrameParser<64> sp;
+    const std::uint8_t hdr[] = {0xAA, 0x55};
+    const std::uint8_t end[] = {0x0D, 0x0A};
+    LSX_EXPECT_TRUE(sp.setHeader(hdr, sizeof(hdr)));
+    LSX_EXPECT_TRUE(sp.setEnder(end, sizeof(end)));
+    int count = 0;
+    std::uint8_t lastByte = 0;
+    const std::uint8_t stream[] = {0x00, 0xFF, 0xAA, 0x55, 0x42, 0x0D, 0x0A};
+    sp.feed(stream, sizeof(stream), [&](const std::uint8_t* f, std::size_t n) {
+        ++count;
+        if (n >= 5) lastByte = f[2];
+    });
+    LSX_EXPECT_EQ(count, 1);
+    LSX_EXPECT_EQ(lastByte, 0x42);
+
+    LSX_EXPECT_TRUE(sp.setLengthField(0, 2, true));
+    count = 0;
+    const std::uint8_t lstream[] = {0xAA, 0x55, 0x00, 0x03, 0x07, 0x08, 0x09};
+    sp.feed(lstream, sizeof(lstream), [&](const std::uint8_t*, std::size_t n) {
+        ++count;
+        LSX_EXPECT_EQ(n, 7u);
+    });
+    LSX_EXPECT_EQ(count, 1);
 }

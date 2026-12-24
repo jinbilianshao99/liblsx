@@ -15,7 +15,12 @@
 #endif
 #include <windows.h>
 #include <atomic>
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -23,7 +28,15 @@
 namespace LSX_LIB {
 namespace Logger {
 
+namespace {
+std::mutex& consoleMutex() {
+    static auto* m = new std::mutex();
+    return *m;
+}
+} // namespace
+
 void ConsoleWriter::Write(const std::string& text) {
+    std::lock_guard<std::mutex> guard(consoleMutex());
     std::cout << text << std::endl;
 }
 
@@ -78,6 +91,91 @@ bool writeAndClose(std::FILE* out, const Lines& lines, std::size_t first) {
     return ok;
 }
 
+std::FILE* openAppendSafe(const std::string& path) {
+#ifdef _WIN32
+    return std::fopen(path.c_str(), "ab");
+#else
+    int flags = O_WRONLY | O_CREAT | O_APPEND;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    const int fd = ::open(path.c_str(), flags, 0644);
+    if (fd < 0) return nullptr;
+#ifndef O_CLOEXEC
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    std::FILE* out = ::fdopen(fd, "ab");
+    if (!out) ::close(fd);
+    return out;
+#endif
+}
+
+std::FILE* openTruncateSafe(const std::string& path) {
+#ifdef _WIN32
+    int fd = -1;
+    if (_sopen_s(&fd, path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY,
+                 _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0) return nullptr;
+    std::FILE* out = ::_fdopen(fd, "wb");
+    if (!out) ::_close(fd);
+    return out;
+#else
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    const int fd = ::open(path.c_str(), flags, 0644);
+    if (fd < 0) return nullptr;
+#ifndef O_CLOEXEC
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    std::FILE* out = ::fdopen(fd, "wb");
+    if (!out) ::close(fd);
+    return out;
+#endif
+}
+
+bool replaceFile(const std::string& src, const std::string& dst) {
+#ifdef _WIN32
+    auto toWide = [](const std::string& s, UINT cp, DWORD flags) -> std::wstring {
+        if (s.empty()) return {};
+        const int len = MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (len <= 0) return {};
+        std::wstring out(static_cast<std::size_t>(len), L'\0');
+        MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), out.data(), len);
+        return out;
+    };
+    std::wstring wsrc = toWide(src, CP_UTF8, MB_ERR_INVALID_CHARS);
+    std::wstring wdst = toWide(dst, CP_UTF8, MB_ERR_INVALID_CHARS);
+    if (wsrc.empty() || wdst.empty()) {
+        wsrc = toWide(src, CP_ACP, 0);
+        wdst = toWide(dst, CP_ACP, 0);
+    }
+    if (wsrc.empty() || wdst.empty()) return false;
+    return MoveFileExW(wsrc.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(src.c_str(), dst.c_str()) == 0;
+#endif
+}
+
+std::FILE* openExclusive(const std::string& path) {
+#ifdef _WIN32
+    int fd = -1;
+    if (_sopen_s(&fd, path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                 _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0) return nullptr;
+    std::FILE* out = ::_fdopen(fd, "wb");
+    if (!out) ::_close(fd);
+    return out;
+#else
+    return std::fopen(path.c_str(), "wbx");
+#endif
+}
+
 bool publish(const std::string& path, const Lines& lines) {
     if (!regularOrAbsent(path)) return false;
 #ifdef _WIN32
@@ -89,17 +187,20 @@ bool publish(const std::string& path, const Lines& lines) {
     }
     const auto tmp = std::string(path.c_str(), name) + (*name == '.' ? "_lsx." : ".lsx.") +
                      std::to_string(GetCurrentProcessId()) + "." + std::to_string(sequence.fetch_add(1));
-    std::FILE* out = std::fopen(tmp.c_str(), "wbx");
+    std::FILE* out = openExclusive(tmp);
     if (!out) return false;
     if (writeAndClose(out, lines, 0) &&
         MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
 #else
     // Use a short sibling even when the target already consumes NAME_MAX bytes.
     // A distinct initial character also keeps the temporary name separate if the target vanished.
+    struct stat existing{};
+    const mode_t mode = ::lstat(path.c_str(), &existing) == 0 ? (existing.st_mode & 0777) : 0644;
     const auto name = path.find_last_of('/') + 1;
     auto tmp = path.substr(0, name) + (path[name] == '.' ? "_lsx.XXXXXX" : ".lsx.XXXXXX");
     const int fd = ::mkstemp(tmp.data());
     if (fd < 0) return false;
+    (void)::fchmod(fd, mode);
     std::FILE* out = ::fdopen(fd, "wb");
     if (!out) ::close(fd);
     if (writeAndClose(out, lines, 0) && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
@@ -128,7 +229,7 @@ struct FileWriter::State {
         std::ifstream input(path, std::ios::binary);
         if (!input) {
             // Exclusive creation: an existing but unreadable log must not be truncated.
-            std::FILE* fresh = std::fopen(path.c_str(), "wbx");
+            std::FILE* fresh = openExclusive(path);
             if (!fresh || std::fclose(fresh) != 0) return false;
         } else {
             bool rewrite = false;
@@ -160,7 +261,7 @@ struct FileWriter::State {
         } while (pos < text.size());
         // Batch all physical lines of one call into at most one safe replacement.
         loaded = rotate ? publish(path, lines)
-                        : regularOrAbsent(path) && writeAndClose(std::fopen(path.c_str(), "ab"), lines, first);
+                        : regularOrAbsent(path) && writeAndClose(openAppendSafe(path), lines, first);
         return loaded;
     }
 
@@ -181,14 +282,15 @@ FileWriter::FileWriter(const std::string& filepath, int max_lines) {
 #endif
     const auto limit = static_cast<std::size_t>(max_lines > 0 ? max_lines : 1);
     {
-        static std::mutex mutex;
-        static std::map<std::string, std::weak_ptr<State>> registry;
-        std::lock_guard<std::mutex> guard(mutex);
-        for (auto it = registry.begin(); it != registry.end(); ) {
-            if (it->second.expired()) it = registry.erase(it);
+        // Immortal heap singletons prevent SIOF / destruction-order crashes from static Loggers.
+        static auto* mutex = new std::mutex();
+        static auto* registry = new std::map<std::string, std::weak_ptr<State>>();
+        std::lock_guard<std::mutex> guard(*mutex);
+        for (auto it = registry->begin(); it != registry->end(); ) {
+            if (it->second.expired()) it = registry->erase(it);
             else ++it;
         }
-        auto& slot = registry[key];
+        auto& slot = (*registry)[key];
         auto active = slot.lock();
         if (active && active->capacity != limit) return;
         state_ = active ? std::move(active) : std::make_shared<State>(path, limit);
@@ -222,6 +324,147 @@ std::size_t FileWriter::ErrorCount() const {
     if (!state_) return 1; // Invalid path or incompatible limit on a shared destination.
     std::lock_guard<std::mutex> guard(state_->mutex);
     return state_->errors;
+}
+
+struct RotatingFileWriter::Impl {
+    Impl(std::string path, std::size_t maxB, std::size_t maxF, std::size_t maxL)
+        : filePath(std::move(path)), maxBytes(maxB), maxFiles(maxF), maxLines(maxL) {
+        const auto abs = absolutePath(filePath);
+        if (abs.empty()) {
+            valid = false;
+            errors = 1;
+            return;
+        }
+        filePath = abs;
+        valid = openCurrent(false);
+        if (!valid) ++errors;
+    }
+
+    ~Impl() {
+        closeCurrent();
+    }
+
+    void closeCurrent() noexcept {
+        if (fp) {
+            (void)std::fflush(fp);
+            (void)std::fclose(fp);
+            fp = nullptr;
+        }
+    }
+
+    bool openCurrent(bool truncate) {
+        if (!regularOrAbsent(filePath)) return false;
+        fp = truncate ? openTruncateSafe(filePath) : openAppendSafe(filePath);
+        if (!fp) return false;
+        currentBytes = 0;
+        currentLines = 0;
+        if (!truncate) {
+#ifdef _WIN32
+            struct _stat64 st{};
+            if (_stat64(filePath.c_str(), &st) == 0 && st.st_size > 0) {
+                currentBytes = static_cast<std::size_t>(st.st_size);
+            }
+#else
+            struct stat st{};
+            if (::lstat(filePath.c_str(), &st) == 0 && st.st_size > 0) {
+                currentBytes = static_cast<std::size_t>(st.st_size);
+            }
+#endif
+            if (maxLines > 0 && currentBytes > 0) {
+                std::ifstream in(filePath, std::ios::binary);
+                std::string tmp;
+                while (std::getline(in, tmp)) ++currentLines;
+            }
+        }
+        return true;
+    }
+
+    bool rotate() {
+        closeCurrent();
+        if (maxFiles == 0) {
+            return openCurrent(true);
+        }
+        for (std::size_t i = maxFiles; i >= 2; --i) {
+            const std::string src = filePath + "." + std::to_string(i - 1);
+            const std::string dst = filePath + "." + std::to_string(i);
+            if (!replaceFile(src, dst)) {
+                // Missing historical file is expected before reaching maxFiles.
+            }
+        }
+        (void)replaceFile(filePath, filePath + ".1");
+        return openCurrent(true);
+    }
+
+    void write(const std::string& text) {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!valid) {
+            ++errors;
+            return;
+        }
+        if (!fp && !openCurrent(false)) {
+            ++errors;
+            return;
+        }
+        const std::size_t incomingBytes = text.size() + 1;
+        const bool byteLimitHit = maxBytes > 0 && currentBytes > 0 && (currentBytes + incomingBytes > maxBytes);
+        const bool lineLimitHit = maxLines > 0 && currentLines >= maxLines;
+        if (byteLimitHit || lineLimitHit) {
+            if (!rotate()) {
+                ++errors;
+                return;
+            }
+        }
+        if ((!text.empty() && std::fwrite(text.data(), 1, text.size(), fp) != text.size()) ||
+            std::fputc('\n', fp) == EOF) {
+            ++errors;
+            return;
+        }
+        currentBytes += incomingBytes;
+        ++currentLines;
+    }
+
+    void flush() {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (fp && std::fflush(fp) != 0) {
+            ++errors;
+        }
+    }
+
+    std::size_t errorCount() const noexcept {
+        std::lock_guard<std::mutex> guard(mutex);
+        return errors;
+    }
+
+    std::string filePath;
+    const std::size_t maxBytes;
+    const std::size_t maxFiles;
+    const std::size_t maxLines;
+    std::FILE* fp = nullptr;
+    std::size_t currentBytes = 0;
+    std::size_t currentLines = 0;
+    bool valid = true;
+    std::size_t errors = 0;
+    mutable std::mutex mutex;
+};
+
+RotatingFileWriter::RotatingFileWriter(const std::string& filePath,
+                                       std::size_t maxBytes,
+                                       std::size_t maxFiles,
+                                       std::size_t maxLines)
+    : impl_(std::make_unique<Impl>(filePath, maxBytes, maxFiles, maxLines)) {}
+
+RotatingFileWriter::~RotatingFileWriter() = default;
+
+void RotatingFileWriter::Write(const std::string& text) {
+    if (impl_) impl_->write(text);
+}
+
+void RotatingFileWriter::Flush() {
+    if (impl_) impl_->flush();
+}
+
+std::size_t RotatingFileWriter::ErrorCount() const noexcept {
+    return impl_ ? impl_->errorCount() : 1;
 }
 
 } // namespace Logger

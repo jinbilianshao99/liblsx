@@ -465,3 +465,66 @@ LSX_TEST(SpiBus, ClosedDescriptorsCannotReopenOrQuery) {
         LSX_EXPECT_TRUE(spi.mode() == -1 && spi.speedHz() == -1 && spi.bitsPerWord() == -1);
     }
 }
+
+LSX_TEST(Bus, Phase2PathsMultiAddrAndSpiBatch) {
+    // Reject empty and embedded-NUL device paths
+    I2cBus emptyI2c("", 0x48);
+    I2cBus nulI2c(std::string("/dev/i2c-0\0x", 12), 0x48);
+    SpiBus emptySpi("");
+    SpiBus nulSpi(std::string("/dev/spidev0.0\0x", 16));
+    LSX_EXPECT_TRUE(emptyI2c.open().isErr() && nulI2c.open().isErr());
+    LSX_EXPECT_TRUE(emptySpi.open().isErr() && nulSpi.open().isErr());
+
+    // Multi-address I2C & probeRead over socketpair
+    int sv[2]{-1, -1};
+    LSX_EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    I2cBus i2c(sv[0], 0x48, true);
+    auto peer = std::async(std::launch::async, [fd = sv[1]] {
+        std::uint8_t buf[4]{};
+        const ssize_t n = ::read(fd, buf, 1); // readRegister8At(0x52, 0x0A)
+        const std::uint8_t r = (n == 1 && buf[0] == 0x0A) ? 0x55 : 0x00;
+        (void)::write(fd, &r, 1);
+        const std::uint8_t p = 0xAA; // probeRead
+        (void)::write(fd, &p, 1);
+        ::close(fd);
+    });
+    LSX_EXPECT_TRUE(i2c.setSlaveAddress(0x52).isOk());
+    LSX_EXPECT_EQ(i2c.slaveAddress(), 0x52);
+    LSX_EXPECT_TRUE(i2c.setSlaveAddress(0x01).isErr());
+    auto reg = i2c.readRegister8At(0x52, 0x0A);
+    LSX_EXPECT_TRUE(reg.isOk() && reg.value() == 0x55);
+    auto pr = i2c.probeRead();
+    LSX_EXPECT_TRUE(pr.isOk() && pr.value());
+    peer.get();
+
+    // SPI transferBatch & readLarge over socketpair
+    int sv2[2]{-1, -1};
+    LSX_EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv2), 0);
+    SpiBus spi(sv2[0], true);
+    std::vector<std::uint8_t> tx = {0x01, 0x02};
+    std::vector<std::uint8_t> rx(2);
+    auto speer = std::async(std::launch::async, [fd = sv2[1]] {
+        std::uint8_t tmp[4]{};
+        (void)::read(fd, tmp, 2);
+        const std::uint8_t reply[2]{0xA1, 0xB2};
+        (void)::write(fd, reply, 2);
+        std::vector<std::uint8_t> big(5000, 0x5C);
+        std::size_t sent = 0;
+        while (sent < big.size()) {
+            const ssize_t n = ::write(fd, big.data() + sent, big.size() - sent);
+            if (n <= 0) break;
+            sent += static_cast<std::size_t>(n);
+        }
+        ::close(fd);
+    });
+    std::vector<SpiBus::SpiSegment> segs = {
+        {tx.data(), nullptr, tx.size(), 0, 0, false},
+        {nullptr, rx.data(), rx.size(), 0, 0, true}
+    };
+    LSX_EXPECT_TRUE(spi.transferBatch(segs).isOk());
+    LSX_EXPECT_EQ(rx[0], 0xA1);
+    LSX_EXPECT_EQ(rx[1], 0xB2);
+    auto big = spi.readLarge(5000);
+    LSX_EXPECT_TRUE(big.isOk() && big.value().size() == 5000 && big.value()[4999] == 0x5C);
+    speer.get();
+}

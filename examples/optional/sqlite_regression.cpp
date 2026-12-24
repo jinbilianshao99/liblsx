@@ -197,4 +197,34 @@ int main() {
     std::cout << "SQL-05 passed\n";
     affectedRows();
     std::cout << "CFGS-02 mutation counts passed\n";
+
+    {
+        DB db(":memory:");
+        db.createTable("blob", {"k TEXT", "v TEXT"});
+        const std::string withNul("ab\0cd", 5);
+        db.insert("blob", {"k", "v"}, {{"k1", withNul}});
+        const auto rows = db.query("blob", {"v"});
+        REQUIRE(rows.size() == 1 && rows[0][0].size() == 5 && rows[0][0] == withNul);
+
+        bool mismatch = false;
+        try { db.insert("blob", {"k", "v"}, {{"k2", "ok"}, {"only_one"}}); }
+        catch (const std::invalid_argument&) { mismatch = true; }
+        REQUIRE(mismatch);
+        REQUIRE(db.query("blob").size() == 1);
+
+        // Multi-statement condition rejected by removeAffected.
+        bool multi = false;
+        try { db.removeAffected("blob", "1=0; DROP TABLE blob"); }
+        catch (const std::invalid_argument&) { multi = true; }
+        REQUIRE(multi && db.tableExists("blob"));
+    }
+    {
+        TemporaryDB file;
+        DB a(file.path), b(file.path);
+        a.createTable("l", {"v TEXT"});
+        Tx tx(a);
+        a.insert("l", {"v"}, {{"x"}});
+        expectBusy([&] { b.createTable("l2", {"v TEXT"}); });
+    }
+    std::cout << "SQL-06 NUL round-trip, batch precheck, single-statement delete & executeSQL error code passed\n";
 }

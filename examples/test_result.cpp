@@ -298,3 +298,38 @@ LSX_TEST(Result, ErrorMapRespectsMoveExceptions)
     catch (const std::runtime_error&) { threw = true; }
     LSX_EXPECT_TRUE(threw && failed.isErr());
 }
+
+LSX_TEST(Result, ConvertingCtorsSameTypeAndCombinators) {
+    struct CopyOnly {
+        int v;
+        explicit CopyOnly(int x) : v(x) {}
+        CopyOnly(const CopyOnly&) = default;
+        CopyOnly(CopyOnly&&) = delete;
+        CopyOnly& operator=(const CopyOnly&) = delete;
+    };
+    Result::Result<CopyOnly, int> co = Result::Ok(CopyOnly(7));
+    LSX_EXPECT_TRUE(co.isOk() && co.value().v == 7);
+
+    // Converting Ok("hi") -> Result<std::string, int>
+    Result::Result<std::string, int> conv = Result::Ok("hi");
+    LSX_EXPECT_TRUE(conv.isOk() && conv.value() == "hi");
+
+    // Same type T == E remains unambiguous
+    Result::Result<std::string, std::string> sameOk = Result::Ok(std::string("ok"));
+    Result::Result<std::string, std::string> sameErr = Result::Err(std::string("err"));
+    LSX_EXPECT_TRUE(sameOk.isOk() && sameOk.value() == "ok");
+    LSX_EXPECT_TRUE(sameErr.isErr() && sameErr.error() == "err");
+
+    // Lazy valueOr + andThen + mapError + orElse
+    auto chained = Result::Result<int, int>(Result::Ok(10))
+        .andThen([](int x) -> Result::Result<int, int> { return Result::Ok(x * 2); })
+        .mapError([](int e) { return std::to_string(e); });
+    LSX_EXPECT_TRUE(chained.isOk() && chained.value() == 20);
+
+    auto recovered = Result::Result<int, int>(Result::Err(5))
+        .orElse([](int e) -> Result::Result<int, std::string> { return Result::Ok(e + 1); });
+    LSX_EXPECT_TRUE(recovered.isOk() && recovered.value() == 6);
+
+    auto vm = Result::OkVoid<int>().map([] { return 99; });
+    LSX_EXPECT_TRUE(vm.isOk() && vm.value() == 99);
+}

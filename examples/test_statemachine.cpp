@@ -662,3 +662,57 @@ LSX_TEST(StateMachine, NonDefaultConstructibleKeysAndCustomDot) {
     LSX_EXPECT_TRUE(dot.find("\"ANY\" -> \"Snode1\"") != std::string::npos);
     LSX_EXPECT_TRUE(dot.find("\"Snode1\" -> \"Snode2\" [style=dotted]") != std::string::npos);
 }
+
+LSX_TEST(StateMachine, GuardAwareFallbackAndHierarchy) {
+    Ctx ctx;
+    StateMachine<S, E, Ctx> fsm(S::Running, ctx);
+    fsm.setParent(S::Running, S::Paused);
+    fsm.addTransition(S::Paused, E::Tick, S::Stopped, [](Ctx& c) { return c.ticks < 0; });
+    fsm.addTransition(S::Running, E::Tick, S::Idle, [](Ctx& c) { return c.ticks >= 10; });
+    fsm.addTransition(S::Running, E::Tick, S::Running, [](Ctx& c) { return c.ticks >= 0 && c.ticks < 10; });
+    ctx.ticks = 10;
+    LSX_EXPECT_EQ(fsm.dispatch(E::Tick), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Idle);
+    fsm.forceState(S::Running);
+    ctx.ticks = 3;
+    LSX_EXPECT_EQ(fsm.dispatch(E::Tick), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Running);
+    ctx.ticks = -1;
+    LSX_EXPECT_EQ(fsm.dispatch(E::Tick), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Stopped);
+}
+
+LSX_TEST(StateMachine, OnExitSelfReplacementAndReentrantForceState) {
+    Ctx ctx;
+    StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+    auto payload = std::make_shared<int>(77);
+    std::weak_ptr<int> weak = payload;
+    int seen = 0;
+    fsm.onExit(S::Idle, [&, payload](Ctx&) mutable {
+        fsm.onExit(S::Idle, [](Ctx&) {});
+        seen = *payload;
+    });
+    payload.reset();
+    fsm.addTransition(S::Idle, E::Start, S::Running);
+    LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+    LSX_EXPECT_EQ(seen, 77);
+    LSX_EXPECT_TRUE(weak.expired());
+
+    fsm.addTransition(S::Running, E::Error, S::Stopped, {}, [&](Ctx&) {
+        fsm.forceState(S::Fault);
+    });
+    LSX_EXPECT_EQ(fsm.dispatch(E::Error), TransitionResult::NoTransition);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Fault);
+}
+
+LSX_TEST(StateMachine, GuardReentrantAddTransitionSafe) {
+    Ctx ctx;
+    StateMachine<S, E, Ctx> fsm(S::Idle, ctx);
+    fsm.addTransition(S::Idle, E::Start, S::Running, [&](Ctx&) {
+        for (int i = 0; i < 64; ++i)
+            fsm.addTransition(S::Paused, E::Tick, S::Stopped);
+        return true;
+    });
+    LSX_EXPECT_EQ(fsm.dispatch(E::Start), TransitionResult::Ok);
+    LSX_EXPECT_EQ(fsm.currentState(), S::Running);
+}

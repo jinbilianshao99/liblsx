@@ -18,6 +18,18 @@ Logger::Logger(const LoggerConfig& config)
     SetOutputMode(config.mode); // 根据初始配置设置输出器
 }
 
+Logger::~Logger() {
+    try {
+        Flush();
+    } catch (...) {
+        // 析构函数不可抛出异常
+    }
+}
+
+bool Logger::ShouldLog(LogLevel level) const noexcept {
+    return level >= current_log_level_.load(std::memory_order_relaxed);
+}
+
 void Logger::Log(LogLevel msg_level,
                  const std::string& msg,
                  const char* file,
@@ -25,7 +37,7 @@ void Logger::Log(LogLevel msg_level,
                  const char* func) {
     // 1. 级别过滤
     // 使用 memory_order_relaxed 因为日志级别的读取不依赖于其他内存操作的严格顺序
-    if (msg_level < current_log_level_.load(std::memory_order_relaxed)) {
+    if (!ShouldLog(msg_level)) {
         return;
     }
 
@@ -44,46 +56,74 @@ void Logger::Log(LogLevel msg_level,
 
 void Logger::SetOutputMode(OutputMode mode) {
     std::lock_guard<std::mutex> lock(writer_mutex_);
-    if (mode == current_output_mode_ && writer_ != nullptr) {
-        // 如果模式未改变且写入器已存在，则无需操作
-        // 注意：如果文件路径等参数也允许动态更改，则需要更复杂的逻辑
+    if (!custom_writer_ && mode == current_output_mode_ && writer_ != nullptr) {
         return;
     }
 
-    current_output_mode_ = mode; // 更新当前模式
-
-    // 先释放旧的 writer (unique_ptr 会自动处理)
-    writer_.reset();
+    // 强异常安全：先构造新的 writer，成功后才替换旧 writer
+    std::unique_ptr<LogWriter> next_writer;
+    OutputMode next_mode = mode;
+    std::string next_path = config_filepath_;
 
     if (mode == OutputMode::Console) {
-        writer_ = std::make_unique<ConsoleWriter>();
+        next_writer = std::make_unique<ConsoleWriter>();
     } else { // OutputMode::File
-        if (config_filepath_.empty()) {
-             // 这种情况理论上已在构造函数中处理，但作为安全检查
+        if (next_path.empty()) {
             std::cerr << "[LIBLSX] Logger Error: Cannot switch to File output mode. Filepath is empty." << std::endl;
-            // 可以选择切换回控制台或保持无输出状态
-            writer_ = std::make_unique<ConsoleWriter>(); // 回退到控制台
-            current_output_mode_ = OutputMode::Console;
+            next_writer = std::make_unique<ConsoleWriter>();
+            next_mode = OutputMode::Console;
             std::cerr << "[LIBLSX] Logger Warning: Switched back to Console output due to empty filepath." << std::endl;
-            return;
+        } else {
+            auto file = std::make_unique<FileWriter>(next_path, config_max_lines_);
+            file->RememberPath(next_path);
+            next_writer = std::move(file);
         }
-        auto file = std::make_unique<FileWriter>(config_filepath_, config_max_lines_);
-        file->RememberPath(config_filepath_);
+    }
+
+    if (writer_) {
+        writer_->Flush();
+    }
+    writer_ = std::move(next_writer);
+    config_filepath_ = std::move(next_path);
+    current_output_mode_ = next_mode;
+    custom_writer_ = false;
+}
+
+void Logger::SetFilePath(const std::string& path, std::size_t maxLines) {
+    std::lock_guard<std::mutex> lock(writer_mutex_);
+    const int lines = maxLines > 0 ? static_cast<int>(maxLines) : 1000;
+    if (!custom_writer_ && current_output_mode_ == OutputMode::File) {
+        std::string resolved = path;
+        auto file = std::make_unique<FileWriter>(resolved, lines);
+        file->RememberPath(resolved);
+        if (writer_) {
+            writer_->Flush();
+        }
         writer_ = std::move(file);
+        config_filepath_ = std::move(resolved);
+        config_max_lines_ = lines;
+    } else {
+        config_filepath_ = path;
+        config_max_lines_ = lines;
     }
 }
 
+void Logger::SetCustomWriter(std::unique_ptr<LogWriter> writer) {
+    if (!writer) return;
+    std::lock_guard<std::mutex> lock(writer_mutex_);
+    if (writer_) {
+        writer_->Flush();
+    }
+    writer_ = std::move(writer);
+    custom_writer_ = true;
+}
+
 OutputMode Logger::GetOutputMode() const {
-    // current_output_mode_ 不是原子变量，但其读取通常与SetOutputMode（写）互斥
-    // 为简单起见，这里直接返回。如果需要严格的线程安全保证，也应加锁或使用原子变量。
-    // 但通常获取模式的操作不是性能关键路径或高频并发操作。
-    std::lock_guard<std::mutex> lock(writer_mutex_); // 确保读取时模式是稳定的
+    std::lock_guard<std::mutex> lock(writer_mutex_);
     return current_output_mode_;
 }
 
-
 void Logger::SetLogLevel(LogLevel new_level) {
-    // 使用 memory_order_release 确保此存储对后续 relaxed/acquire 读取可见
     current_log_level_.store(new_level, std::memory_order_release);
 }
 
@@ -93,6 +133,15 @@ LogLevel Logger::GetLogLevel() const {
 
 std::size_t Logger::FileErrorCount() const {
     std::lock_guard<std::mutex> lock(writer_mutex_);
+    if (custom_writer_) {
+        if (const auto* fw = dynamic_cast<const FileWriter*>(writer_.get())) {
+            return fw->ErrorCount();
+        }
+        if (const auto* rfw = dynamic_cast<const RotatingFileWriter*>(writer_.get())) {
+            return rfw->ErrorCount();
+        }
+        return 0;
+    }
     if (current_output_mode_ != OutputMode::File) return 0;
     return writer_ ? static_cast<const FileWriter&>(*writer_).ErrorCount() : 1;
 }

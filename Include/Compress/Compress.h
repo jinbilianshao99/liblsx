@@ -77,6 +77,12 @@ struct BufferResult
 [[nodiscard]] BufferResult rleDecodeTo(const std::uint8_t* data, std::size_t len,
                                        std::uint8_t* out, std::size_t capacity) noexcept;
 
+/// 解码恰好一个流（RawDeflate/Zlib/单成员 Gzip，或 Rle）到调用方缓冲区（不分配堆内存）。
+/// 有尾随字节、多个 gzip 成员、CRC/ISIZE/Adler 不符时返回 InvalidData；输出放不下返回 BufferTooSmall；
+/// zlib 预置字典返回 UnsupportedDictionary。成功时 written 为原文长度。
+[[nodiscard]] BufferResult decodeTo(Format format, const std::uint8_t* data, std::size_t len,
+                                    std::uint8_t* out, std::size_t capacity) noexcept;
+
 // ---------- DEFLATE（RFC 1951 原始流） ----------
 // 旧编码器可供外部工具使用；同库解码最多 64 MiB，较大数据请分块。
 

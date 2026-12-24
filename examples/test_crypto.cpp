@@ -10,6 +10,8 @@
 
 #include "Crypto/Aes.h"
 #include "Crypto/Hash.h"
+#include "Crypto/Random.h"
+#include "Crypto/Aead.h"
 
 using namespace LSX_LIB::Crypto;
 
@@ -338,4 +340,121 @@ LSX_TEST(Hash, CheckedEncodingsAndLineFolding) {
         const auto decoded = base64DecodeChecked(base64Encode(plain), Base64Policy::Canonical);
         LSX_EXPECT_TRUE(decoded && std::string(decoded->begin(), decoded->end()) == plain);
     }
+}
+
+LSX_TEST(Aes, Pkcs7UnpadConstantTimeAllSizesAndErrors) {
+    for (std::size_t pad = 1; pad <= 16; ++pad) {
+        std::vector<std::uint8_t> input(16 - pad, 0x33);
+        auto padded = pkcs7Pad(input, 16);
+        LSX_EXPECT_EQ(padded.size(), 16u);
+        LSX_EXPECT_EQ(padded.back(), static_cast<std::uint8_t>(pad));
+        LSX_EXPECT_TRUE(pkcs7Unpad(padded, 16));
+        LSX_EXPECT_EQ(padded, input);
+    }
+    std::vector<std::uint8_t> badZero(16, 0x00);
+    LSX_EXPECT_TRUE(!pkcs7Unpad(badZero, 16));
+    std::vector<std::uint8_t> badHigh(16, 17);
+    LSX_EXPECT_TRUE(!pkcs7Unpad(badHigh, 16));
+    std::vector<std::uint8_t> badBody(16, 0x04);
+    badBody[13] = 0x05;
+    LSX_EXPECT_TRUE(!pkcs7Unpad(badBody, 16));
+}
+
+LSX_TEST(Hash, StreamingSha256AndReuse) {
+    Sha256 hasher;
+    LSX_EXPECT_EQ(hexEncode(hasher.finish().data(), 32),
+                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    hasher.update(std::string("abc"));
+    LSX_EXPECT_EQ(hexEncode(hasher.finish().data(), 32),
+                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    std::vector<std::uint8_t> big(2000);
+    for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>(i * 31 + 7);
+    const auto expected = sha256(big);
+    for (std::size_t chunk : {1u, 63u, 64u, 65u}) {
+        for (std::size_t off = 0; off < big.size(); off += chunk) {
+            hasher.update(big.data() + off, std::min(chunk, big.size() - off));
+        }
+        LSX_EXPECT_EQ(hasher.finish(), expected);
+    }
+}
+
+LSX_TEST(Hash, NullPointersAndRandomBytes) {
+    const std::uint8_t sample[] = {1, 2, 3};
+    auto expectInvalid = [](auto fn) {
+        bool caught = false;
+        try { fn(); } catch (const std::invalid_argument&) { caught = true; }
+        LSX_EXPECT_TRUE(caught);
+    };
+    expectInvalid([] { (void)sha256(nullptr, 1); });
+    expectInvalid([] { (void)sha256Hex(nullptr, 1); });
+    expectInvalid([] { (void)hmacSha256(nullptr, 1, nullptr, 0); });
+    expectInvalid([&] { (void)hmacSha256(sample, 3, nullptr, 1); });
+    expectInvalid([] { (void)base64Encode(nullptr, 1); });
+    expectInvalid([] { (void)hexEncode(nullptr, 1); });
+    expectInvalid([] { Sha256 h; h.update(nullptr, 1); });
+    LSX_EXPECT_TRUE(!constantTimeEquals(nullptr, 3, sample, 3));
+    LSX_EXPECT_TRUE(!constantTimeEquals(sample, 3, nullptr, 3));
+    LSX_EXPECT_TRUE(constantTimeEquals(nullptr, 0, nullptr, 0));
+
+    LSX_EXPECT_TRUE(randomBytes(0).empty());
+    const auto r1 = randomBytes(64);
+    const auto r2 = randomBytes(64);
+    LSX_EXPECT_EQ(r1.size(), 64u);
+    LSX_EXPECT_EQ(r2.size(), 64u);
+    LSX_EXPECT_TRUE(r1 != r2);
+}
+
+LSX_TEST(Aead, ChaCha20Poly1305Rfc8439VectorAndTamper) {
+    // RFC 8439 §2.8.2 test vector
+    const auto key = hexDecode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    const auto nonce = hexDecode("070000004041424344454647");
+    const auto aad = hexDecode("50515253c0c1c2c3c4c5c6c7");
+    const std::string ptStr =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const std::vector<std::uint8_t> pt(ptStr.begin(), ptStr.end());
+    const auto expectedCt = hexDecode(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+        "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+        "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+        "3ff4def08e4b7a9de576d26586cec64b6116");
+    const auto expectedTag = hexDecode("1ae10b594f09e26a7e902ecbd0600691");
+
+    std::vector<std::uint8_t> ct;
+    std::array<std::uint8_t, kPoly1305TagSize> tag{};
+    LSX_EXPECT_TRUE(chacha20Poly1305Encrypt(key, nonce, aad, pt, ct, tag));
+    LSX_EXPECT_EQ(ct, expectedCt);
+    LSX_EXPECT_EQ(std::vector<std::uint8_t>(tag.begin(), tag.end()), expectedTag);
+
+    std::vector<std::uint8_t> dec;
+    LSX_EXPECT_TRUE(chacha20Poly1305Decrypt(key, nonce, aad, ct, tag, dec));
+    LSX_EXPECT_EQ(dec, pt);
+
+    // Tamper AAD / ciphertext / tag -> rejected and plaintext cleared
+    auto badAad = aad; badAad[0] ^= 0x01;
+    LSX_EXPECT_TRUE(!chacha20Poly1305Decrypt(key, nonce, badAad, ct, tag, dec));
+    LSX_EXPECT_TRUE(dec.empty());
+    auto badCt = ct; badCt[10] ^= 0x80;
+    LSX_EXPECT_TRUE(!chacha20Poly1305Decrypt(key, nonce, aad, badCt, tag, dec));
+    LSX_EXPECT_TRUE(dec.empty());
+    auto badTag = tag; badTag[15] ^= 0x01;
+    LSX_EXPECT_TRUE(!chacha20Poly1305Decrypt(key, nonce, aad, ct, badTag, dec));
+    LSX_EXPECT_TRUE(dec.empty());
+
+    // In-place seal/open
+    std::vector<std::uint8_t> inplace = pt;
+    std::array<std::uint8_t, kPoly1305TagSize> itag{};
+    LSX_EXPECT_TRUE(chacha20Poly1305Seal(key.data(), nonce.data(), aad.data(), aad.size(),
+                                          inplace.data(), inplace.size(), inplace.data(), itag.data()));
+    LSX_EXPECT_EQ(inplace, expectedCt);
+    LSX_EXPECT_TRUE(chacha20Poly1305Open(key.data(), nonce.data(), aad.data(), aad.size(),
+                                          inplace.data(), inplace.size(), itag.data(), inplace.data()));
+    LSX_EXPECT_EQ(inplace, pt);
+
+    // Empty plaintext & AAD + bad lengths
+    std::array<std::uint8_t, kPoly1305TagSize> etag{};
+    LSX_EXPECT_TRUE(chacha20Poly1305Seal(key.data(), nonce.data(), nullptr, 0, nullptr, 0, nullptr, etag.data()));
+    LSX_EXPECT_TRUE(chacha20Poly1305Open(key.data(), nonce.data(), nullptr, 0, nullptr, 0, etag.data(), nullptr));
+    std::vector<std::uint8_t> shortKey(16, 0);
+    LSX_EXPECT_TRUE(!chacha20Poly1305Encrypt(shortKey, nonce, aad, pt, ct, tag));
 }

@@ -75,6 +75,8 @@
 #include "LockManager/LockGuard.h"
 
 #include "ThreadWrapper.h" // 包含 ThreadWrapper 类定义
+#include <condition_variable>
+#include <cstdint>
 #include <vector> // 包含 std::vector
 #include <memory> // 包含 std::shared_ptr
 #include <functional> // 包含 std::function
@@ -130,6 +132,9 @@ namespace LSX_LIB
              */
             Scheduler& operator=(Scheduler&&) = delete;
 
+            using TaskId = std::uint64_t;
+            static constexpr TaskId kInvalidTaskId = 0;
+
             /**
              * @brief 延迟指定时间后执行一次任务。
              * 创建一个 ThreadWrapper 对象，用于在指定延迟后执行一次给定的可调用对象。
@@ -139,6 +144,9 @@ namespace LSX_LIB
              * @param func 要执行的可调用对象，其签名必须是 `void()`。
              */
             void scheduleOnce(int delayMs, std::function<void()> func);
+
+            /// 延迟执行一次任务，并返回可用于 cancel() 的任务句柄。
+            TaskId scheduleOnceWithId(int delayMs, std::function<void()> func);
 
             /**
              * @brief 每隔指定时间周期性执行任务。
@@ -150,6 +158,12 @@ namespace LSX_LIB
              */
             void schedulePeriodic(int intervalMs, std::function<void()> func);
 
+            /// 周期执行任务，并返回可用于 cancel() 的任务句柄。
+            TaskId schedulePeriodicWithId(int intervalMs, std::function<void()> func);
+
+            /// 取消指定任务；返回 true 表示找到并已请求停止。不会阻塞等待已在执行的回调。
+            bool cancel(TaskId id);
+
             /**
              * @brief 停止所有由调度器创建和管理的任务线程。
              * 向所有活跃的任务线程发送停止请求，并等待它们完成执行后加入。
@@ -160,15 +174,25 @@ namespace LSX_LIB
             void shutdown();
 
         private:
+            struct Entry
+            {
+                TaskId id = kInvalidTaskId;
+                std::shared_ptr<ThreadWrapper> worker;
+                std::mutex start_mutex;
+                bool cancelled = false;
+            };
             struct Tasks
             {
                 std::mutex mutex;
-                std::vector<std::shared_ptr<ThreadWrapper>> active;
+                std::condition_variable cv_done;
+                std::vector<std::shared_ptr<Entry>> active;
                 // 在所有外部等待者都能识别这一批任务的情况下，串行执行 join。
-                std::vector<std::shared_ptr<ThreadWrapper>> stopping;
+                std::vector<std::shared_ptr<Entry>> stopping;
+                std::size_t live_workers = 0;
+                bool shutting_down = false;
                 std::mutex join_mutex;
             };
-            void schedule(int delayMs, int intervalMs, std::function<void()> func);
+            TaskId schedule(int delayMs, int intervalMs, std::function<void()> func);
             std::shared_ptr<Tasks> tasks_ = std::make_shared<Tasks>();
         };
     } // namespace Thread

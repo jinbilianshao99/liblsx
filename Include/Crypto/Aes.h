@@ -57,6 +57,7 @@ public:
     /// 构造：key 长度必须为 16/24/32 字节，否则所有操作返回空
     explicit Aes(const std::vector<std::uint8_t>& key);
     explicit Aes(const std::string& key);
+    ~Aes();
 
     Aes(const Aes&) = default;
     Aes& operator=(const Aes&) = default;

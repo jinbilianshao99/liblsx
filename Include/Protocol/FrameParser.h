@@ -79,26 +79,30 @@ public:
     // ---- 配置 ----
 
     void setHeader(std::vector<std::uint8_t> h);
-    void setEnder(std::vector<std::uint8_t> e) { ender_ = std::move(e); }
-    void setEscapeByte(std::uint8_t esc) { escape_ = esc; use_escape_ = true; }
-    void disableEscape() { use_escape_ = false; }
+    void setEnder(std::vector<std::uint8_t> e) { ender_ = std::move(e); reset(); }
+    void setEscapeByte(std::uint8_t esc) { escape_ = esc; use_escape_ = true; reset(); }
+    void disableEscape() { use_escape_ = false; reset(); }
 
     /// 分隔模式传去掉头尾的内容，长度模式传帧头后的全部数据（含长度字段）。
     /// 校验只读，不重入或修改解析器。异常时拒绝当前帧、清理状态并原样传播。
     void setCheckCallback(CheckCallback cb) { check_cb_ = std::move(cb); }
 
-    /// 变长帧：长度字段从帧头之后第 len_offset 字节开始，占 len_bytes 字节（小端），
+    /// 变长帧：长度字段从帧头之后第 len_offset 字节开始，占 len_bytes 字节（默认小端，可选大端），
     /// 长度值表示"帧头+长度字段之后的剩余字节数"（含载荷与帧尾）。设置后不依赖帧尾。
     /// @throws std::invalid_argument 字段宽度不是 1、2 或 4 字节。
-    void setLengthField(std::size_t len_offset, std::size_t len_bytes)
+    void setLengthField(std::size_t len_offset, std::size_t len_bytes, bool big_endian = false)
     {
-        // len_bytes 仅支持 1/2/4（小端整型字段），其它值会在 declaredLength() 里造成位移 UB
         if (len_bytes != 1 && len_bytes != 2 && len_bytes != 4)
             throw std::invalid_argument("Length field must use 1, 2, or 4 bytes");
         use_length_ = true;
         len_offset_ = len_offset;
         len_bytes_ = len_bytes;
+        length_big_endian_ = big_endian;
+        reset();
     }
+
+    /// 关闭长度字段模式并重置内部状态。
+    void disableLengthField() { use_length_ = false; length_big_endian_ = false; reset(); }
 
     /// 通过校验即计入 accepted。同步回调可重入 feed/reset；视图仅在回调内有效。
     /// 成帧回调抛出的异常原样传播；已接受的计数和嵌套输入状态保留。
@@ -149,6 +153,7 @@ private:
     std::uint8_t escape_ = 0;
     bool use_escape_ = false;
     bool use_length_ = false;
+    bool length_big_endian_ = false;
     std::size_t len_offset_ = 0;
     std::size_t len_bytes_ = 1;
     CheckCallback check_cb_;
