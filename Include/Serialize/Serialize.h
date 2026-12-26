@@ -442,7 +442,7 @@ public:
         std::uint64_t len = readVarint();
         // arm32 上 size_t 为 32 位：先判断 64 位长度是否可无损转换，
         // 否则 0x1_0000_0000 会截断成 0 并绕过 check() 越界检查。
-        if (len > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) { err_ = ReadError::LengthOverflow; return {}; }
+        if (len > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) { err_ = ReadError::LengthOverflow; return {}; }
         if (fail() || !check(static_cast<std::size_t>(len))) return {};
         std::string s(reinterpret_cast<const char*>(data_ + pos_),
                       static_cast<std::size_t>(len));
@@ -454,7 +454,7 @@ public:
     bool readStringView(std::string_view& out) noexcept
     {
         const std::uint64_t len = readVarint();
-        if (len > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        if (len > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()))
         {
             err_ = ReadError::LengthOverflow;
             out = {};
@@ -475,7 +475,7 @@ public:
     bool readBytesView(const std::uint8_t*& out, std::size_t& out_len) noexcept
     {
         const std::uint64_t len = readVarint();
-        if (len > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        if (len > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()))
         {
             err_ = ReadError::LengthOverflow;
             out = nullptr;
@@ -499,7 +499,7 @@ public:
     std::vector<std::uint8_t> readBytes()
     {
         std::uint64_t len = readVarint();
-        if (len > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) { err_ = ReadError::LengthOverflow; return {}; }
+        if (len > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) { err_ = ReadError::LengthOverflow; return {}; }
         if (fail() || !check(static_cast<std::size_t>(len))) return {};
         std::vector<std::uint8_t> v(data_ + pos_, data_ + pos_ + static_cast<std::size_t>(len));
         pos_ += static_cast<std::size_t>(len);
@@ -528,7 +528,7 @@ public:
     {
         const auto key = readVarint();
         if (fail()) return {};
-        if ((key >> 3) > std::numeric_limits<std::uint32_t>::max())
+        if ((key >> 3) > (std::numeric_limits<std::uint32_t>::max)())
         {
             err_ = ReadError::TagOverflow;
             return {};
@@ -545,14 +545,14 @@ public:
 
     /// max_bytes 只限制 LengthDelimited 载荷。格式错误或超限后检查 fail()。
     Field readFieldPayload(FieldHeader header,
-                           std::size_t max_bytes = std::numeric_limits<std::size_t>::max())
+                           std::size_t max_bytes = (std::numeric_limits<std::size_t>::max)())
     {
         return consumeField(header, max_bytes, true);
     }
 
     /// 跳过载荷，不为未知字段复制数据。成功返回 true。
     bool skipFieldPayload(FieldHeader header,
-                          std::size_t max_bytes = std::numeric_limits<std::size_t>::max())
+                          std::size_t max_bytes = (std::numeric_limits<std::size_t>::max)())
     {
         consumeField(header, max_bytes, false);
         return !fail();
@@ -584,7 +584,7 @@ private:
         {
             const auto len = readVarint();
             if (fail()) break;
-            if (len > std::numeric_limits<std::size_t>::max())
+            if (len > (std::numeric_limits<std::size_t>::max)())
             {
                 err_ = ReadError::LengthOverflow;
                 break;

@@ -353,7 +353,7 @@ LSX_TEST(WebSocket, PingCustomCloseAndByteStreamAttach) {
                 return LSX_LIB::Result::Err(Error{ErrorCode::Timeout, "timeout"});
             }
             if (rx->data.empty()) return LSX_LIB::Result::Err(Error{ErrorCode::Io, "closed"});
-            const std::size_t n = std::min(cap, rx->data.size());
+            const std::size_t n = (std::min)(cap, rx->data.size());
             std::memcpy(dst, rx->data.data(), n);
             rx->data.erase(0, n);
             return LSX_LIB::Result::Ok(n);

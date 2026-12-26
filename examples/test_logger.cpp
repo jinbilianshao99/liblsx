@@ -172,6 +172,56 @@ static std::string readLog(const std::string& path) {
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
+LSX_TEST(Logger, ReconfigureSameFileAndKeepWorkingWriterOnConflict) {
+    example::TemporaryFile file;
+    Logger::Logger logger({Logger::LogLevel::INFO, Logger::OutputMode::File, file.path, 10});
+    LSX_LOG_INFO(logger, "first");
+    logger.SetFilePath(file.path, 2);
+    LSX_LOG_INFO(logger, "second");
+    LSX_LOG_INFO(logger, "third");
+    LSX_EXPECT_EQ(logger.FileErrorCount(), 0u);
+    LSX_EXPECT_TRUE(readLog(file.path).find("first") == std::string::npos);
+    LSX_EXPECT_TRUE(readLog(file.path).find("second") != std::string::npos);
+    {
+        Logger::FileWriter shared(file.path, 2);
+        logger.SetFilePath(file.path, 5);
+        LSX_EXPECT_TRUE(logger.FileErrorCount() > 0);
+        LSX_LOG_INFO(logger, "still writing");
+        LSX_EXPECT_TRUE(readLog(file.path).find("still writing") != std::string::npos);
+    }
+    logger.SetFilePath(file.path, 5);
+    LSX_LOG_INFO(logger, "fourth");
+    LSX_EXPECT_TRUE(readLog(file.path).find("third") != std::string::npos);
+    LSX_EXPECT_TRUE(readLog(file.path).find("fourth") != std::string::npos);
+}
+
+LSX_TEST(Logger, FailedRotationPreservesOriginalAndRetries) {
+    example::TemporaryFile file;
+    const std::string backup = file.path + ".1";
+    Logger::RotatingFileWriter writer(file.path, 0, 1, 1);
+    writer.Write("first");
+#ifdef _WIN32
+    LSX_EXPECT_TRUE(::CreateDirectoryA(backup.c_str(), nullptr) != 0);
+#else
+    LSX_EXPECT_EQ(::mkdir(backup.c_str(), 0700), 0);
+#endif
+    writer.Write("second");
+    writer.Flush();
+#ifdef _WIN32
+    LSX_EXPECT_TRUE(::RemoveDirectoryA(backup.c_str()) != 0);
+#else
+    LSX_EXPECT_EQ(::rmdir(backup.c_str()), 0);
+#endif
+    LSX_EXPECT_TRUE(writer.ErrorCount() > 0);
+    LSX_EXPECT_EQ(readLog(file.path), std::string("first\n"));
+    writer.Write("third");
+    writer.Flush();
+    const auto saved = readLog(backup);
+    std::remove(backup.c_str());
+    LSX_EXPECT_EQ(saved, std::string("first\n"));
+    LSX_EXPECT_EQ(readLog(file.path), std::string("third\n"));
+}
+
 LSX_TEST(Logger, SharedPathUsesOneWindowAcrossWriters) {
     example::TemporaryFile file;
     Logger::FileWriter a(file.path, 2), b(file.path, 2);

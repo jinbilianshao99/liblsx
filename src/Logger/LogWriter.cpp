@@ -140,26 +140,15 @@ std::FILE* openTruncateSafe(const std::string& path) {
 #endif
 }
 
-bool replaceFile(const std::string& src, const std::string& dst) {
+bool replaceFile(const std::string& src, const std::string& dst, bool optional = false) {
+    if (!regularOrAbsent(src) || !regularOrAbsent(dst)) return false;
 #ifdef _WIN32
-    auto toWide = [](const std::string& s, UINT cp, DWORD flags) -> std::wstring {
-        if (s.empty()) return {};
-        const int len = MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
-        if (len <= 0) return {};
-        std::wstring out(static_cast<std::size_t>(len), L'\0');
-        MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), out.data(), len);
-        return out;
-    };
-    std::wstring wsrc = toWide(src, CP_UTF8, MB_ERR_INVALID_CHARS);
-    std::wstring wdst = toWide(dst, CP_UTF8, MB_ERR_INVALID_CHARS);
-    if (wsrc.empty() || wdst.empty()) {
-        wsrc = toWide(src, CP_ACP, 0);
-        wdst = toWide(dst, CP_ACP, 0);
-    }
-    if (wsrc.empty() || wdst.empty()) return false;
-    return MoveFileExW(wsrc.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    // Use the same path encoding as fopen, _sopen_s and GetFileAttributesA.
+    if (MoveFileExA(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    return optional && GetLastError() == ERROR_FILE_NOT_FOUND;
 #else
-    return std::rename(src.c_str(), dst.c_str()) == 0;
+    if (std::rename(src.c_str(), dst.c_str()) == 0) return true;
+    return optional && errno == ENOENT;
 #endif
 }
 
@@ -273,7 +262,10 @@ struct FileWriter::State {
     std::size_t errors = 0;
 };
 
-FileWriter::FileWriter(const std::string& filepath, int max_lines) {
+FileWriter::FileWriter(const std::string& filepath, int max_lines)
+    : FileWriter(filepath, max_lines, nullptr) {}
+
+FileWriter::FileWriter(const std::string& filepath, int max_lines, const FileWriter* previous) {
     const auto path = absolutePath(filepath);
     if (path.empty()) return;
     auto key = path;
@@ -292,15 +284,35 @@ FileWriter::FileWriter(const std::string& filepath, int max_lines) {
         }
         auto& slot = (*registry)[key];
         auto active = slot.lock();
-        if (active && active->capacity != limit) return;
+        if (active && active->capacity != limit) {
+            // Only the current logger and this local reference may own the old state.
+            // Keep the registry locked until the replacement has loaded successfully.
+            if (!previous || previous->state_ != active || active.use_count() != 2) return;
+            auto next = std::make_shared<State>(path, limit);
+            if (!next->load()) return;
+            state_ = std::move(next);
+            slot = state_;
+            return;
+        }
         state_ = active ? std::move(active) : std::make_shared<State>(path, limit);
         slot = state_;
     }
-    std::lock_guard<std::mutex> guard(state_->mutex);
-    if (!state_->load()) ++state_->errors;
+    bool loaded;
+    {
+        std::lock_guard<std::mutex> guard(state_->mutex);
+        loaded = state_->load();
+        if (!loaded) ++state_->errors;
+    }
+    if (previous && !loaded) state_.reset();
 }
 
 FileWriter::~FileWriter() = default;
+
+void FileWriter::RecordError() {
+    if (!state_) return;
+    std::lock_guard<std::mutex> guard(state_->mutex);
+    ++state_->errors;
+}
 
 void FileWriter::RememberPath(std::string& configured) const {
     // State::path is immutable. Keep the original configuration if resolution failed.
@@ -344,12 +356,12 @@ struct RotatingFileWriter::Impl {
         closeCurrent();
     }
 
-    void closeCurrent() noexcept {
-        if (fp) {
-            (void)std::fflush(fp);
-            (void)std::fclose(fp);
-            fp = nullptr;
-        }
+    bool closeCurrent() noexcept {
+        if (!fp) return true;
+        const bool flushed = std::fflush(fp) == 0;
+        const bool closed = std::fclose(fp) == 0;
+        fp = nullptr;
+        return flushed && closed;
     }
 
     bool openCurrent(bool truncate) {
@@ -380,19 +392,17 @@ struct RotatingFileWriter::Impl {
     }
 
     bool rotate() {
-        closeCurrent();
+        if (!closeCurrent()) return false;
         if (maxFiles == 0) {
             return openCurrent(true);
         }
         for (std::size_t i = maxFiles; i >= 2; --i) {
             const std::string src = filePath + "." + std::to_string(i - 1);
             const std::string dst = filePath + "." + std::to_string(i);
-            if (!replaceFile(src, dst)) {
-                // Missing historical file is expected before reaching maxFiles.
-            }
+            if (!replaceFile(src, dst, true)) return false;
         }
-        (void)replaceFile(filePath, filePath + ".1");
-        return openCurrent(true);
+        if (!replaceFile(filePath, filePath + ".1")) return false;
+        return openCurrent(false);
     }
 
     void write(const std::string& text) {

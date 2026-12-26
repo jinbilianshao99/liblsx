@@ -92,6 +92,7 @@
 #include <functional>
 #include <vector>
 #include <future>
+#include <memory>
 #include <tuple>
 #include <utility> // For std::forward, std::move
 #include <type_traits> // For std::invoke_result_t (C++17)
@@ -142,7 +143,14 @@ namespace LSX_LIB
                     for (size_t i = 0; i < numThreads; ++i)
                     {
                         std::lock_guard<std::mutex> lock(ids_mutex_);
-                        workers.emplace_back([this] { runWorker(); });
+                        workers.emplace_back([this] {
+                            runWorker();
+                            // Remove the ID before the OS can reuse it for another thread.
+                            std::lock_guard<std::mutex> guard(ids_mutex_);
+                            const auto id = std::this_thread::get_id();
+                            worker_ids_.erase(std::remove(worker_ids_.begin(), worker_ids_.end(), id),
+                                              worker_ids_.end());
+                        });
                         worker_ids_.push_back(workers.back().get_id());
                     }
                 }
@@ -205,15 +213,7 @@ namespace LSX_LIB
             {
                 // 推导任务的返回类型（库要求 C++17，统一走 invoke_result_t）
                 using return_type = std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>;
-                auto task = std::make_shared<std::packaged_task<return_type()>>(
-                    [fn = std::forward<F>(f),
-                     params = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]()
-                    mutable -> return_type {
-                        return std::apply([&](auto&... values) -> return_type {
-                            return std::invoke(static_cast<StoredArg<F>>(fn),
-                                               static_cast<StoredArg<Args>>(values)...);
-                        }, params);
-                    });
+                auto task = makeTask(std::forward<F>(f), std::forward<Args>(args)...);
 
                 // 获取与 packaged_task 关联的 future
                 std::future<return_type> res = task->get_future();
@@ -245,15 +245,7 @@ namespace LSX_LIB
             auto submit(F&& f, Args&&... args) -> std::future<std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>>
             {
                 using return_type = std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>;
-                auto task = std::make_shared<std::packaged_task<return_type()>>(
-                    [fn = std::forward<F>(f),
-                     params = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]()
-                    mutable -> return_type {
-                        return std::apply([&](auto&... values) -> return_type {
-                            return std::invoke(static_cast<StoredArg<F>>(fn),
-                                               static_cast<StoredArg<Args>>(values)...);
-                        }, params);
-                    });
+                auto task = makeTask(std::forward<F>(f), std::forward<Args>(args)...);
 
                 std::future<return_type> res = task->get_future();
                 {
@@ -318,6 +310,31 @@ namespace LSX_LIB
             }
 
         private:
+            template<class F, class... Args>
+            static auto makeTask(F&& f, Args&&... args)
+            {
+                using return_type = std::invoke_result_t<StoredArg<F>, StoredArg<Args>...>;
+                using Task = std::packaged_task<return_type()>;
+                auto invoke = [fn = std::forward<F>(f),
+                               params = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]
+                    () mutable -> return_type {
+                        return std::apply([&](auto&... values) -> return_type {
+                            return std::invoke(static_cast<StoredArg<F>>(fn),
+                                               static_cast<StoredArg<Args>>(values)...);
+                        }, params);
+                    };
+#ifdef _MSC_VER
+                // Older MSVC packaged_task implementations require a copyable target.
+                if constexpr (!std::is_copy_constructible_v<decltype(invoke)>)
+                {
+                    auto owned = std::make_shared<decltype(invoke)>(std::move(invoke));
+                    return std::make_shared<Task>([owned]() -> return_type { return (*owned)(); });
+                }
+                else
+#endif
+                    return std::make_shared<Task>(std::move(invoke));
+            }
+
             bool onWorkerThread() const
             {
                 std::lock_guard<std::mutex> lock(ids_mutex_);

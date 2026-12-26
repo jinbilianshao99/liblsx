@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(lsx VERSION 0.10.0 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
+project(lsx VERSION 0.10.1 DESCRIPTION "LIBLSX - lightweight cross-platform C++ utility library" LANGUAGES C CXX)
 
 # Bump when the binary layout of a public type changes, even for source-compatible releases.
 set(LSX_SOVERSION 4 CACHE INTERNAL "liblsx shared library ABI major")
@@ -117,6 +117,9 @@ target_compile_definitions(lsx_objects PRIVATE LSX_LIB_VERSION="${PROJECT_VERSIO
 target_link_libraries(lsx_objects PRIVATE Threads::Threads)
 # Only vendored miniz uses C. Do not change visibility of public C++ APIs.
 set_target_properties(lsx_objects PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+if(WIN32)
+    target_compile_definitions(lsx_objects PRIVATE NOMINMAX)
+endif()
 lsx_warnings(lsx_objects)
 if(ENABLE_OPENMP)
     target_link_libraries(lsx_objects PRIVATE OpenMP::OpenMP_CXX)

@@ -15,6 +15,8 @@
 #include "SerialPort.h"
 #ifdef __linux__
 #include <termios.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <poll.h>
 #include <fcntl.h>
 #endif
@@ -25,9 +27,39 @@
 #include "UdpBroadcast.h"
 #include "UdpMulticast.h"
 #include "GlobalErrorMutex.h"
+#include "../src/DataTransfer/TcpSend.h"
 
 using namespace LSX_LIB;
 using namespace std::chrono_literals;
+
+LSX_TEST(Socket, RejectMissingWakeAndRetry) {
+#ifdef __linux__
+    // Leave one descriptor free: socket() fits, pipe2() cannot succeed.
+    using namespace DataTransfer;
+    rlimit old{};
+    LSX_EXPECT_EQ(::getrlimit(RLIMIT_NOFILE, &old), 0);
+    const int fd = ::open("/dev/null", O_RDONLY);
+    LSX_EXPECT_TRUE(fd >= 0);
+    ::close(fd);
+    auto limit = old;
+    limit.rlim_cur = static_cast<rlim_t>(fd + 1);
+    struct RestoreLimit {
+        rlimit original;
+        ~RestoreLimit() { (void)::setrlimit(RLIMIT_NOFILE, &original); }
+    } restore{old};
+    LSX_EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &limit), 0);
+    TcpServer tcp(0);
+    UdpServer udp(0);
+    UdpClient client("127.0.0.1", 1);
+    LSX_EXPECT_TRUE(!tcp.create());
+    LSX_EXPECT_TRUE(!udp.create());
+    LSX_EXPECT_TRUE(!client.create());
+    LSX_EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &old), 0);
+    LSX_EXPECT_TRUE(tcp.create() && udp.create() && client.create());
+#else
+    LSX_SKIP("Linux RLIMIT_NOFILE required");
+#endif
+}
 
 // ---------- TCP ----------
 
@@ -644,4 +676,24 @@ LSX_TEST(Serial, ConfigAndReceiveTimeoutOnPty) {
 #else
     LSX_SKIP("Linux PTY required");
 #endif
+}
+
+LSX_TEST(Tcp, BusyTimeoutChangeLeavesOldDeadline) {
+    // Hold the actual writer lock. Kernel loopback buffering varies by platform.
+    namespace net = LSX_LIB::DataTransfer::detail;
+    auto session = std::make_shared<net::SocketSession>();
+    int saved = 0;
+    LSX_EXPECT_TRUE(net::configureTcpSend(session, 2000, saved));
+    {
+        std::lock_guard<std::timed_mutex> busy(session->writing);
+        auto change = std::async(std::launch::async, [&] {
+            return net::configureTcpSend(session, 40, saved);
+        });
+        LSX_EXPECT_TRUE(!change.get());
+        LSX_EXPECT_EQ(saved, 2000);
+        LSX_EXPECT_EQ(session->sendTimeoutMs, 2000);
+    }
+    LSX_EXPECT_TRUE(net::configureTcpSend(session, 40, saved));
+    LSX_EXPECT_EQ(saved, 40);
+    LSX_EXPECT_EQ(session->sendTimeoutMs, 40);
 }

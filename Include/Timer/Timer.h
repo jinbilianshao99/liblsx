@@ -225,13 +225,13 @@ public:
         return d;
     }
 
-    /// 对应的绝对时间点；infinite() 返回 TimePoint::max()
+    /// 对应的绝对时间点；infinite() 返回 (TimePoint::max)()
     TimePoint timePoint() const noexcept
     {
         if (immediate_) return start_;
-        if (timeout_ms_ <= 0) return TimePoint::max();
+        if (timeout_ms_ <= 0) return (TimePoint::max)();
         const auto dur = std::chrono::milliseconds(timeout_ms_);
-        if (dur > TimePoint::max() - start_) return TimePoint::max();
+        if (dur > (TimePoint::max)() - start_) return (TimePoint::max)();
         return start_ + dur;
     }
 

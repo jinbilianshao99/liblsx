@@ -1,5 +1,6 @@
 #include "Logger.h"
 #include <iostream>
+#include <limits>
 
 namespace LSX_LIB {
 namespace Logger {
@@ -91,14 +92,19 @@ void Logger::SetOutputMode(OutputMode mode) {
 
 void Logger::SetFilePath(const std::string& path, std::size_t maxLines) {
     std::lock_guard<std::mutex> lock(writer_mutex_);
-    const int lines = maxLines > 0 ? static_cast<int>(maxLines) : 1000;
+    const auto maxAllowed = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+    const int lines = maxLines > maxAllowed ? (std::numeric_limits<int>::max)()
+                                            : (maxLines ? static_cast<int>(maxLines) : 1000);
     if (!custom_writer_ && current_output_mode_ == OutputMode::File) {
         std::string resolved = path;
-        auto file = std::make_unique<FileWriter>(resolved, lines);
-        file->RememberPath(resolved);
-        if (writer_) {
-            writer_->Flush();
+        auto* previous = static_cast<FileWriter*>(writer_.get());
+        if (previous) previous->Flush();
+        std::unique_ptr<FileWriter> file(new FileWriter(resolved, lines, previous));
+        if (!file->state_) {
+            if (previous) previous->RecordError();
+            return;
         }
+        file->RememberPath(resolved);
         writer_ = std::move(file);
         config_filepath_ = std::move(resolved);
         config_max_lines_ = lines;

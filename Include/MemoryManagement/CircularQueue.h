@@ -204,7 +204,7 @@ namespace LSX_LIB {
             // Constructor with fixed capacity
             // Note: The constructor argument is the usable capacity.
             CircularQueue(size_t usable_capacity) : capacity_(0) {
-                if (usable_capacity == std::numeric_limits<size_t>::max())
+                if (usable_capacity == (std::numeric_limits<size_t>::max)())
                     throw std::length_error("CircularQueue capacity overflow");
                 capacity_ = usable_capacity + 1; // Use capacity+1 to distinguish full/empty
                 if (usable_capacity == 0) {

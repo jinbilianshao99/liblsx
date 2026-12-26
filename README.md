@@ -5,11 +5,11 @@
 
 LIBLSX 是一个面向 **嵌入式 Linux** 的轻量级、自包含 C++17 通用工具库，提供 **18 个模块**：线程管理（Thread）、数据通信（DataTransfer）、内存管理（Memory）、锁管理（LockManager）、日志系统（Logger）、定时器（Timer）、事件总线（EventBus）、二进制序列化（Serialize）、本机进程间通信（IPC）、统一错误处理（Result）、板级总线（Bus: I2C/SPI）、协议帧解析（Protocol）、校验算法（Checksum）、加解密（Crypto）、压缩（Compress）、通用配置（ConfigStore）、状态机（StateMachine）、线程间消息通道（Channel）。
 
-特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.10.0（单库版，`SOVERSION=4`）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
+特点：C++17、header-only 与编译模块并存、默认构建不新增外部依赖，提供 x86/arm32/arm64 交叉编译配置。当前版本 **v0.10.1（单库版，`SOVERSION=4`）**。DataTransfer 的 WebSocket 已编入 liblsx，无需额外开关、扩展库或 Boost。各平台注册的测试以构建目录中的 CTest 清单为准。
 
-> **从旧包升级**：清空旧构建缓存，选择全新的安装目录，成套更换头文件和库，重新编译应用、插件与中间库。v0.10.0 将 Linux SONAME 升至 `liblsx.so.4`，新增 `RotatingFileWriter`、`AsyncLogWriter`、统一 `WakeSignal` 取消模型（修复 Windows 阻塞 I/O 关闭挂起）、`SerialConfig` 与超时支持、`WebSocket::ByteStream`/`sendPing`/自定义关闭码、`AtomicByteRing`、`StaticFrameParser`、`Checksum::Crc32c`、`FixedBinaryWriter`、`Config::GpioLine`（Linux chardev v2）、`SpiBus::transferBatch`/`readLarge`、`Result` 链式组合与 RFC 8439 ChaCha20-Poly1305 AEAD。见[升级说明](RELEASE.md)及[本版验证](docs/VALIDATION-0.10.0.md)。
+> **从旧包升级**：v0.10.1 修复日志轮转、通信取消、超时设置、线程池和 MSVC 编译问题，沿用 v0.10.0 的 `liblsx.so.4`。请在新目录安装并重编调用者。Windows 预编译包统一使用 LLVM-MinGW UCRT。见[升级说明](RELEASE.md)及[本版验证](docs/VALIDATION-0.10.1.md)。
 
-**0.10.0 入口**：[18 个模块的中文指南](example/README.md) · [固定容量接收与字节序](example/Embedded/README.md) · [Windows / Linux × x86、ARM32、ARM64](example/Platforms/README.md) · [全部断言索引](examples/TEST_CASES.md)
+**0.10.1 入口**：[18 个模块的中文指南](example/README.md) · [固定容量接收与字节序](example/Embedded/README.md) · [Windows / Linux × x86、ARM32、ARM64](example/Platforms/README.md) · [全部断言索引](examples/TEST_CASES.md)
 
 ## 第一次用 liblsx？先跑通一个小程序
 
@@ -199,7 +199,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 
 ## 项目状态与贡献
 
-- **当前版本**：v0.9.1
+- **当前版本**：v0.10.1
 - **模块数**：18 个；WebSocket 为 DataTransfer 内置功能，另附 HTTP／JSON／SQLite 等组件
 - **测试覆盖**：功能入口与限制见 [示例功能验证说明](examples/README.md)，平台不可用项不计为通过。
 - **支持平台**：Linux 与 Windows 的 x86-32 / x86-64 / ARM32 / ARM64 构建路径；Linux 硬件接口、POSIX IPC 和实测范围见[平台矩阵](example/Platforms/README.md)。
@@ -211,7 +211,7 @@ cmake --build build/examples --target example_channel lsx_tests -j 2
 mkdir -p build/both && cd build/both
 cmake ../.. -DCOMPILER_TARGET=x86 -DTARGET_TYPE=both
 make -j
-# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.9.1（SONAME 为 liblsx.so.3）
+# 产出：build/both/x86/static/liblsx.a  build/both/x86/shared/liblsx.so.0.10.1（SONAME 为 liblsx.so.4）
 ```
 
 ### 验证内置 WebSocket
@@ -296,11 +296,19 @@ make install   # 头文件按模块装入 <prefix>/include/lsx/，库装入 <pre
 
 ## 更新日志
 
+### v0.10.1
+
+- 修复日志轮转丢失、同路径调整行数、资源不足时通信无法退出、TCP 超时设置失败后配置改变、线程 ID 复用误判和两项 MSVC 构建问题。详见[发布说明](RELEASE.md)。
+
+### v0.10.0
+
+- 引入多文件滚动与异步日志、跨平台取消通知、固定容量解析与序列化等功能，Linux SONAME 升至 4。详见[升级说明](docs/RELEASE-0.10.0.md)。
+
 ### v0.9.1
 
 - 阶段一审查缺陷修复与下游无缝升级 API：修复 Windows `FileWriter` `"wbx"`、POSIX 轮转权限、状态机守卫回退/回调 UAF/重入 `forceState`、线程/定时器 `Control*` TLS ABA、ARM32 `TimerWheel` 长超时空转、`ThreadPool` 跨 DLL TLS、`BRAMMapper` 高物理地址与 FD 泄漏、`RegisterAccess` 直连 `mmap`、Windows `SharedMemory::Create` 独占语义、`Compress` 32 位上界溢出与 gzip 成员复用/上限、`Crypto` 常数时间 unpad 与安全擦除/空指针/溢出防护、`ConfigStore` BOM/节头注释/次正规数/长文件名/Windows UTF-8、`ConfigServer`/`SQLiteDB`/`INIReader` 修复、WebSocket 边界超时与关闭握手合规性、Windows TCP/UDP/SerialPort/IPC 修复及 LLVM-MinGW DLL 私有符号剔除。
 - 新增 `Compress::decodeTo`、`Crypto::Sha256`、`Crypto::randomBytes`/`randomFill`、`ConfigStore::tryGet`、`ConfigStore::load(path, maxBytes)`、`DataTransfer::errorMutex`。
-- 详见[升级说明](RELEASE.md)与[本版验证](docs/VALIDATION-0.9.1.md)。
+- 详见[升级说明](docs/RELEASE-0.9.1.md)与[本版验证](docs/VALIDATION-0.9.1.md)。
 
 ### v0.9.0（历史记录）
 

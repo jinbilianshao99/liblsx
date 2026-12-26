@@ -57,6 +57,7 @@ namespace LSX_LIB::DataTransfer
         };
 
         auto pending = std::make_shared<detail::SocketSession>();
+        if (!pending->wake.valid()) { finishGuard(); return false; }
 #ifdef _WIN32
         detail::SocketHandle fd = detail::createSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #else
@@ -123,7 +124,7 @@ namespace LSX_LIB::DataTransfer
                 const bool hasTimeout = timeout_ms > 0;
                 const auto deadline = hasTimeout
                     ? steady_clock::now() + milliseconds(timeout_ms)
-                    : steady_clock::time_point::max();
+                    : (steady_clock::time_point::max)();
                 while (!connectCancelled_.load())
                 {
                     int sliceMs = 50;

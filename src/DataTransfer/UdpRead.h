@@ -34,7 +34,7 @@ inline UdpReceive readDatagram(const std::shared_ptr<SocketSession>& session,
     const bool hasTimeout = timeoutMs > 0;
     const auto deadline = hasTimeout
         ? steady_clock::now() + milliseconds(timeoutMs)
-        : steady_clock::time_point::max();
+        : (steady_clock::time_point::max)();
 
     std::unique_lock<std::timed_mutex> read(session->reading, std::defer_lock);
     if (!hasTimeout) {
@@ -131,7 +131,7 @@ inline bool sendDatagram(const std::shared_ptr<SocketSession>& session,
     const bool hasTimeout = timeoutMs > 0;
     const auto deadline = hasTimeout
         ? steady_clock::now() + milliseconds(timeoutMs)
-        : steady_clock::time_point::max();
+        : (steady_clock::time_point::max)();
     const char empty = 0;
     const char* buf = data ? reinterpret_cast<const char*>(data) : &empty;
 

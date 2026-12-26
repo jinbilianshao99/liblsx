@@ -104,7 +104,9 @@ namespace LSX_LIB::DataTransfer
         if (closing_) return false;
         if (listenFd != detail::invalidHandle) return true;
 
-        if (!acceptWake_) acceptWake_ = std::make_shared<detail::WakeSignal>();
+        if (!acceptWake_ || !acceptWake_->valid())
+            acceptWake_ = std::make_shared<detail::WakeSignal>();
+        if (!acceptWake_->valid()) return false;
         acceptWake_->reset();
 
 #ifdef _WIN32
@@ -203,6 +205,7 @@ namespace LSX_LIB::DataTransfer
         }
 #endif
         auto pending = std::make_shared<detail::SocketSession>();
+        if (!pending->wake.valid()) return false;
         closePeerLocked();
         for (;;)
         {

@@ -24,7 +24,7 @@ inline TcpReceive receiveTcpWithStatus(const std::shared_ptr<SocketSession>& ses
     const bool hasTimeout = timeoutMs > 0;
     const auto deadline = hasTimeout
         ? steady_clock::now() + milliseconds(timeoutMs)
-        : steady_clock::time_point::max();
+        : (steady_clock::time_point::max)();
 
     std::unique_lock<std::timed_mutex> read(session->reading, std::defer_lock);
     if (!hasTimeout) {
@@ -137,7 +137,7 @@ inline bool sendTcp(const std::shared_ptr<SocketSession>& session,
     using namespace std::chrono;
     if (!session || (!data && size) || size > INT_MAX) return false;
     const bool hasTimeout = timeoutMs > 0;
-    const auto deadline = hasTimeout ? started + milliseconds(timeoutMs) : steady_clock::time_point::max();
+    const auto deadline = hasTimeout ? started + milliseconds(timeoutMs) : (steady_clock::time_point::max)();
     std::unique_lock<std::timed_mutex> write(session->writing, std::defer_lock);
     if (hasTimeout) {
         if (!write.try_lock_until(deadline)) return false;
@@ -224,12 +224,13 @@ inline bool sendTcp(const std::shared_ptr<SocketSession>& session,
 inline bool configureTcpSend(const std::shared_ptr<SocketSession>& session,
                              int timeoutMs, int& saved) {
     if (timeoutMs < -1) return false;
-    saved = timeoutMs > 0 ? timeoutMs : 0;
+    const int next = timeoutMs > 0 ? timeoutMs : 0;
     if (session) {
         std::unique_lock<std::timed_mutex> write(session->writing, std::try_to_lock);
         if (!write) return false;
-        session->sendTimeoutMs = saved;
+        session->sendTimeoutMs = next;
     }
+    saved = next;
     return true;
 }
 

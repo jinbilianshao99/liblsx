@@ -202,7 +202,8 @@ namespace LSX_LIB {
 
             /**
              * @brief 动态更改文件输出路径与最大行数。
-             * 若当前处于 File 模式（非自定义 writer），会立即切换到新的 FileWriter。
+             * 内置 File 模式下可调整独占文件的行数上限。共享路径上限冲突时保留原输出器，
+             * 可通过 FileErrorCount() 检查失败。
              */
             void SetFilePath(const std::string& path, std::size_t maxLines = 1000);
 

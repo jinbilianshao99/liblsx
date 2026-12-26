@@ -188,6 +188,8 @@ namespace LSX_LIB {
 
         private:
             friend class Logger;
+            FileWriter(const std::string& filepath, int max_lines, const FileWriter* previous);
+            void RecordError();
             // Reuse the exact path chosen by the writer, without resolving cwd a second time.
             void RememberPath(std::string& configured) const;
             struct State;

@@ -47,6 +47,7 @@ namespace LSX_LIB::DataTransfer
         if (sockfd >= 0) return true;
 #endif
         auto pending = std::make_shared<detail::SocketSession>();
+        if (!pending->wake.valid()) return false;
 
 #ifdef _WIN32
         sockfd = detail::createSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);

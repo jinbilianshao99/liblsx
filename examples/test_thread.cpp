@@ -254,12 +254,22 @@ LSX_TEST(ThreadPool, MovesOwnedArgumentsAndPreservesExplicitReferences) {
     Thread::ThreadPool pool(1);
     auto answer = pool.enqueue([](std::unique_ptr<int> p) { return *p; }, std::make_unique<int>(42));
     LSX_EXPECT_EQ(answer.get(), 42);
+    auto owned = pool.submit([p = std::make_unique<int>(17)] { return *p; });
+    LSX_EXPECT_EQ(owned.get(), 17);
     struct Counter { int value = 0; void add(int n) { value += n; } } counter;
     pool.enqueue(&Counter::add, std::ref(counter), 3).get();
     LSX_EXPECT_EQ(counter.value, 3);
     int copied = 1;
     LSX_EXPECT_EQ(pool.enqueue([](int& n) { return ++n; }, copied).get(), 2);
     LSX_EXPECT_EQ(copied, 1);
+}
+
+LSX_TEST(ThreadPool, ExternalWaitIdleAfterWorkerExit) {
+    Thread::ThreadPool pool(1);
+    pool.submit([] {}).get();
+    pool.shutdown();
+    // A new thread may immediately reuse the joined worker's ID.
+    std::async(std::launch::async, [&] { pool.waitIdle(); }).get();
 }
 
 // ---------- Scheduler ----------
